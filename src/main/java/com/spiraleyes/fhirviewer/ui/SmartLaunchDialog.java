@@ -36,8 +36,12 @@ import com.spiraleyes.fhirviewer.server.smart.SmartDiscoveryException;
 import com.spiraleyes.fhirviewer.server.smart.SmartDiscoveryService;
 import com.spiraleyes.fhirviewer.server.smart.SmartFhirAccess;
 import com.spiraleyes.fhirviewer.server.smart.SmartLaunchConfig;
+import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
+import com.spiraleyes.fhirviewer.server.smart.SmartLaunchMode;
 import com.spiraleyes.fhirviewer.server.smart.SmartLaunchStore;
+import com.spiraleyes.fhirviewer.server.smart.SmartScopeCatalog;
 import com.spiraleyes.fhirviewer.server.smart.SmartSessionHolder;
+import com.spiraleyes.fhirviewer.server.smart.SmartTokenExchangeService;
 import com.spiraleyes.fhirviewer.server.smart.SmartUrls;
 
 /**
@@ -102,8 +106,11 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
     private final BrowserLauncher browserLauncher;
     private final SmartAuthorizationFlow authorizationFlow;
     private final SmartFhirAccess fhirAccess;
+    private final SmartTokenExchangeService revocationService = new SmartTokenExchangeService();
     private final List<SmartLaunchConfig> configs = new ArrayList<>();
     private final Label statusLabel = new Label();
+    private final VBox scopeWarningsBox = new VBox(3);
+    private final VBox scopeWarningList = new VBox(2);
 
     /** Discovery metadata from the last successful Discover, for Authorize. */
     private SmartConfiguration discovered;
@@ -116,6 +123,9 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
 
     /** The authorization currently in flight, so a close can stop it. */
     private BackgroundTasks.Running authorizationTask;
+
+    /** The manual token renewal currently in flight, so a close can stop it. */
+    private BackgroundTasks.Running refreshTask;
 
     /**
      * The authorized read currently in flight, so a second press or a close can stop
@@ -256,6 +266,8 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
             cancelDiscovery();
             cancelAuthorization();
             cancelRead();
+            cancelRefresh();
+            sessionPane.stopCountdown();
         });
         buildContent();
         setStatus("Choose a saved launch, or fill in the form to create one. Nothing has "
@@ -288,6 +300,15 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
     }
     private void buildContent() {
         form.onConfigChosen(this::onConfigChosen);
+        form.chooseScopesButton().setOnAction(event -> onChooseScopes());
+        form.modeBox().getSelectionModel().selectedItemProperty().addListener((obs, old, now) -> {
+            showScopeWarnings();
+            if (discovered != null) {
+                recordScopeWarnings("after mode change");
+            }
+        });
+        form.scopesField().textProperty().addListener((obs, old, now) -> showScopeWarnings());
+        sessionPane.setOnRefresh(this::onRefreshToken);
         resourcePane.readButton().setOnAction(event -> onReadPatient());
         resourcePane.openButton().setOnAction(event -> onOpenResource());
 
@@ -310,7 +331,19 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
                 guideOpener.accept("smart", "#log-out-and-start-again"));
         HBox titleRow = new HBox(8, formTitle, guideButton);
         titleRow.setAlignment(Pos.CENTER_LEFT);
-        formSide.getChildren().addAll(titleRow, formScroll, buildButtons(), statusLabel);
+
+        // Scope warnings get their own small area above the form, separate from the status
+        // line: the status line reports the last action and is replaced by anything newer,
+        // while these warnings stay readable after Discover and Validate until the scope
+        // list or launch mode makes them untrue.
+        scopeWarningsBox.getStyleClass().add("scope-warnings");
+        Label warningsTitle = new Label("Scope warnings");
+        warningsTitle.getStyleClass().add("pretty-row-label");
+        scopeWarningsBox.getChildren().addAll(warningsTitle, scopeWarningList);
+        scopeWarningsBox.setVisible(false);
+        scopeWarningsBox.setManaged(false);
+        formSide.getChildren().addAll(titleRow, scopeWarningsBox, formScroll, buildButtons(),
+                statusLabel);
         VBox.setVgrow(formScroll, Priority.ALWAYS);
 
         statusLabel.getStyleClass().add("app-subtitle");
@@ -446,6 +479,72 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
         setStatus("Fill in the details, then choose Save to add this launch.");
     }
 
+    /**
+     * Starts a real EHR launch from a {@code fhirviewer://} link: fills a new configuration
+     * with the {@code iss} and {@code launch} the EHR supplied, then runs discovery.
+     *
+     * <p>The link creates a new, unsaved configuration. It never overwrites a saved launch,
+     * because the launch token is single use and the saved configuration is the template
+     * for the next launch. Client registration details are copied from a saved EHR launch
+     * for the same issuer when one exists, so the user does not have to retype the client
+     * id or scopes the EHR gave them. Authorize stays a user action: the system browser
+     * opens only when the user chooses it.</p>
+     *
+     * <p>Call on the JavaFX thread, for example from the dialog's shown handler.</p>
+     */
+    void startEhrLaunch(SmartLaunchLink link) {
+        Objects.requireNonNull(link, "link");
+        form.clear();
+        editing = null;
+        discovered = null;
+        addingNew = true;
+        form.selectConfigQuietly(null);
+        form.modeBox().getSelectionModel().select(SmartLaunchMode.EHR_LAUNCH);
+        form.issuerField().setText(link.issuer());
+        form.launchField().setText(link.launch());
+        form.nameField().setText(link.suggestedName());
+
+        SmartLaunchConfig template = savedTemplateFor(link.issuer());
+        if (template != null) {
+            form.clientIdField().setText(nullToEmpty(template.clientId()));
+            form.redirectUriField().setText(nullToEmpty(template.redirectUri()));
+            form.scopesField().setText(nullToEmpty(template.scopes()));
+            form.parametersArea().setText(nullToEmpty(template.authorizationParameters()));
+            form.forceLoginBox().setSelected(template.forceLogin());
+        }
+        updateButtonState();
+        setStatus("Launch link received for " + SmartDiscoveryService.originOf(link.issuer())
+                + ". Discovering the server ...");
+        onDiscover();
+    }
+
+    /** A saved EHR launch for the same issuer, whose registration fields can be reused. */
+    private SmartLaunchConfig savedTemplateFor(String issuer) {
+        String wanted;
+        try {
+            wanted = SmartUrls.normalizeFhirBase(issuer);
+        } catch (IllegalArgumentException refused) {
+            return null;
+        }
+        for (SmartLaunchConfig candidate : configs) {
+            if (candidate.mode() != SmartLaunchMode.EHR_LAUNCH) {
+                continue;
+            }
+            try {
+                if (wanted.equalsIgnoreCase(SmartUrls.normalizeFhirBase(candidate.issuer()))) {
+                    return candidate;
+                }
+            } catch (IllegalArgumentException ignored) {
+                // A stored issuer that no longer parses cannot be the template.
+            }
+        }
+        return null;
+    }
+
+    private static String nullToEmpty(String value) {
+        return value == null ? "" : value;
+    }
+
     private void onConfigChosen(String chosen) {
         SmartLaunchConfig match = null;
         if (chosen != null && !chosen.isBlank()) {
@@ -493,8 +592,65 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
         deleteButton.setDisable(editing == null);
         boolean busy = discoveryTask != null || authorizationTask != null;
         authorizeButton.setDisable(busy || discovered == null || !discovered.isUsable());
+        form.chooseScopesButton()
+                .setDisable(busy || discovered == null || !discovered.isUsable());
         logoutButton.setDisable(session == null);
+        showScopeWarnings();
     }
+
+    /** Rewrites the scope warnings area from the current form, mode and discovery. */
+    private void showScopeWarnings() {
+        List<String> warnings = scopeWarnings();
+        scopeWarningList.getChildren().clear();
+        for (String warning : warnings) {
+            Label label = new Label("• " + warning);
+            label.setWrapText(true);
+            label.setMaxWidth(Double.MAX_VALUE);
+            label.getStyleClass().add("status-warning");
+            scopeWarningList.getChildren().add(label);
+        }
+        boolean visible = !warnings.isEmpty();
+        scopeWarningsBox.setVisible(visible);
+        scopeWarningsBox.setManaged(visible);
+    }
+
+    /** Opens the scope picker with the server's advertised scopes and the form's current list. */
+    private void onChooseScopes() {
+        List<String> supported = discovered == null ? List.of() : discovered.scopesSupported();
+        SmartScopePickerDialog picker = new SmartScopePickerDialog(supported,
+                form.scopesField().getText());
+        javafx.stage.Window owner = getDialogPane().getScene() == null
+                ? null : getDialogPane().getScene().getWindow();
+        if (owner != null) {
+            picker.initOwner(owner);
+        }
+        picker.showAndWait().ifPresent(this::applyScopes);
+    }
+
+    /**
+     * Applies a scope choice to the form: existing scopes stay, chosen scopes are added
+     * without duplicates, and any warning is shown at once.
+     */
+    void applyScopes(List<String> chosen) {
+        form.scopesField().setText(SmartScopeCatalog.add(form.scopesField().getText(), chosen));
+        showScopeWarnings();
+        recordScopeWarnings("after scope choice");
+        setStatus("Scopes updated. Choose Validate to check the launch.");
+    }
+
+    /** Warnings about the requested scopes, given the current discovery and launch mode. */
+    private List<String> scopeWarnings() {
+        List<String> supported = discovered == null ? List.of() : discovered.scopesSupported();
+        return SmartScopeCatalog.warnings(form.mode(), form.scopesField().getText(), supported);
+    }
+
+    private void recordScopeWarnings(String context) {
+        for (String warning : scopeWarnings()) {
+            diagnostics.record(SmartDiagnosticsEvent.Phase.VALIDATION,
+                    SmartDiagnosticsEvent.Kind.ERROR, "Scope warning: " + warning, context);
+        }
+    }
+
     private void onSave() {
         // Captured first: editing the fields must not lose the id this is derived from.
         SmartLaunchConfig previous = editing;
@@ -555,11 +711,11 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
             setStatus(e.getMessage());
             return;
         }
+        showScopeWarnings();
         List<String> problems = config.problems();
         if (problems.isEmpty()) {
             setStatus(config.name() + " looks complete: it has everything an authorization "
-                    + "request needs. No server has been contacted - discovery arrives in "
-                    + "Phase 02.");
+                    + "request needs. No server has been contacted - validation is local.");
         } else {
             setStatus(config.name() + ": " + String.join(" ", problems));
             diagnostics.record(SmartDiagnosticsEvent.Phase.VALIDATION,
@@ -568,6 +724,7 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
                             + " problem(s): " + String.join("; ", problems),
                     config.name());
         }
+        recordScopeWarnings("on Validate");
     }
     /** Reads the saved configurations once, at construction. */
     private void loadFromStore() {
@@ -679,6 +836,8 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
                     + " problem(s): " + problems.get(0)
                     + (problems.size() > 1 ? " (see the Capabilities panel)" : ""));
         }
+        showScopeWarnings();
+        recordScopeWarnings("after discovery");
         // A mismatch is worth naming in the status line too: the user typed one address and
         // the document claims another, and only they can say which is right. Wrapped because
         // normalize can refuse a URL the service may have accepted through another path.
@@ -754,8 +913,10 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
 
     /** Shows the new session and logs out the previous one, if there was one. */
     private void showSession(SmartAuthorizationSession next) {
+        cancelRefresh();
+        sessionPane.setRefreshing(false);
         if (session != null && !session.isLoggedOut()) {
-            session.logout();
+            revokeInBackground(session.logout());
         }
         session = next;
         sessionHolder.set(next, fhirAccess);
@@ -776,8 +937,10 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
 
     /** Clears the session (logout): tokens are dropped, the panel resets. */
     void logoutSession() {
+        cancelRefresh();
+        sessionPane.setRefreshing(false);
         if (session != null) {
-            session.logout();
+            revokeInBackground(session.logout());
             session = null;
         }
         sessionHolder.clear();
@@ -790,6 +953,111 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
         resourcePane.showNothingYet();
         updateButtonState();
         setStatus("Logged out. The SMART token was dropped from application memory.");
+    }
+
+    /**
+     * Renews the access token now with the refresh token, off the JavaFX thread.
+     *
+     * <p>The dashboard's Refresh token button calls this so a short-lived token can be
+     * renewed before it expires. The session object is shared with the Scripting Console
+     * and the authorized reads, so renewing it in place makes the new token available to
+     * all of them. The session is captured up front and checked again on completion: a
+     * logout, a new authorization or a closed dialog must not have this result applied to
+     * a different session.</p>
+     */
+    private void onRefreshToken() {
+        SmartAuthorizationSession active = session;
+        if (active == null || active.isLoggedOut()) {
+            setStatus("Authorize first: only an authorized session can renew its token.");
+            return;
+        }
+        if (refreshTask != null) {
+            return;
+        }
+        if (!active.canRefresh()) {
+            setStatus("This session cannot be renewed: the server issued no refresh token."
+                    + " Authorize again to get a new token.");
+            sessionPane.show(active);
+            updateButtonState();
+            return;
+        }
+        String staleToken = active.accessToken();
+        sessionPane.setRefreshing(true);
+        setStatus("Refreshing the access token ...");
+        diagnostics.record(SmartDiagnosticsEvent.Phase.SESSION,
+                SmartDiagnosticsEvent.Kind.REFRESH_STARTED,
+                "Token renewal started for " + SmartDiscoveryService.originOf(active.fhirBaseUrl()),
+                null);
+        refreshTask = BackgroundTasks.runAttempt("smart-refresh",
+                () -> BackgroundTasks.attempt(() -> active.refresh(revocationService, staleToken)),
+                attempt -> {
+                    refreshTask = null;
+                    sessionPane.setRefreshing(false);
+                    if (attempt.cancelled()) {
+                        if (active == session) {
+                            sessionPane.show(active);
+                        }
+                        setStatus("Token renewal was cancelled.");
+                        return;
+                    }
+                    if (active != session || active.isLoggedOut()) {
+                        setStatus("Token renewal finished for a session that is no longer current;"
+                                + " its result was ignored.");
+                        return;
+                    }
+                    if (!attempt.succeeded()) {
+                        String reason = ServerErrors.redact(attempt.failure());
+                        sessionPane.show(active);
+                        setStatus("Token renewal failed: " + reason);
+                        diagnostics.record(SmartDiagnosticsEvent.Phase.SESSION,
+                                SmartDiagnosticsEvent.Kind.REFRESH_FAILED,
+                                "Token renewal failed: " + reason, null);
+                        updateButtonState();
+                        return;
+                    }
+                    boolean renewed = Boolean.TRUE.equals(attempt.value());
+                    sessionPane.show(active);
+                    if (renewed) {
+                        String expiry = active.expiresAt().map(Object::toString)
+                                .orElse("the server did not state a new lifetime");
+                        setStatus("Access token refreshed. New expiry: " + expiry + ".");
+                        diagnostics.record(SmartDiagnosticsEvent.Phase.SESSION,
+                                SmartDiagnosticsEvent.Kind.REFRESHED,
+                                "Access token renewed with the refresh token; new expiry "
+                                        + expiry, null);
+                    } else {
+                        setStatus("This session could not be renewed: it has no usable refresh"
+                                + " token. Authorize again.");
+                    }
+                    updateButtonState();
+                });
+    }
+
+    /** Stops a token renewal in flight, if there is one. Safe when idle. */
+    private void cancelRefresh() {
+        if (refreshTask != null) {
+            refreshTask.cancel();
+            refreshTask = null;
+        }
+    }
+
+    /**
+     * Revokes the tokens a logout dropped at the server, off the JavaFX thread.
+     *
+     * <p>The local session is cleared before this runs, so logout is immediate. Revocation
+     * is best-effort and never reports into the dialog: a server that refuses or is
+     * unreachable must not make a completed logout look failed.</p>
+     */
+    private void revokeInBackground(SmartAuthorizationSession.PendingRevocation pending) {
+        if (pending == null) {
+            return;
+        }
+        BackgroundTasks.run("smart-revoke", () -> {
+            SmartAuthorizationSession.revokeQuietly(revocationService, pending);
+            return null;
+        }, attempt -> {
+            // Best effort: the local session is already cleared, so nothing to show.
+        });
     }
 
     /** Drops a read result: it belonged to the session that just changed. */
@@ -907,6 +1175,7 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
     private void setAuthorizeBusy(boolean busy) {
         authorizeButton.setDisable(busy);
         discoverButton.setDisable(busy);
+        form.chooseScopesButton().setDisable(busy || discovered == null || !discovered.isUsable());
         saveButton.setDisable(busy || !(editing != null || addingNew));
         deleteButton.setDisable(busy || editing == null);
     }
@@ -922,6 +1191,7 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
     /** Locks the form while discovery runs, so the URL cannot change under the request. */
     private void setDiscoverBusy(boolean busy) {
         discoverButton.setDisable(busy);
+        form.chooseScopesButton().setDisable(busy || discovered == null || !discovered.isUsable());
         saveButton.setDisable(busy || !(editing != null || addingNew));
         deleteButton.setDisable(busy || editing == null);
     }
@@ -1009,5 +1279,21 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
     /** The status line's text, so a test can assert what the user was told. */
     String statusText() {
         return statusLabel.getText();
+    }
+
+    /** True when the scope warnings area is on screen. */
+    boolean hasVisibleScopeWarnings() {
+        return scopeWarningsBox.isVisible();
+    }
+
+    /** All warning labels in the scope warnings area, for a test to assert against. */
+    String scopeWarningsText() {
+        StringBuilder all = new StringBuilder();
+        for (javafx.scene.Node node : scopeWarningList.getChildren()) {
+            if (node instanceof Label label && label.getText() != null) {
+                all.append(label.getText()).append('\n');
+            }
+        }
+        return all.toString();
     }
 }

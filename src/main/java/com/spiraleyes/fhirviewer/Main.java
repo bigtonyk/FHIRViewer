@@ -2,6 +2,7 @@ package com.spiraleyes.fhirviewer;
 
 import java.util.List;
 
+import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
 import com.spiraleyes.fhirviewer.ui.MainWindow;
 import com.spiraleyes.fhirviewer.ui.ThemeManager;
 
@@ -56,11 +57,25 @@ public class Main extends Application {
         }
     }
 
-    /** Opens the file named on the command line, if one was supplied. */
+    /**
+     * Opens the file or EHR launch link named on the command line, if one was supplied.
+     *
+     * <p>An operating-system URL handler starts the application with the link as its
+     * argument. A {@code fhirviewer://} link goes to the SMART Launch Workbench; any other
+     * argument is still treated as a FHIR file to open.</p>
+     */
     private void openRequestedResource(MainWindow mainWindow) {
         List<String> arguments = getParameters().getRaw();
-        if (!arguments.isEmpty() && !arguments.get(0).isBlank()) {
-            mainWindow.openOnStartup(arguments.get(0));
+        for (String argument : arguments) {
+            if (argument == null || argument.isBlank()) {
+                continue;
+            }
+            if (SmartLaunchLink.looksLike(argument)) {
+                mainWindow.openSmartLaunchOnStartup(argument.trim());
+                return;
+            }
+            mainWindow.openOnStartup(argument);
+            return;
         }
     }
 

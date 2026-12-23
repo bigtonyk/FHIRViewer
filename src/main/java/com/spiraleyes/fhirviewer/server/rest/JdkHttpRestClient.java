@@ -58,6 +58,9 @@ public final class JdkHttpRestClient implements RestClient {
     /** Used when the server configuration does not ask for a specific deadline. */
     public static final int DEFAULT_TIMEOUT_MILLIS = 20_000;
 
+    /** How many redirect hops one request may follow before the last answer is returned. */
+    private static final int MAX_REDIRECTS = 5;
+
     private final String baseUrl;
     /**
      * The vendor's administration API, or {@code null} when the FHIR root serves it too.
@@ -285,11 +288,59 @@ public final class JdkHttpRestClient implements RestClient {
         Objects.requireNonNull(request, "request");
         String url = RestUrls.join(baseUrlFor(request), request.path());
         String fullUrl = withQuery(url, request.queryParameters());
-        HttpRequest httpRequest = toHttpRequest(request, fullUrl);
+        URI base = toUri(baseUrl);
+        URI current = toUri(fullUrl);
+        // Session credentials belong to the server's own origin only. A separate
+        // administration URL on another origin does not receive them, and a cross-host
+        // redirect cannot carry them away either.
+        boolean includeAuthentication = sameOrigin(base, current);
+        boolean stripRequestSecrets = false;
+        RestMethod method = request.method();
+        String body = request.body();
+        HttpRequest httpRequest = toHttpRequest(request, current, method, body,
+                includeAuthentication, stripRequestSecrets);
         long started = System.currentTimeMillis();
         try {
             HttpResponse<String> response =
                     httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+            int redirects = 0;
+            while (isRedirect(response.statusCode()) && redirects < MAX_REDIRECTS) {
+                String location = response.headers().firstValue("Location").orElse(null);
+                if (location == null || location.isBlank()) {
+                    break;
+                }
+                URI next;
+                try {
+                    next = current.resolve(location.trim());
+                } catch (IllegalArgumentException unusable) {
+                    break;
+                }
+                if (!isHttp(next)) {
+                    break;
+                }
+                // Never follow an HTTPS-to-HTTP downgrade.
+                if ("https".equalsIgnoreCase(current.getScheme())
+                        && "http".equalsIgnoreCase(next.getScheme())) {
+                    break;
+                }
+                if (!sameOrigin(current, next)) {
+                    // A redirect to another origin must not receive credentials.
+                    includeAuthentication = false;
+                    stripRequestSecrets = true;
+                }
+                if (response.statusCode() == 303
+                        || ((response.statusCode() == 301 || response.statusCode() == 302)
+                                && method == RestMethod.POST)) {
+                    // 303, and 301/302 on POST, turn into a bodyless GET.
+                    method = RestMethod.GET;
+                    body = null;
+                }
+                current = next;
+                httpRequest = toHttpRequest(request, current, method, body,
+                        includeAuthentication, stripRequestSecrets);
+                response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+                redirects++;
+            }
             return toRestResponse(request, response, started);
         } catch (InterruptedException interrupted) {
             // Restore the flag: swallowing it would leave the caller's thread believing it
@@ -341,8 +392,11 @@ public final class JdkHttpRestClient implements RestClient {
      * timeout, because there is nothing useful to wait for beyond it.
      */
     private HttpClient newHttpClient() {
+        // Redirects are followed by execute(), not by the JDK client, because each hop
+        // must be checked for a change of origin before any credential header is applied.
+        // The JDK client does not strip Authorization on a cross-host redirect.
         return HttpClient.newBuilder()
-                .followRedirects(HttpClient.Redirect.NORMAL)
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .connectTimeout(timeout)
                 .executor(executor)
                 .build();
@@ -357,13 +411,19 @@ public final class JdkHttpRestClient implements RestClient {
      * a different identity, or to send none at all against a public endpoint — must not
      * be silently overruled by the session's credentials.
      */
-    private HttpRequest toHttpRequest(RestRequest request, String url) {
+    private HttpRequest toHttpRequest(RestRequest request, URI uri, RestMethod method,
+            String body, boolean includeAuthentication, boolean stripRequestSecrets) {
         HttpRequest.Builder builder = HttpRequest.newBuilder()
-                .uri(toUri(url))
+                .uri(uri)
                 .timeout(timeout);
-        authentication.asMap().forEach((name, values) ->
-                values.forEach(value -> builder.header(name, value)));
+        if (includeAuthentication) {
+            authentication.asMap().forEach((name, values) ->
+                    values.forEach(value -> builder.header(name, value)));
+        }
         request.headers().asMap().forEach((name, values) -> {
+            if (stripRequestSecrets && RequestHeaders.isSecret(name)) {
+                return;
+            }
             // setHeader once to clear whatever the client applied under this name, then
             // add: a repeated request header such as several Link values must survive.
             for (int i = 0; i < values.size(); i++) {
@@ -374,10 +434,48 @@ public final class JdkHttpRestClient implements RestClient {
                 }
             }
         });
-        HttpRequest.BodyPublisher publisher = request.hasBody()
-                ? HttpRequest.BodyPublishers.ofString(request.body(), StandardCharsets.UTF_8)
+        HttpRequest.BodyPublisher publisher = body != null
+                ? HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8)
                 : HttpRequest.BodyPublishers.noBody();
-        return builder.method(request.method().name(), publisher).build();
+        return builder.method(method.name(), publisher).build();
+    }
+
+    /** True for the HTTP status codes this client follows. */
+    private static boolean isRedirect(int status) {
+        return status == 301 || status == 302 || status == 303
+                || status == 307 || status == 308;
+    }
+
+    /** True when the URI is an http or https URL with a host. */
+    private static boolean isHttp(URI uri) {
+        if (uri == null || uri.getHost() == null || uri.getHost().isBlank()) {
+            return false;
+        }
+        String scheme = uri.getScheme();
+        return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+    }
+
+    /**
+     * True when two URLs share a scheme, host and effective port.
+     *
+     * <p>This is the boundary across which credentials never travel: a different port is
+     * a different origin, and so is a different host or scheme.</p>
+     */
+    private static boolean sameOrigin(URI one, URI two) {
+        if (!isHttp(one) || !isHttp(two)) {
+            return false;
+        }
+        return one.getScheme().equalsIgnoreCase(two.getScheme())
+                && one.getHost().equalsIgnoreCase(two.getHost())
+                && effectivePort(one) == effectivePort(two);
+    }
+
+    /** The port, with the scheme default filled in when the URL omits one. */
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
     }
 
     /**

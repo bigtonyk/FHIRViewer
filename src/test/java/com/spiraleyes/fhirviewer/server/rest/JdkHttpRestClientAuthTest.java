@@ -43,6 +43,7 @@ public class JdkHttpRestClientAuthTest {
 
     private final AtomicReference<String> lastAuthorization = new AtomicReference<>();
     private final AtomicReference<String> lastTenant = new AtomicReference<>();
+    private final AtomicReference<String> lastPath = new AtomicReference<>();
 
     @BeforeEach
     void startServer() throws IOException {
@@ -118,6 +119,7 @@ public class JdkHttpRestClientAuthTest {
     private void handle(HttpExchange exchange) throws IOException {
         lastAuthorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
         lastTenant.set(exchange.getRequestHeaders().getFirst("X-Tenant"));
+        lastPath.set(exchange.getRequestURI().getPath());
         try (java.io.InputStream in = exchange.getRequestBody()) {
             while (in.read() != -1) {
                 // Drain, so the client is not left waiting on an unread stream.
@@ -216,6 +218,131 @@ public class JdkHttpRestClientAuthTest {
 
             assertTrue(client.delete("Patient/1").isSuccess());
             assertEquals("Bearer tok", lastAuthorization.get(), "after DELETE");
+        }
+    }
+
+    @Test
+    @DisplayName("A cross-origin redirect does not forward credentials or secret request headers")
+    void crossOriginRedirectDropsCredentials() throws Exception {
+        AtomicReference<String> targetAuth = new AtomicReference<>();
+        AtomicReference<String> targetApiKey = new AtomicReference<>();
+        HttpServer target = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        target.createContext("/target", exchange -> {
+            targetAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            targetApiKey.set(exchange.getRequestHeaders().getFirst("X-Api-Key"));
+            respondOk(exchange);
+        });
+        target.start();
+        String targetUrl = "http://127.0.0.1:" + target.getAddress().getPort();
+
+        AtomicReference<String> sourceAuth = new AtomicReference<>();
+        HttpServer source = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        source.createContext("/redirect", exchange -> {
+            sourceAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            exchange.getResponseHeaders().set("Location", targetUrl + "/target");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        source.start();
+        try (JdkHttpRestClient client = new JdkHttpRestClient(
+                "http://127.0.0.1:" + source.getAddress().getPort(), 5_000,
+                new BearerServerAuthentication("secret-token").requestHeaders())) {
+            RestResponse response = client.execute(RestRequest
+                    .builder(RestMethod.GET, "redirect")
+                    .header("X-Api-Key", "key-123")
+                    .build());
+            assertTrue(response.isSuccess(), "HTTP " + response.statusCode());
+        } finally {
+            source.stop(0);
+            target.stop(0);
+        }
+
+        assertEquals("Bearer secret-token", sourceAuth.get(),
+                "the first host is the configured server and receives the token");
+        assertNull(targetAuth.get(), "a cross-origin redirect must not carry the bearer token");
+        assertNull(targetApiKey.get(),
+                "credential-like request headers must not follow a cross-origin redirect");
+    }
+
+    @Test
+    @DisplayName("A same-origin redirect keeps the credentials")
+    void sameOriginRedirectKeepsCredentials() throws Exception {
+        AtomicReference<String> finalAuth = new AtomicReference<>();
+        HttpServer source = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        source.createContext("/hop", exchange -> {
+            exchange.getResponseHeaders().set("Location", "/final");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        source.createContext("/final", exchange -> {
+            finalAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            respondOk(exchange);
+        });
+        source.start();
+        try (JdkHttpRestClient client = new JdkHttpRestClient(
+                "http://127.0.0.1:" + source.getAddress().getPort(), 5_000,
+                new BearerServerAuthentication("same-host-token").requestHeaders())) {
+            assertTrue(client.get("hop").isSuccess());
+        } finally {
+            source.stop(0);
+        }
+
+        assertEquals("Bearer same-host-token", finalAuth.get(),
+                "a redirect to the same origin keeps the credentials");
+    }
+
+    @Test
+    @DisplayName("FHIR credentials are not sent to an administration URL on another origin")
+    void administrationOnAnotherOriginGetsNoFhirCredentials() throws Exception {
+        AtomicReference<String> adminAuth = new AtomicReference<>();
+        AtomicReference<String> adminPath = new AtomicReference<>();
+        HttpServer admin = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        admin.createContext("/", exchange -> {
+            adminAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            adminPath.set(exchange.getRequestURI().getPath());
+            respondOk(exchange);
+        });
+        admin.start();
+        String adminUrl = "http://127.0.0.1:" + admin.getAddress().getPort();
+        try (JdkHttpRestClient client = new JdkHttpRestClient(baseUrl, 5_000,
+                new BearerServerAuthentication("fhir-token").requestHeaders(), null,
+                new RestOutcomeParser(), adminUrl)) {
+            assertEquals("Bearer fhir-token",
+                    client.authentication().first("Authorization"));
+            RestResponse response = client.execute(RestRequest
+                    .builder(RestMethod.GET, "admin/status").administration().build());
+            assertTrue(response.isSuccess(), "HTTP " + response.statusCode());
+        } finally {
+            admin.stop(0);
+        }
+
+        assertEquals("/admin/status", adminPath.get(), "the request reached the administration URL");
+        assertNull(adminAuth.get(),
+                "the FHIR session's bearer token must not be sent to a separate administration origin");
+    }
+
+    @Test
+    @DisplayName("An administration URL on the same origin still gets the credentials")
+    void administrationOnSameOriginGetsCredentials() throws Exception {
+        try (JdkHttpRestClient client = new JdkHttpRestClient(baseUrl, 5_000,
+                new BearerServerAuthentication("fhir-token").requestHeaders(), null,
+                new RestOutcomeParser(), baseUrl + "/admin")) {
+            RestResponse response = client.execute(RestRequest
+                    .builder(RestMethod.GET, "status").administration().build());
+            assertTrue(response.isSuccess(), "HTTP " + response.statusCode());
+        }
+
+        assertEquals("/fhir/admin/status", lastPath.get());
+        assertEquals("Bearer fhir-token", lastAuthorization.get(),
+                "same-origin administration is the same server and keeps its credentials");
+    }
+
+    private static void respondOk(HttpExchange exchange) throws IOException {
+        byte[] bytes = "{}".getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/fhir+json");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+            out.write(bytes);
         }
     }
 

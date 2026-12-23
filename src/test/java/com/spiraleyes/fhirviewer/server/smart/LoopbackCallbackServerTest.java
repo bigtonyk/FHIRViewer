@@ -49,6 +49,36 @@ class LoopbackCallbackServerTest {
     }
 
     @Test
+    @DisplayName("A callback from a different issuer is rejected")
+    void issuerMismatchIsRejected() throws Exception {
+        try (LoopbackCallbackServer server = new LoopbackCallbackServer(
+                "state-1", null, "https://auth.example.com")) {
+            server.start();
+            int status = get(server.redirectUri()
+                    + "?code=code&state=state-1&iss=https%3A%2F%2Fother.example.com");
+            assertEquals(400, status);
+            SmartAuthorizationException failure = assertThrows(SmartAuthorizationException.class,
+                    () -> server.await(5, TimeUnit.SECONDS));
+            assertEquals(SmartAuthorizationException.Kind.INVALID_CALLBACK, failure.kind());
+        }
+    }
+
+    @Test
+    @DisplayName("A callback whose iss matches the expected issuer succeeds")
+    void matchingIssuerSucceeds() throws Exception {
+        try (LoopbackCallbackServer server = new LoopbackCallbackServer(
+                "state-2", null, "https://auth.example.com")) {
+            server.start();
+            get(server.redirectUri() + "?code=code-iss&state=state-2"
+                    + "&iss=https%3A%2F%2Fauth.example.com");
+            LoopbackCallbackServer.CallbackOutcome outcome =
+                    server.await(5, TimeUnit.SECONDS);
+            assertTrue(outcome instanceof LoopbackCallbackServer.CallbackOutcome.Success success
+                    && success.code().equals("code-iss"), String.valueOf(outcome));
+        }
+    }
+
+    @Test
     @DisplayName("An OAuth error callback surfaces the server's refusal")
     void oauthErrorSurfacesRefusal() throws Exception {
         try (LoopbackCallbackServer server = new LoopbackCallbackServer("state-9")) {

@@ -30,10 +30,13 @@ public final class SmartAuthorizationSession {
     private final String subject;
     private final String tokenEndpoint;
     private final String clientId;
+    private final String revocationEndpoint;
+    private final String requestedScope;
     private volatile SmartTokenResponse tokens;
     private volatile String grantedScope;
     private volatile String refreshToken;
     private volatile Instant expiresAt;
+    private volatile Instant issuedAt;
     private volatile boolean loggedOut;
 
     /**
@@ -46,7 +49,7 @@ public final class SmartAuthorizationSession {
      */
     public SmartAuthorizationSession(String fhirBaseUrl, SmartTokenResponse tokens,
             String subject) {
-        this(fhirBaseUrl, tokens, subject, null, null);
+        this(fhirBaseUrl, tokens, subject, null, null, null);
     }
 
     /**
@@ -60,6 +63,44 @@ public final class SmartAuthorizationSession {
      */
     public SmartAuthorizationSession(String fhirBaseUrl, SmartTokenResponse tokens,
             String subject, String tokenEndpoint, String clientId) {
+        this(fhirBaseUrl, tokens, subject, tokenEndpoint, clientId, null);
+    }
+
+    /**
+     * A session that can renew itself and, when the server published one, revoke its
+     * tokens at logout.
+     *
+     * @param fhirBaseUrl the FHIR base URL this session belongs to
+     * @param tokens the grant; never {@code null}
+     * @param subject the validated {@code sub} claim, or {@code null}
+     * @param tokenEndpoint the token endpoint that issued the grant, or {@code null}
+     * @param clientId the public client id the grant was issued to, or {@code null}
+     * @param revocationEndpoint the server's revocation endpoint, or {@code null} when none
+     */
+    public SmartAuthorizationSession(String fhirBaseUrl, SmartTokenResponse tokens,
+            String subject, String tokenEndpoint, String clientId,
+            String revocationEndpoint) {
+        this(fhirBaseUrl, tokens, subject, tokenEndpoint, clientId, revocationEndpoint, null);
+    }
+
+    /**
+     * A session that also knows the scope list the launch requested.
+     *
+     * <p>Kept so the Session panel can show requested scopes beside the granted ones and
+     * name what the server did not grant. The server's granted scope is still reported
+     * exactly as the token response stated it.</p>
+     *
+     * @param fhirBaseUrl the FHIR base URL this session belongs to
+     * @param tokens the grant; never {@code null}
+     * @param subject the validated {@code sub} claim, or {@code null}
+     * @param tokenEndpoint the token endpoint that issued the grant, or {@code null}
+     * @param clientId the public client id the grant was issued to, or {@code null}
+     * @param revocationEndpoint the server's revocation endpoint, or {@code null} when none
+     * @param requestedScope the scope list the authorization request asked for, or {@code null}
+     */
+    public SmartAuthorizationSession(String fhirBaseUrl, SmartTokenResponse tokens,
+            String subject, String tokenEndpoint, String clientId,
+            String revocationEndpoint, String requestedScope) {
         if (fhirBaseUrl == null || fhirBaseUrl.isBlank()) {
             throw new IllegalArgumentException("A FHIR base URL is required.");
         }
@@ -70,9 +111,12 @@ public final class SmartAuthorizationSession {
         this.subject = subject == null || subject.isBlank() ? null : subject.strip();
         this.tokenEndpoint = blankToNull(tokenEndpoint);
         this.clientId = blankToNull(clientId);
+        this.revocationEndpoint = blankToNull(revocationEndpoint);
+        this.requestedScope = blankToNull(requestedScope);
         this.refreshToken = blankToNull(tokens.refreshToken());
         this.grantedScope = tokens.grantedScope();
         this.expiresAt = tokens.expiresAt().orElse(null);
+        this.issuedAt = Instant.now();
         this.tokens = tokens;
     }
 
@@ -81,14 +125,20 @@ public final class SmartAuthorizationSession {
         return fhirBaseUrl;
     }
 
-    /** The bearer token, for the Authorization header. Never logged. */
+    /** The bearer token, for the Authorization header, or {@code null} after logout. Never logged. */
     public String accessToken() {
-        return tokens.accessToken();
+        SmartTokenResponse current = tokens;
+        return current == null ? null : current.accessToken();
     }
 
     /** What the server granted, which may differ from what was requested. */
     public String grantedScope() {
         return grantedScope;
+    }
+
+    /** The scope list the authorization request asked for, or {@code null} when unrecorded. */
+    public String requestedScope() {
+        return requestedScope;
     }
 
     /** The patient context, when the server supplied one with the first grant. */
@@ -114,6 +164,16 @@ public final class SmartAuthorizationSession {
     /** When the access token stops working, or empty when unstated. */
     public Optional<Instant> expiresAt() {
         return Optional.ofNullable(expiresAt);
+    }
+
+    /**
+     * When the current access token was received, for the lifetime dashboard.
+     *
+     * <p>Set again on every successful renewal, so the progress bar shows the renewed
+     * token's lifetime rather than the original grant's.</p>
+     */
+    public Optional<Instant> issuedAt() {
+        return Optional.ofNullable(issuedAt);
     }
 
     /** True once {@link #logout()} has cleared this session. */
@@ -179,11 +239,13 @@ public final class SmartAuthorizationSession {
     public synchronized boolean refresh(SmartTokenExchangeService exchange, String staleToken)
             throws SmartAuthorizationException {
         Objects.requireNonNull(exchange, "exchange");
-        if (staleToken != null && !staleToken.equals(tokens.accessToken())) {
-            return true;
-        }
         if (!canRefresh()) {
             return false;
+        }
+        SmartTokenResponse current = tokens;
+        if (staleToken != null && (current == null
+                || !staleToken.equals(current.accessToken()))) {
+            return true;
         }
         SmartTokenResponse renewed;
         try {
@@ -207,25 +269,98 @@ public final class SmartAuthorizationSession {
             grantedScope = renewed.grantedScope();
         }
         expiresAt = renewed.expiresAt().orElse(null);
+        issuedAt = Instant.now();
         tokens = renewed;
         return true;
     }
 
     /**
-     * Clears local session state; the refresh token is dropped with it.
+     * Clears local session state: the access token and refresh token are dropped with it.
      *
      * <p>Not synchronized: a renewal holds the session's lock across a network call, and
      * logging out from the UI thread must not wait for it. A renewal that finishes after
      * this sees {@link #isLoggedOut()} and keeps nothing.</p>
+     *
+     * @return what to send to the revocation endpoint when the server published one and a
+     *         token was held, or {@code null} when nothing can be revoked
      */
-    public void logout() {
+    public PendingRevocation logout() {
+        if (loggedOut) {
+            return null;
+        }
+        SmartTokenResponse current = tokens;
+        String heldRefresh = refreshToken;
         loggedOut = true;
         refreshToken = null;
+        tokens = null;
+        expiresAt = null;
+        issuedAt = null;
+        grantedScope = null;
+        if (current == null || current.accessToken() == null
+                || current.accessToken().isBlank()
+                || revocationEndpoint == null || clientId == null) {
+            return null;
+        }
+        return new PendingRevocation(revocationEndpoint, clientId,
+                current.accessToken(), heldRefresh);
+    }
+
+    /**
+     * The tokens a logout removed and the endpoint that can revoke them.
+     *
+     * <p>Carried out of {@link #logout()} so revocation can happen off the UI thread: the
+     * local session is already cleared when this is returned, and the server call is
+     * best-effort. Never printed, since it holds the raw tokens.</p>
+     */
+    public record PendingRevocation(String revocationEndpoint, String clientId,
+            String accessToken, String refreshToken) {
+        /** Never prints a token. */
+        @Override
+        public String toString() {
+            return "PendingRevocation[endpoint=" + revocationEndpoint + "]";
+        }
+    }
+
+    /**
+     * Revokes the access and refresh tokens a logout dropped, best-effort.
+     *
+     * <p>Never throws: the local session is gone either way, and a server that refuses or
+     * cannot be reached must not turn a completed logout into an error. Each token is tried
+     * separately so one refusal does not skip the other.</p>
+     */
+    public static void revokeQuietly(SmartTokenExchangeService exchange,
+            PendingRevocation pending) {
+        if (exchange == null || pending == null) {
+            return;
+        }
+        try {
+            exchange.revoke(pending.revocationEndpoint(), pending.clientId(),
+                    pending.accessToken(), "access_token");
+        } catch (SmartAuthorizationException | RuntimeException ignored) {
+            // Best effort: the local session is already cleared.
+        }
+        if (pending.refreshToken() != null && !pending.refreshToken().isBlank()) {
+            try {
+                exchange.revoke(pending.revocationEndpoint(), pending.clientId(),
+                        pending.refreshToken(), "refresh_token");
+            } catch (SmartAuthorizationException | RuntimeException ignored) {
+                // Best effort: the local session is already cleared.
+            }
+        }
+    }
+
+    /** The revocation endpoint this session can use, or empty when none was published. */
+    public Optional<String> revocationEndpoint() {
+        return Optional.ofNullable(revocationEndpoint);
     }
 
     /** A short description; never includes any token or subject. */
     public String describe() {
-        return tokens.describe() + (loggedOut ? " (logged out)" : "");
+        SmartTokenResponse current = tokens;
+        if (current == null) {
+            return "Session cleared (logout)";
+        }
+        return current.describe() + (loggedOut ? " (logged out)" : "");
     }
 
     private static String blankToNull(String value) {

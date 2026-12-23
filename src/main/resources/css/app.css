@@ -176,6 +176,15 @@
     -fx-text-fill: -warning;
 }
 
+.scope-warnings {
+    -fx-background-color: -surface-alt;
+    -fx-background-radius: 6;
+    -fx-border-color: -border;
+    -fx-border-radius: 6;
+    -fx-border-width: 1;
+    -fx-padding: 8 10 8 10;
+}
+
 .titled-pane {
     -fx-text-fill: -text-strong;
 }

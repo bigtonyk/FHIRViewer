@@ -11,8 +11,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Builds the authorization request for both launch modes and asserts what
- * each sends: standalone sends {@code aud} and no {@code launch}; EHR launch
- * sends {@code launch} and no {@code aud}.
+ * each sends: both send {@code aud}; only EHR launch sends {@code launch}.
  */
 class SmartAuthorizationFlowTest {
 
@@ -74,8 +73,8 @@ class SmartAuthorizationFlowTest {
     }
 
     @Test
-    @DisplayName("EHR launch sends launch token and no aud")
-    void ehrLaunchSendsLaunchNotAudience() throws Exception {
+    @DisplayName("EHR launch sends the launch token and aud")
+    void ehrLaunchSendsLaunchAndAudience() throws Exception {
         SmartAuthorizationRequest request = SmartAuthorizationFlow.requestFor(
                 ehrLaunch(), discovered(), authState(), pkce(),
                 "http://127.0.0.1:54321/callback");
@@ -84,8 +83,8 @@ class SmartAuthorizationFlowTest {
         java.util.Map<String, String> params = paramsOf(uri);
         assertEquals("launch-xyz-789", params.get("launch"),
                 "EHR launch sends the EHR launch token: " + params);
-        assertFalse(params.containsKey("aud"),
-                "EHR launch sends no aud: " + params);
+        assertEquals("https://example.org/fhir", params.get("aud"),
+                "EHR launch sends the issuer as aud: " + params);
     }
 
     @Test

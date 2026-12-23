@@ -16,10 +16,13 @@ import com.spiraleyes.fhirviewer.server.ServerCredentialSaver;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.server.ServerPassphrase;
 import com.spiraleyes.fhirviewer.server.smart.SmartFhirAccess;
+import com.spiraleyes.fhirviewer.server.smart.SmartLaunchHandlerRegistrar;
+import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
 import com.spiraleyes.fhirviewer.server.smart.SmartLaunchStore;
 import com.spiraleyes.fhirviewer.server.smart.SmartSessionHolder;
 import com.spiraleyes.fhirviewer.service.FhirService;
 
+import javafx.scene.control.Alert;
 import javafx.stage.Stage;
 
 /**
@@ -117,11 +120,23 @@ final class ServerScreens {
      * configured, not a second discovery.</p>
      */
     void smartWorkbench() {
+        smartWorkbench(null);
+    }
+
+    /**
+     * Opens the SMART Launch Workbench, optionally started by a {@code fhirviewer://} EHR
+     * launch link. The link is applied once the dialog is on screen, so discovery has a
+     * visible workbench to report into.
+     */
+    void smartWorkbench(SmartLaunchLink link) {
         SmartLaunchDialog dialog = new SmartLaunchDialog(
                 new SmartLaunchStore(smartLaunchFile.get()),
                 new SmartFhirAccess(serverService.registry()), smartSessions);
         dialog.initOwner(owner);
         dialog.setGuideOpener(this::openGuide);
+        if (link != null) {
+            dialog.setOnShown(event -> dialog.startEhrLaunch(link));
+        }
         DialogTheme.apply(dialog.getDialogPane(), themeManager);
         dialog.showAndWait();
 
@@ -144,6 +159,31 @@ final class ServerScreens {
             status.accept("Showing " + result.resourceLabel()
                     + ", read through the authorized SMART session.");
         }
+    }
+
+    /** Registers {@code fhirviewer://} for the current user, so an EHR can start a launch. */
+    void registerSmartLaunchHandler() {
+        showHandlerResult(new SmartLaunchHandlerRegistrar().register());
+    }
+
+    /** Removes the per-user {@code fhirviewer://} registration. */
+    void unregisterSmartLaunchHandler() {
+        showHandlerResult(new SmartLaunchHandlerRegistrar().unregister());
+    }
+
+    private void showHandlerResult(SmartLaunchHandlerRegistrar.Result result) {
+        status.accept(result.message());
+        if (result.registered()) {
+            return;
+        }
+        // Only a failure interrupts with a dialog: the status bar can be missed, and a
+        // handler that silently did not register would fail later in the EHR's browser.
+        Alert alert = new Alert(Alert.AlertType.WARNING, result.message());
+        alert.initOwner(owner);
+        alert.setTitle("FHIRViewer");
+        alert.setHeaderText("The fhirviewer:// launch handler was not registered");
+        DialogTheme.apply(alert.getDialogPane(), themeManager);
+        alert.showAndWait();
     }
 
     /**

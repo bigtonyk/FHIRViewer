@@ -11,10 +11,10 @@ package com.spiraleyes.fhirviewer.server.smart;
  *       directly. Phase 00 §11 calls this the honest name for what FHIRViewer can do
  *       unaided.</li>
  *   <li>{@link #EHR_LAUNCH} — an EHR starts the application with a {@code launch} and an
- *       {@code iss} parameter and the client continues that context. Real EHR launch needs
- *       an inbound URI or a protocol handler, which Phase 05 addresses; the simulation mode
- *       here supplies the same parameters by hand so the rest of the flow can be built and
- *       tested against a real authorization server.</li>
+ *       {@code iss} parameter and the client continues that context. A real launch arrives
+ *       through the registered {@code fhirviewer://} handler (see
+ *       {@link SmartLaunchLink}); the workbench form can also supply the same two
+ *       parameters by hand for a simulated launch.</li>
  * </ul>
  *
  * <p>It lives in {@code server} rather than {@code ui} for the same reason
@@ -25,7 +25,7 @@ package com.spiraleyes.fhirviewer.server.smart;
 public enum SmartLaunchMode {
 
     STANDALONE("Standalone launch"),
-    EHR_LAUNCH("EHR launch (simulated)");
+    EHR_LAUNCH("EHR launch");
 
     private final String label;
 

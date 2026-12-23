@@ -267,6 +267,14 @@ final class MainMenuFactory {
         MenuItem smartWorkbench = new MenuItem("SMART Launch Workbench...");
         smartWorkbench.setOnAction(event -> serverScreens.smartWorkbench());
 
+        // Real EHR launch: an EHR opens fhirviewer://launch?iss=...&launch=... and the OS
+        // starts this application with that link. Registration is per user, so it needs no
+        // administrator rights; the second item removes it again.
+        MenuItem registerHandler = new MenuItem("Register fhirviewer:// Launch Handler");
+        registerHandler.setOnAction(event -> serverScreens.registerSmartLaunchHandler());
+        MenuItem unregisterHandler = new MenuItem("Remove fhirviewer:// Launch Handler");
+        unregisterHandler.setOnAction(event -> serverScreens.unregisterSmartLaunchHandler());
+
         // Resource actions, enabled only when the displayed resource came from a server.
         items.refreshFromServer().setOnAction(event -> serverResourceActions.refresh());
         items.patchOnServer().setOnAction(event -> serverResourceActions.patch());
@@ -282,7 +290,8 @@ final class MainMenuFactory {
                 new SeparatorMenuItem(), serverStatus, runOperation,
                 new SeparatorMenuItem(), restConsole,
                 new SeparatorMenuItem(), scriptingConsole,
-                new SeparatorMenuItem(), smartWorkbench);
+                new SeparatorMenuItem(), smartWorkbench,
+                registerHandler, unregisterHandler);
     }
 
     private Menu buildHelpMenu() {

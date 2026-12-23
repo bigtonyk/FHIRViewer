@@ -3,6 +3,7 @@ package com.spiraleyes.fhirviewer.ui;
 import java.util.List;
 import java.util.UUID;
 
+import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Control;
@@ -12,6 +13,7 @@ import javafx.scene.control.TextField;
 import javafx.scene.control.Tooltip;
 import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
+import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 
@@ -56,6 +58,7 @@ final class SmartLaunchFormPanel {
     private final TextField clientIdField = new TextField();
     private final TextField redirectUriField = new TextField();
     private final TextField scopesField = new TextField();
+    private final Button chooseScopesButton = new Button("Choose scopes...");
     private final TextField launchField = new TextField();
     private final TextField audienceField = new TextField();
     private final TextArea parametersArea = new TextArea();
@@ -104,11 +107,12 @@ final class SmartLaunchFormPanel {
         launchLabel = rowLabel("Launch parameter");
         audienceLabel = rowLabel("Audience (aud)");
         launchField.setTooltip(new Tooltip(
-                "Only an EHR launch carries one. Real EHR launch arrives in Phase 05; until "
-                        + "then this is how a simulated launch supplies the same parameter."));
+                "Only an EHR launch carries one. A real launch fills this in from the "
+                        + "fhirviewer:// link the EHR opened; you can also type one to "
+                        + "simulate an EHR launch."));
         audienceField.setTooltip(new Tooltip(
                 "Only a standalone launch sends an audience. An EHR launch gets its resource "
-                        + "server from the issuer instead, and sending both can be refused."));
+                        + "server from the issuer instead."));
 
         publicHint = new Label("This is a public desktop client: there is no client secret to "
                 + "type, and none is stored. Only the public client id belongs here.");
@@ -150,7 +154,12 @@ final class SmartLaunchFormPanel {
         addRow(grid, row++, "Launch mode", modeBox);
         addRow(grid, row++, "Client ID", clientIdField);
         addRow(grid, row++, "Redirect URI", redirectUriField);
-        addRow(grid, row++, "Scopes", scopesField);
+        chooseScopesButton.setMinWidth(Region.USE_PREF_SIZE);
+        chooseScopesButton.setTooltip(new Tooltip(
+                "Pick scopes from the server's scopes_supported list after Discover."));
+        HBox scopeRow = new HBox(8, scopesField, chooseScopesButton);
+        HBox.setHgrow(scopesField, Priority.ALWAYS);
+        addRow(grid, row++, "Scopes", scopeRow);
         // Both conditional rows increment the counter, exactly as the credential rows in
         // ServerFormPanel: two additions without it would draw the labels on top of each
         // other in one cell.
@@ -216,6 +225,10 @@ final class SmartLaunchFormPanel {
 
     TextField scopesField() {
         return scopesField;
+    }
+
+    Button chooseScopesButton() {
+        return chooseScopesButton;
     }
 
     TextField launchField() {

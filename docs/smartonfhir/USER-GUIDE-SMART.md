@@ -23,7 +23,7 @@ ordinary server features, and this guide is the SMART on-ramp.
 6. [Authorize in the system browser](#authorize-in-the-system-browser)
 7. [Inspect what you were granted](#inspect-what-you-were-granted)
 8. [Read a resource through the authorized session](#read-a-resource-through-the-authorized-session)
-9. [EHR launch simulation](#ehr-launch-simulation)
+9. [EHR launch: link and simulation](#ehr-launch-link-and-simulation)
 10. [Federated login with Smile CDR](#federated-login-with-smile-cdr)
 11. [Log out and start again](#log-out-and-start-again)
 12. [Sample workflows](#sample-workflows)
@@ -43,7 +43,8 @@ replace **File → Open from FHIR Server...** or the server plugins. It adds:
 - **Discovery** of a server's SMART metadata from `/.well-known/smart-configuration`.
 - **Authorization Code with PKCE S256** against a public (client-side) client, with no client
   secret and no saved credentials.
-- **Standalone launch** and **EHR launch simulation** modes.
+- **Standalone launch** and **EHR launch** modes, including real launch links through the
+  `fhirviewer://` handler.
 - **Authorized reads** of the patient context the token grants, through the existing viewer.
 - **Scripted reads and writes** through the same session: the Scripting Console's `smart`
   binding creates, updates, patches and deletes under the token's scopes, with its own
@@ -62,10 +63,11 @@ unchanged.
 | **Standalone** | An issuer URL and a client ID | `aud` (the FHIR base URL), `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, PKCE S256 | You sign in as yourself to a server that already knows you. |
 | **EHR launch** | An issuer URL, a client ID, and a `launch` token | `launch` (the opaque context token), no `aud` | You simulate what an EHR does when it hands FQ a launch context and expects the patient it is visiting. |
 
-Standalone is the normal case for a desktop application. EHR launch is a client-side
-simulation only — FHIRViewer is not an EHR and does not receive an inbound launch URI from a
-real EHR. Use a documented SMART test launcher or compatible test harness for end-to-end
-testing, and never claim a manually-entered launch token is equivalent to a valid EHR launch.
+Standalone is the normal case for a desktop application. EHR launch works two ways. An EHR
+can open a `fhirviewer://launch?iss=...&launch=...` link that starts FHIRViewer with the
+launch filled in, or you can type `iss` and `launch` in the Workbench to simulate one.
+FHIRViewer is not an EHR, and a typed launch token is not a substitute for a real EHR
+launch.
 
 ---
 
@@ -149,6 +151,26 @@ You need a SMART-enabled FHIR server and a registered **public** OAuth client on
    document) are listed beside the metadata so you can see exactly what was wrong — and the
    panel never reports a problem the document did not actually contain.
 
+### Pick scopes from what the server advertises
+
+After Discover, **Choose scopes...** beside the Scopes field becomes available. The picker
+lists the server's `scopes_supported` values under headings: Launch context, Patient, User,
+System, Identity and Renewal. Scopes already in the form start ticked. A custom scope can be
+added for a server whose list is incomplete. **Apply scopes** merges the ticked scopes into
+the Scopes field without duplicates.
+
+The Workbench warns, but never blocks the launch, when:
+
+- the mode is **EHR launch** and no launch context scope (for example `launch/patient`) is
+  requested;
+- a requested scope is not in the server's `scopes_supported` list. A requested wildcard is
+  not judged, because the server may accept it or narrow it.
+
+Warnings appear in their own **Scope warnings** area above the form, separate from the
+status line, so they stay on screen after Discover and Validate until the scope list or
+mode is changed. The status line still reports the last action. Warnings are also recorded
+in the Diagnostics tab.
+
 ### What a successful discovery looks like
 
 - The Capabilities panel shows the full document.
@@ -189,11 +211,13 @@ itself:
 | Field | Meaning |
 |---|---|
 | State | Whether the session is active or has been logged out, and whether it can renew itself |
+| Scopes requested | The scopes the authorization request asked for |
 | Granted scopes | The scopes the server granted (which may differ from what you asked for) |
+| Not granted | Requested scopes the server did not grant, or a note that all were granted; hidden when the server did not state what it granted |
 | Patient | The patient context, when the server supplied one |
 | Encounter | The encounter context, when supplied |
 | User | The `sub` claim from the ID token, when identity scopes were requested |
-| Token expiry | When the access token stops working, or a note that the server did not state a lifetime |
+| Token lifetime | A live countdown to expiry, a progress bar for the token's lifetime, the exact expiry time, and a **Refresh token** button |
 
 - A launch can succeed with **no patient context**. That is a normal outcome, not a bug: it
   happens for identity-scoped launches that did not request `launch/patient`. The Session
@@ -206,10 +230,17 @@ itself:
 ### Session renewal
 
 Some servers issue very short-lived access tokens; Smile CDR's default is about a minute.
+The **Token lifetime** section of the Session panel counts down every second, so you can see
+the token running out. If the server issued a **refresh token**, you can also choose
+**Refresh token** to renew it before it expires. The button is disabled when the server
+issued no refresh token, or while a renewal is already running.
+
 If the server also issued a **refresh token**, the session renews itself:
 
 - Before a read or write, a token that has expired, or will within 15 seconds, is renewed
   first with `grant_type=refresh_token` and the client id. No secret is sent.
+- **Refresh token** in the Session panel renews the token at any time, not only when it has
+expired. The countdown restarts from the new expiry.
 - If the server answers **401** to a token that has not expired (it was revoked early), the
   session renews once and retries the request once. A second 401 is reported as it is.
 - A new refresh token from the server replaces the old one. The patient, encounter and user
@@ -241,23 +272,50 @@ session can renew itself. Renewals appear in the Diagnostics tab, with tokens re
 ---
 
 
-## EHR launch simulation
+## EHR launch: link and simulation
+
+### Start from an EHR link
+
+FHIRViewer can register itself as the handler for the `fhirviewer://` URL scheme. An EHR or
+SMART test launcher then starts a launch by opening
+`fhirviewer://launch?iss=https%3A%2F%2Fehr.example.com%2Ffhir&launch=<token>`. Both `iss`
+and `launch` are required; the issuer must be a valid FHIR base URL.
+
+1. Register the handler for your user account: **Tools → Register fhirviewer:// Launch
+   Handler**. No administrator rights are needed. **Tools → Remove fhirviewer:// Launch
+   Handler** removes it again.
+   - On Windows this writes `HKCU\Software\Classes\fhirviewer`.
+   - On Linux this writes `~/.local/share/applications/fhirviewer-launch-handler.desktop`
+     and selects it with `xdg-mime`.
+   - On macOS the scheme must be declared in the application bundle's `Info.plist`
+     (`CFBundleURLTypes`); the menu reports this and registers nothing.
+2. Configure the EHR to open the link with the `iss` and `launch` it wants to send.
+3. When the link opens, FHIRViewer starts the SMART Launch Workbench with a new, unsaved EHR
+   launch: the issuer and launch token come from the link, and the client ID, scopes and
+   other registration fields are copied from a saved EHR launch for the same issuer when
+   one exists. Discovery starts at once.
+4. Choose **Authorize** when discovery finishes. Choose **Save** if you want to keep the
+   client registration for the next launch.
+
+Each link creates a new configuration and never overwrites a saved launch, because the
+launch token is single use. Extra query parameters in the link are ignored.
+
+### Simulate an EHR launch
 
 1. Switch the Mode to **EHR launch**.
 2. Enter the **Issuer** and **Client ID** as usual.
 3. Paste the **Launch** token the EHR supplied. It is opaque and must be preserved exactly.
-4. Discover and authorize as normal. The Workbench sends the `launch` parameter and no `aud`,
-   exactly as a real EHR would.
+4. Discover and authorize as normal. The Workbench sends the `launch` parameter and the
+   issuer as `aud`.
 5. Any patient, encounter, or user context the server returns is shown in the Session
    panel. The Workbench distinguishes clearly between:
 
 - a standalone launch (sends `aud`, no `launch`),
-- an EHR launch simulation (sends `launch`, no `aud`),
+- an EHR launch (sends `launch` and the issuer as `aud`),
 - a successful authorization that happens to have no patient context.
 
 ### What EHR simulation does not do
 
-- It does not receive an inbound launch URI, so it is not a real EHR integration.
 - It does not prove compatibility with any vendor that is not a documented test harness.
 - It does not convert a manually-entered opaque token into a valid launch context — that is
   the server's job, and the Workbench cannot.
@@ -545,7 +603,10 @@ client secret, authorization header, or patient data.
 - **No `Accept` negotiation** beyond `application/json` for discovery.
 - **A non-matching document issuer is reported but not resolved.** The Workbench does not
   guess which address is right; that is a deployment decision.
-- **EHR launch is a client-side simulation only.** It does not integrate with a real EHR.
+- **A real EHR launch needs a registered handler and a configured client.** On Windows and
+  Linux register it from the Tools menu. On macOS add the `fhirviewer://` scheme to the
+  bundle's `Info.plist` by hand. Opening a link while FHIRViewer is already open starts a
+  second window.
 - **SMART writes need a writable configured server.** The console binds its write grant to the
   server selected in Tools > FHIR Servers, so an authorized SMART session alone cannot turn
   writes on; the write itself still goes only to the session's server.

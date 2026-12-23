@@ -2,6 +2,7 @@ package com.spiraleyes.fhirviewer.server.smart;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -49,6 +50,7 @@ class SmartSessionTest {
         session.logout();
 
         assertTrue(session.isLoggedOut());
+        assertNull(session.accessToken(), "logout must drop the access token from memory");
         assertFalse(session.isExpired(), "a logged-out session reports logged out, not expired");
 
         SmartTokenResponse expired = new SmartTokenResponse("tok-3", "Bearer", -10L,
@@ -63,6 +65,24 @@ class SmartSessionTest {
                 new SmartAuthorizationSession("https://fhir.example.com", timeless, null);
         assertFalse(noExpiry.isExpired(), "no stated expiry never reports expired");
         assertTrue(noExpiry.expiresAt().isEmpty());
+    }
+
+    @Test
+    @DisplayName("Logout returns the tokens to revoke when the server published an endpoint")
+    void logoutReturnsPendingRevocation() {
+        SmartAuthorizationSession session = new SmartAuthorizationSession(
+                "https://fhir.example.com", tokens("tok-revoke"), null,
+                "https://auth.example.com/token", "public-client",
+                "https://auth.example.com/revoke");
+
+        SmartAuthorizationSession.PendingRevocation pending = session.logout();
+        assertTrue(session.isLoggedOut());
+        assertNull(session.accessToken());
+        assertEquals("https://auth.example.com/revoke", pending.revocationEndpoint());
+        assertEquals("public-client", pending.clientId());
+        assertEquals("tok-revoke", pending.accessToken());
+        assertEquals("refresh-1", pending.refreshToken());
+        assertNull(session.logout(), "a second logout has nothing left to revoke");
     }
 
     @Test

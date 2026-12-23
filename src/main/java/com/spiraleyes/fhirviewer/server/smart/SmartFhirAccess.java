@@ -53,6 +53,15 @@ public final class SmartFhirAccess {
      */
     static final Duration RENEWAL_MARGIN = Duration.ofSeconds(15);
 
+    /** FHIR resource type names start uppercase and continue with letters. */
+    private static final java.util.regex.Pattern RESOURCE_TYPE =
+            java.util.regex.Pattern.compile("[A-Z][A-Za-z]+");
+
+    /** FHIR resource ids: 1 to 64 characters from letters, digits, hyphen and dot. */
+    private static final java.util.regex.Pattern RESOURCE_ID =
+            java.util.regex.Pattern.compile("[A-Za-z0-9\\-.]{1,64}");
+
+
     private final FhirServerPluginRegistry registry;
     private final SmartDiagnostics diagnostics;
     private final SmartTokenExchangeService tokenExchange;
@@ -112,9 +121,10 @@ public final class SmartFhirAccess {
         if (patientId == null || patientId.isBlank()) {
             return Optional.empty();
         }
+        String validId = requireId(patientId);
         return recorded(session, "Reading the patient context through the authorized session",
-                "GET " + session.fhirBaseUrl() + "/Patient/" + patientId,
-                () -> readGranted(session, "Patient", patientId));
+                "GET " + session.fhirBaseUrl() + "/Patient/" + validId,
+                () -> readGranted(session, "Patient", validId));
     }
 
     /**
@@ -137,15 +147,9 @@ public final class SmartFhirAccess {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(resourceType, "resourceType");
         Objects.requireNonNull(resourceId, "resourceId");
-        if (resourceType.isBlank()) {
-            throw new IllegalArgumentException("A resource type is required for a read.");
-        }
-        if (resourceId.isBlank()) {
-            throw new IllegalArgumentException("A resource id is required for a read.");
-        }
+        String type = requireType(resourceType);
+        String id = requireId(resourceId);
         requireUsable(session);
-        String type = resourceType.strip();
-        String id = resourceId.strip();
         return recorded(session, "Reading " + type + " through the authorized session",
                 "GET " + session.fhirBaseUrl() + "/" + type + "/" + id,
                 () -> readGranted(session, type, id));
@@ -292,7 +296,7 @@ public final class SmartFhirAccess {
         if (id == null || !id.hasIdPart()) {
             throw new IllegalArgumentException("A write needs a resource with a server id.");
         }
-        String resourceId = id.getIdPart();
+        String resourceId = requireId(id.getIdPart());
         requireUsable(session);
         return recorded(session, activity + " " + type + "/" + resourceId
                 + " through the authorized session",
@@ -308,14 +312,24 @@ public final class SmartFhirAccess {
         if (resourceType == null || resourceType.isBlank()) {
             throw new IllegalArgumentException("A resource type is required.");
         }
-        return resourceType.strip();
+        String type = resourceType.strip();
+        if (!RESOURCE_TYPE.matcher(type).matches()) {
+            throw new IllegalArgumentException("The resource type \"" + type
+                    + "\" is not a FHIR resource type name, for example Patient.");
+        }
+        return type;
     }
 
     private static String requireId(String resourceId) {
         if (resourceId == null || resourceId.isBlank()) {
             throw new IllegalArgumentException("A resource id is required.");
         }
-        return resourceId.strip();
+        String id = resourceId.strip();
+        if (!RESOURCE_ID.matcher(id).matches()) {
+            throw new IllegalArgumentException("The resource id \"" + id
+                    + "\" is not a valid FHIR id (letters, digits, hyphen and dot only).");
+        }
+        return id;
     }
 
     /** The origin a write is addressed to, always on this session's own server. */

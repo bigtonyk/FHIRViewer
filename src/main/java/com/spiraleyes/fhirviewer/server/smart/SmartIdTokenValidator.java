@@ -7,11 +7,10 @@ import java.util.List;
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.JWSVerifier;
 import com.nimbusds.jose.crypto.ECDSAVerifier;
-import com.nimbusds.jose.crypto.MACVerifier;
 import com.nimbusds.jose.crypto.RSASSAVerifier;
 import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.JWK;
-import com.nimbusds.jose.jwk.OctetSequenceKey;
+import com.nimbusds.jose.jwk.KeyUse;
 import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jwt.JWT;
 import com.nimbusds.jwt.JWTClaimsSet;
@@ -41,7 +40,8 @@ public final class SmartIdTokenValidator {
      * @param idToken the compact JWT; never blank
      * @param expectedIssuer the issuer from discovery; never blank
      * @param expectedAudience the client id; never blank
-     * @param expectedNonce the nonce from the authorize request; never blank
+     * @param expectedNonce the nonce from the authorize request, or {@code null} when no
+     *        nonce was sent (no OIDC scope requested)
      * @param jwks the server's key set, or {@code null} when unpublished
      * @return the validated claims
      * @throws SmartAuthorizationException when validation fails
@@ -52,14 +52,18 @@ public final class SmartIdTokenValidator {
         require(idToken, "An identity token is required.");
         require(expectedIssuer, "An expected issuer is required.");
         require(expectedAudience, "An expected audience is required.");
-        require(expectedNonce, "An expected nonce is required.");
         SignedJWT jwt = parseSigned(idToken.strip());
         verifySignature(jwt, jwks);
         JWTClaimsSet claims = claimsOf(jwt);
         checkIssuer(claims, expectedIssuer.strip());
         checkAudience(claims, expectedAudience.strip());
+        checkIssuedAt(claims);
+        checkNotBefore(claims);
         checkExpiry(claims);
-        checkNonce(claims, expectedNonce);
+        checkAuthorizedParty(claims, expectedAudience.strip());
+        if (expectedNonce != null && !expectedNonce.isBlank()) {
+            checkNonce(claims, expectedNonce);
+        }
         return claims;
     }
 
@@ -103,9 +107,20 @@ public final class SmartIdTokenValidator {
                     "The identity token cannot be verified: the server publishes no key set.");
         }
         String keyId = jwt.getHeader().getKeyID();
+        String algorithm = jwt.getHeader().getAlgorithm() == null
+                ? null : jwt.getHeader().getAlgorithm().getName();
         Exception lastProblem = null;
         for (JWK key : jwks) {
-            if (keyId != null && key.getKeyID() != null && !keyId.equals(key.getKeyID())) {
+            // A public JWKS must carry asymmetric signing keys. A symmetric (oct) key must
+            // never verify an identity token, and a key marked for other uses is skipped.
+            if (isSymmetric(key) || !usableForSigning(key)) {
+                continue;
+            }
+            if (keyId != null && !keyId.equals(key.getKeyID())) {
+                continue;
+            }
+            if (algorithm != null && key.getAlgorithm() != null
+                    && !algorithm.equals(key.getAlgorithm().getName())) {
                 continue;
             }
             JWSVerifier verifier;
@@ -132,18 +147,31 @@ public final class SmartIdTokenValidator {
                 lastProblem);
     }
 
-    /** A verifier for the key types servers publish; null when unknown. */
+    /** A verifier for the asymmetric key types servers publish; null when unknown. */
     static JWSVerifier verifierFor(JWK key) throws JOSEException {
+        if (isSymmetric(key)) {
+            return null;
+        }
         if (key instanceof RSAKey rsa) {
             return new RSASSAVerifier(rsa);
         }
         if (key instanceof ECKey ec) {
             return new ECDSAVerifier(ec);
         }
-        if (key instanceof OctetSequenceKey oct) {
-            return new MACVerifier(oct);
-        }
         return null;
+    }
+
+    /** True for a symmetric (oct) key, which a public JWKS must not publish. */
+    private static boolean isSymmetric(JWK key) {
+        return key != null
+                && "oct".equalsIgnoreCase(key.getKeyType() == null
+                        ? null : key.getKeyType().getValue());
+    }
+
+    /** True when the key declares no use, or declares that it signs. */
+    private static boolean usableForSigning(JWK key) {
+        KeyUse use = key.getKeyUse();
+        return use == null || KeyUse.SIGNATURE.equals(use);
     }
 
     private static void checkIssuer(JWTClaimsSet claims, String expected)
@@ -162,6 +190,53 @@ public final class SmartIdTokenValidator {
             throw new SmartAuthorizationException(
                     SmartAuthorizationException.Kind.ID_TOKEN_INVALID,
                     "The identity token was not issued for this client.");
+        }
+    }
+
+    private static void checkIssuedAt(JWTClaimsSet claims)
+            throws SmartAuthorizationException {
+        Date issuedAt = claims.getIssueTime();
+        if (issuedAt == null) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.ID_TOKEN_INVALID,
+                    "The identity token carries no issue time and cannot be trusted.");
+        }
+        if (issuedAt.getTime() - CLOCK_SKEW_SECONDS * 1000 > System.currentTimeMillis()) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.ID_TOKEN_INVALID,
+                    "The identity token was issued in the future.");
+        }
+    }
+
+    private static void checkNotBefore(JWTClaimsSet claims)
+            throws SmartAuthorizationException {
+        Date notBefore = claims.getNotBeforeTime();
+        if (notBefore != null
+                && notBefore.getTime() - CLOCK_SKEW_SECONDS * 1000 > System.currentTimeMillis()) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.ID_TOKEN_INVALID,
+                    "The identity token is not valid yet.");
+        }
+    }
+
+    private static void checkAuthorizedParty(JWTClaimsSet claims, String expected)
+            throws SmartAuthorizationException {
+        List<String> audience = claims.getAudience();
+        if (audience == null || audience.size() <= 1) {
+            return;
+        }
+        String authorizedParty;
+        try {
+            authorizedParty = claims.getStringClaim("azp");
+        } catch (ParseException e) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.ID_TOKEN_INVALID,
+                    "The identity token azp claim could not be read.", e);
+        }
+        if (!expected.equals(authorizedParty)) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.ID_TOKEN_INVALID,
+                    "The identity token names several audiences and no matching azp.");
         }
     }
 

@@ -98,6 +98,40 @@ public final class SmartTokenExchangeService {
         return grant(tokenEndpoint, form, "refresh");
     }
 
+    /**
+     * Revokes one token at the server's revocation endpoint (RFC 7009), as a public client.
+     *
+     * <p>Best-effort by nature: a server that refuses or cannot be reached leaves the local
+     * session cleared anyway. The body carries the token, a hint, and the client id, and no
+     * client secret.</p>
+     *
+     * @param revocationEndpoint the revocation URL from discovery; never blank
+     * @param clientId the public client id; never blank
+     * @param token the access or refresh token to revoke; never blank
+     * @param tokenTypeHint {@code access_token} or {@code refresh_token}
+     * @throws SmartAuthorizationException when the endpoint refuses, answers unusably, or
+     *         cannot be reached
+     */
+    public void revoke(String revocationEndpoint, String clientId, String token,
+            String tokenTypeHint) throws SmartAuthorizationException {
+        require(revocationEndpoint, "A revocation endpoint is required to revoke a token.");
+        require(clientId, "An OAuth client id is required to revoke a token.");
+        require(token, "A token is required to revoke it.");
+        String form = "token=" + encode(token)
+                + "&token_type_hint=" + encode(tokenTypeHint == null ? "" : tokenTypeHint)
+                + "&client_id=" + encode(clientId.strip());
+        URI endpoint = parseEndpoint(revocationEndpoint.strip());
+        HttpResponse<InputStream> response = post(endpoint, form);
+        String body = readCapped(response.body());
+        int status = response.statusCode();
+        if (status < 200 || status >= 300) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.TOKEN_EXCHANGE_FAILED,
+                    "The revocation endpoint refused the request (HTTP " + status + ")"
+                            + errorDetail(body) + ".");
+        }
+    }
+
     /** Posts one grant request and reads the grant, or the server's reason for refusing. */
     private SmartTokenResponse grant(String tokenEndpoint, String form, String what)
             throws SmartAuthorizationException {

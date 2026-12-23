@@ -45,6 +45,7 @@ import com.spiraleyes.fhirviewer.server.ServerDefinition;
 import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.server.smart.SmartFhirAccess;
+import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
 import com.spiraleyes.fhirviewer.server.smart.SmartLaunchStore;
 
 import javafx.application.HostServices;
@@ -696,6 +697,28 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     // ------------------------------------------------------------------
     // Opening and displaying resources
     // ------------------------------------------------------------------
+    /**
+     * Starts an EHR launch from a {@code fhirviewer://launch?iss=...&launch=...} link named
+     * on the command line, which is what the operating system passes when an EHR opens the
+     * registered scheme handler.
+     *
+     * <p>The launch link is invalid rather than a file when it has the {@code fhirviewer}
+     * scheme. A bad link reports why in the status bar and changes nothing else.</p>
+     *
+     * @param rawLink the link the operating system delivered
+     */
+    public void openSmartLaunchOnStartup(String rawLink) {
+        SmartLaunchLink link;
+        try {
+            link = SmartLaunchLink.parse(rawLink);
+        } catch (IllegalArgumentException invalid) {
+            setStatus("The launch link was refused: " + invalid.getMessage());
+            return;
+        }
+        setStatus("Opening the SMART Launch Workbench for " + link.issuer() + " ...");
+        serverScreens.smartWorkbench(link);
+    }
+
     /**
      * Opens a resource named on the command line, once the window has been shown.
      *

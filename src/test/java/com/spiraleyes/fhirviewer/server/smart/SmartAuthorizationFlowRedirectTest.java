@@ -129,6 +129,8 @@ class SmartAuthorizationFlowRedirectTest {
                 .issuer("https://example.org/fhir")
                 .authorizationEndpoint(base + "/authorize")
                 .tokenEndpoint(base + "/token")
+                .capabilities(List.of("launch-standalone"))
+                .grantTypesSupported(List.of("authorization_code"))
                 .codeChallengeMethodsSupported(List.of("S256"))
                 .build();
     }

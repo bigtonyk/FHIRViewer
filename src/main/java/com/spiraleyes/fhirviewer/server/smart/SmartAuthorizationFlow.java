@@ -84,7 +84,10 @@ public final class SmartAuthorizationFlow {
                         + AuthorizationParameters.namesOf(config.authorizationParameters()));
         SmartAuthState authState = SmartAuthState.generate();
         Pkce pkce = Pkce.generate();
-        LoopbackCallbackServer callback = listen(authState.state(), config.redirectUri());
+        String expectedIssuer = discovered.issuer() != null && !discovered.issuer().isBlank()
+                ? discovered.issuer() : config.issuer();
+        LoopbackCallbackServer callback = listen(authState.state(), config.redirectUri(),
+                expectedIssuer);
         try {
             callback.start();
             String redirectUri = callback.redirectUri();
@@ -118,7 +121,8 @@ public final class SmartAuthorizationFlow {
                             + (tokens.patient() == null ? "absent" : "present"));
             String subject = validateIdentity(tokens, config, discovered, authState);
             return new SmartAuthorizationSession(config.issuer(), tokens, subject,
-                    discovered.tokenEndpoint(), config.clientId());
+                    discovered.tokenEndpoint(), config.clientId(),
+                    discovered.revocationEndpoint(), config.scopes());
         } finally {
             callback.close();
         }
@@ -143,14 +147,29 @@ public final class SmartAuthorizationFlow {
                     "This server does not advertise PKCE S256, which is the only "
                             + "method this application sends.");
         }
+        if (!discovered.grantTypesSupported().contains("authorization_code")) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.INVALID_REQUEST,
+                    "This server does not advertise the authorization_code grant, which "
+                            + "this application needs to launch.");
+        }
+        if (!discovered.supportsLaunchMode(config.mode())) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.INVALID_REQUEST,
+                    "This server does not advertise the "
+                            + (config.mode() == SmartLaunchMode.EHR_LAUNCH
+                                    ? "launch-ehr" : "launch-standalone")
+                            + " capability, so this " + config.mode().label()
+                            + " cannot complete.");
+        }
     }
 
-    private static LoopbackCallbackServer listen(String state, String configuredRedirect)
-            throws SmartAuthorizationException {
+    private static LoopbackCallbackServer listen(String state, String configuredRedirect,
+            String expectedIssuer) throws SmartAuthorizationException {
         // checkReady has already rejected an unusable redirect URI.
         LoopbackRedirect redirect = LoopbackRedirect.parse(configuredRedirect).orElse(null);
         try {
-            return new LoopbackCallbackServer(state, redirect);
+            return new LoopbackCallbackServer(state, redirect, expectedIssuer);
         } catch (IOException e) {
             String message = redirect == null
                     ? "The local callback listener could not start."
@@ -178,19 +197,18 @@ public final class SmartAuthorizationFlow {
             if (config.forceLogin()) {
                 builder.prompt("login");
             }
+            // Both launch types send aud: it names the FHIR server the token is for and
+            // stops a token reaching a counterfeit resource server. In an EHR launch it is
+            // the issuer the EHR supplied.
+            String audience = config.audience() != null ? config.audience() : config.issuer();
+            builder.audience(audience);
             if (config.mode() == SmartLaunchMode.EHR_LAUNCH) {
-                // EHR launch: send the EHR-supplied launch token, not aud.
-                // The issuer is the resource server and does not need aud.
+                // EHR launch: also send the EHR-supplied launch token.
                 if (config.launchParameter() == null || config.launchParameter().isBlank()) {
                     throw new IllegalArgumentException(
                             "An EHR launch needs a launch parameter (the EHR-supplied context token).");
                 }
                 builder.launchParameter(config.launchParameter());
-            } else {
-                // Standalone launch: send the FHIR base URL as audience,
-                // never a launch token.
-                String audience = config.audience() != null ? config.audience() : config.issuer();
-                builder.audience(audience);
             }
             return builder.build();
         } catch (IllegalArgumentException e) {
@@ -242,9 +260,12 @@ public final class SmartAuthorizationFlow {
             return null;
         }
         List<JWK> keys = jwksFetcher.fetch(discovered.jwksUri());
+        // A nonce is only sent when OIDC scopes are requested; validate it only then.
+        String expectedNonce = SmartAuthorizationRequest.needsNonce(config.scopes())
+                ? authState.nonce() : null;
         JWTClaimsSet claims = SmartIdTokenValidator.validate(tokens.idToken(),
                 discovered.issuer() != null ? discovered.issuer() : config.issuer(),
-                config.clientId(), authState.nonce(), keys);
+                config.clientId(), expectedNonce, keys);
         return claims.getSubject();
     }
 }
