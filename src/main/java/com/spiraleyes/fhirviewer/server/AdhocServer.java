@@ -81,7 +81,12 @@ public final class AdhocServer implements FhirServerConfiguration {
             throw new IllegalArgumentException(
                     "The base URL must start with http:// or https://");
         }
-        return candidate.trim();
+        String trimmed = candidate.trim();
+        if (TransportSecurity.hasEmbeddedCredentials(trimmed)) {
+            throw new IllegalArgumentException(
+                    "The base URL must not contain a user name or password.");
+        }
+        return trimmed;
     }
 
     @Override

@@ -17,6 +17,8 @@ import java.util.zip.ZipFile;
  */
 public class WorkspaceArchiveReader {
     private static final int MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+    private static final long MAX_ARCHIVE_FILE_BYTES = 20L * 1024 * 1024;
+    private static final int MAX_MANIFEST_BYTES = 64 * 1024;
     private static final int MAX_ENTRIES = 500;
     private static final int MAX_SCHEMA = 3;
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -28,13 +30,24 @@ public class WorkspaceArchiveReader {
         Enumeration<? extends ZipEntry> entries = zip.entries();
         Set<String> seenNames = new HashSet<>();
         long totalBytes = 0;
+        int count = 0;
 
         while (entries.hasMoreElements()) {
             ZipEntry e = entries.nextElement();
             String name = e.getName();
+            count++;
+            if (count > MAX_ENTRIES) {
+                throw new IOException("Archive exceeds entry limit of " + MAX_ENTRIES);
+            }
 
-            if (name.startsWith("/")) {
+            if (name == null || name.isBlank()) {
+                throw new IOException("Unsafe archive entry (empty name)");
+            }
+            if (name.startsWith("/") || name.startsWith("\\")) {
                 throw new IOException("Unsafe archive entry (absolute path): " + name);
+            }
+            if (name.contains("\\") || name.contains(":")) {
+                throw new IOException("Unsafe archive entry (path separator or drive): " + name);
             }
             if (name.contains("..")) {
                 throw new IOException("Unsafe archive entry (path traversal): " + name);
@@ -42,14 +55,35 @@ public class WorkspaceArchiveReader {
             if (!seenNames.add(name)) {
                 throw new IOException("Duplicate archive entry: " + name);
             }
-            totalBytes += e.getSize();
-            if (totalBytes > MAX_TOTAL_BYTES) {
-                throw new IOException("Archive exceeds size limit of " + (MAX_TOTAL_BYTES / (1024 * 1024)) + " MB");
+            long declared = e.getSize();
+            if (declared > MAX_TOTAL_BYTES) {
+                throw new IOException("Archive entry exceeds size limit: " + name);
+            }
+            if (declared > 0) {
+                totalBytes += declared;
+                if (totalBytes > MAX_TOTAL_BYTES) {
+                    throw new IOException("Archive exceeds size limit of " + (MAX_TOTAL_BYTES / (1024 * 1024)) + " MB");
+                }
             }
         }
+    }
 
-        if (zip.size() > MAX_ENTRIES) {
-            throw new IOException("Archive entry count (" + zip.size() + ") exceeds limit of " + MAX_ENTRIES);
+    /** Reads one entry with a hard byte cap, so a lying ZIP header cannot exhaust memory. */
+    private static byte[] readEntry(ZipFile zip, ZipEntry entry, int maxBytes) throws IOException {
+        if (entry.getSize() > maxBytes) {
+            throw new IOException("Archive entry exceeds size limit: " + entry.getName());
+        }
+        try (java.io.InputStream in = zip.getInputStream(entry);
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) >= 0) {
+                if (out.size() + read > maxBytes) {
+                    throw new IOException("Archive entry exceeds size limit: " + entry.getName());
+                }
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
         }
     }
 
@@ -101,6 +135,10 @@ public class WorkspaceArchiveReader {
      */
     public static WorkspaceMetadata read(Path source) throws IOException {
         if (!Files.isRegularFile(source)) throw new IOException("Workspace file not found: " + source);
+        if (Files.size(source) > MAX_ARCHIVE_FILE_BYTES) {
+            throw new IOException("Workspace file exceeds size limit of "
+                    + (MAX_ARCHIVE_FILE_BYTES / (1024 * 1024)) + " MB");
+        }
         try (ZipFile zip = new ZipFile(source.toFile())) {
             validateZipEntries(zip);
 
@@ -111,7 +149,7 @@ public class WorkspaceArchiveReader {
 
             Manifest manifest;
             try {
-                manifest = MAPPER.readValue(zip.getInputStream(manifestEntry), Manifest.class);
+                manifest = MAPPER.readValue(readEntry(zip, manifestEntry, MAX_MANIFEST_BYTES), Manifest.class);
             } catch (IOException e) {
                 throw new IOException("Failed to parse manifest.json: " + e.getMessage(), e);
             }
@@ -129,7 +167,8 @@ public class WorkspaceArchiveReader {
             }
 
             try {
-                WorkspaceMetadata raw = MAPPER.readValue(zip.getInputStream(workspaceEntry), WorkspaceMetadata.class);
+                WorkspaceMetadata raw = MAPPER.readValue(
+                        readEntry(zip, workspaceEntry, MAX_TOTAL_BYTES), WorkspaceMetadata.class);
                 return migrateIfNeeded(raw);
             } catch (IOException e) {
                 throw new IOException("Failed to parse workspace.json: " + e.getMessage(), e);

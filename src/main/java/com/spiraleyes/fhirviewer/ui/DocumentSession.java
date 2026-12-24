@@ -21,6 +21,8 @@ import com.spiraleyes.fhirviewer.model.LoadedResource;
 import com.spiraleyes.fhirviewer.model.ResourceFormat;
 import com.spiraleyes.fhirviewer.model.ResourceNode;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
+import com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome;
+import com.spiraleyes.fhirviewer.service.FhirIssueLocator;
 import com.spiraleyes.fhirviewer.service.FhirService;
 import com.spiraleyes.fhirviewer.service.ResourceEditorService;
 import com.spiraleyes.fhirviewer.service.ResourceLoadException;
@@ -160,6 +162,37 @@ final class DocumentSession implements DocumentPort {
     @Override
     public void showValidation(com.spiraleyes.fhirviewer.model.ValidationReport report) {
         views.status().showValidation(report);
+        // A new validation, and a successful write that reports warnings, replace the
+        // failing-element mark from an earlier refusal.
+        views.tree().clearHighlight();
+    }
+
+    @Override
+    public void showWriteIssues(List<RestOperationOutcome> issues) {
+        if (issues == null || issues.isEmpty()) {
+            views.status().clearWriteIssues();
+            return;
+        }
+        String resourceType = displayed == null ? null : displayed.fhirType();
+        java.util.Set<String> available = views.tree().paths();
+        List<ServerWriteIssue> items = new java.util.ArrayList<>();
+        for (RestOperationOutcome issue : issues) {
+            String matched = resourceType == null ? null
+                    : FhirIssueLocator.locate(issue, resourceType, available).orElse(null);
+            items.add(new ServerWriteIssue(issue, matched));
+        }
+        views.status().showWriteIssues(items);
+        for (ServerWriteIssue item : items) {
+            if (item.hasMatch() && locateWriteIssue(item)) {
+                break;
+            }
+        }
+    }
+
+    /** Highlights the tree element an issue points at; a miss leaves the selection alone. */
+    boolean locateWriteIssue(ServerWriteIssue item) {
+        return item != null && item.hasMatch()
+                && views.tree().highlightPath(item.matchedPath());
     }
 
     @Override
@@ -194,6 +227,7 @@ final class DocumentSession implements DocumentPort {
         views.details().showNothingSelected();
         updateDocumentViews();
         views.status().clearValidation();
+        views.status().clearWriteIssues();
         updateBundleView();
 
         views.documentTabs().getSelectionModel().select(views.prettyTab());
@@ -222,12 +256,21 @@ final class DocumentSession implements DocumentPort {
         views.tree().selectPath(selectedPath);
     }
 
+    /** Selects and scrolls to a tree element by its path. */
+    boolean selectPath(String path) {
+        return views.tree().selectPath(path);
+    }
+
     /** Shows the whole Bundle, or one of its entries, in every view. */
     void displayBundleEntry(BundleEntryInfo newEntry) {
         if (loaded == null) {
             return;
         }
         selected = null;
+        // A refusal and its mark referred to the previous display; they must not survive
+        // a switch to another resource or Bundle entry.
+        views.status().clearWriteIssues();
+        views.tree().clearHighlight();
         if (newEntry == null) {
             entry = null;
             displayed = loaded.getResource();
@@ -834,6 +877,8 @@ final class DocumentSession implements DocumentPort {
             updateBundleView();
         }
         views.status().clearValidation();
+        views.status().clearWriteIssues();
+        views.tree().clearHighlight();
         for (String path : pathsToSelect) {
             if (views.tree().selectPath(path)) {
                 break;
@@ -973,6 +1018,8 @@ final class DocumentSession implements DocumentPort {
         views.fhirPath().recalculate();
         views.details().showNothingSelected();
         views.status().clearValidation();
+        views.status().clearWriteIssues();
+        views.tree().clearHighlight();
         views.bundle().clear();
         status.accept(READY_STATUS);
         refreshTitle.run();

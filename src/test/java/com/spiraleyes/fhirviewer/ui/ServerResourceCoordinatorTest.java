@@ -222,6 +222,25 @@ class ServerResourceCoordinatorTest {
     }
 
     @Test
+    @DisplayName("A refused write keeps the server's structured issues in the outcome")
+    void refusedWriteKeepsIssues() {
+        com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome issue =
+                new com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome(
+                        "error", "invalid", "Family name is too long", null,
+                        List.of("Patient.name[0].family"));
+        plugin.updateFailure = new ServerOperationException(
+                ServerOperationException.Kind.BAD_REQUEST, "update: invalid", 422,
+                null, "Family name is too long", List.of(issue));
+
+        ServerResourceCoordinator.PushResult result =
+                coordinator.push(server, patient(), origin("2"));
+
+        assertEquals(ServerResourceCoordinator.Outcome.FAILED, result.outcome());
+        assertEquals(List.of(issue), result.issues(),
+                "the tree locator needs the issue path, not only the joined text");
+    }
+
+    @Test
     @DisplayName("A failure message is never null and never empty")
     void everyResultHasAMessage() {
         plugin.updateFailure = new ServerOperationException(

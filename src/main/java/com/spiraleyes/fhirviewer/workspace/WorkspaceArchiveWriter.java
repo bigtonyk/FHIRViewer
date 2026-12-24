@@ -3,6 +3,7 @@ package com.spiraleyes.fhirviewer.workspace;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -25,11 +26,25 @@ public final class WorkspaceArchiveWriter {
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(tmp))) {
-            writeEntry(zos, "manifest.json", MAPPER.writeValueAsBytes(new Manifest(metadata.schemaVersion())));
-            writeEntry(zos, "workspace.json", MAPPER.writeValueAsBytes(metadata));
+        try {
+            try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(tmp))) {
+                writeEntry(zos, "manifest.json", MAPPER.writeValueAsBytes(new Manifest(metadata.schemaVersion())));
+                writeEntry(zos, "workspace.json", MAPPER.writeValueAsBytes(metadata));
+            }
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException noAtomicMove) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException | RuntimeException failure) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+                // Best effort cleanup; the original failure is the one to report.
+            }
+            throw failure;
         }
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 
     private static void writeEntry(ZipOutputStream zos, String name, byte[] data) throws IOException {

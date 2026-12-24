@@ -77,6 +77,23 @@ class SmartDiagnosticsTest {
     }
 
     @Test
+    @DisplayName("Redacts launch, state and client parameters in URLs and JSON")
+    void redactsOAuthParameters() {
+        SmartDiagnostics diagnostics = new SmartDiagnostics();
+        diagnostics.record(SmartDiagnosticsEvent.Phase.AUTHORIZATION,
+                SmartDiagnosticsEvent.Kind.BROWSER_UNAVAILABLE,
+                "https://auth.example.org/authorize?client_id=my-client&launch=ctx-token&state=st-123&nonce=n-9",
+                "{\"refresh_token\":\"rt-secret\",\"client_secret\":\"cs-secret\"}");
+
+        SmartDiagnosticsEvent event = diagnostics.events().get(0);
+        for (String secret : new String[] {"my-client", "ctx-token", "st-123", "n-9",
+                "rt-secret", "cs-secret"}) {
+            assertFalse(event.message().contains(secret), "message leaked " + secret);
+            assertFalse(event.detail().contains(secret), "detail leaked " + secret);
+        }
+    }
+
+    @Test
     @DisplayName("Redacts patient references in messages and details")
     void redactsPatientReferences() {
         SmartDiagnostics diagnostics = new SmartDiagnostics();

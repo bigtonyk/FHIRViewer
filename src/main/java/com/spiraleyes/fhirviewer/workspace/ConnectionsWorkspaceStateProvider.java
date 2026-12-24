@@ -59,6 +59,7 @@ public class ConnectionsWorkspaceStateProvider implements WorkspaceStateProvider
             entry.put("pluginId", s.pluginId());
             entry.put("timeoutMillis", s.timeoutMillis());
             entry.put("extraHeaders", s.extraHeaders());
+            entry.put("writeProtected", s.writeProtected());
             entry.put("credentialKey", s.credentialKey());
             String key = entry.get("name") == null
                     ? String.valueOf(entry.get("id"))
@@ -98,14 +99,16 @@ public class ConnectionsWorkspaceStateProvider implements WorkspaceStateProvider
                 continue;
             }
             try {
+                // Never adopt the archived id: it is the key saved credentials are filed
+                // under, and an archive must not be able to point a saved password at a
+                // different host. A fresh id means the restored server starts without one.
                 manager.add(ServerDefinition.named(name, baseUrl)
-                        // The id is the credential key, so keeping the archived one is what
-                        // lets an already-saved password still resolve for this server.
-                        .id(text(entry.get("id"), ""))
                         .fhirVersion(text(entry.get("fhirVersion"), "R4"))
                         .pluginId(pluginId.isBlank()
                                 ? StandardFhirRestPlugin.PLUGIN_ID : pluginId)
                         .timeoutMillis(timeoutOf(entry.get("timeoutMillis")))
+                        .writeProtected(Boolean.parseBoolean(
+                                String.valueOf(entry.get("writeProtected"))))
                         .build());
                 added++;
             } catch (IllegalArgumentException invalid) {

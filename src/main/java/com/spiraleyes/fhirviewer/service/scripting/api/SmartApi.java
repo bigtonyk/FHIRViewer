@@ -425,7 +425,7 @@ public class SmartApi {
      */
     private ScriptApiException failedWrite(String operation, String resourceType,
             String resourceId, String versionId, ServerOperationException failure, long started) {
-        boolean unknown = failure.kind() == ServerOperationException.Kind.TIMEOUT;
+        boolean unknown = WriteOutcomes.isUnknown(failure);
         record(operation, resourceType, resourceId, versionId,
                 unknown ? WriteJournal.Status.UNKNOWN : WriteJournal.Status.FAILED,
                 failure.kind().name(), started);

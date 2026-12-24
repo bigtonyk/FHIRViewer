@@ -341,6 +341,16 @@
     -fx-background-color: -accent-soft;
 }
 
+/* The element a refused write points at (see ResourceTreeView.highlightPath). */
+.tree-view .tree-cell.tree-issue-highlight {
+    -fx-background-color: derive(-danger, 85%);
+    -fx-border-color: -danger;
+    -fx-border-width: 1;
+    -fx-border-radius: 6;
+    -fx-text-fill: -danger;
+    -fx-font-weight: bold;
+}
+
 .tree-view .tree-disclosure-node {
     -fx-cursor: hand;
 }

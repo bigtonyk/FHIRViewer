@@ -41,6 +41,7 @@ public class FhirService {
     private final PrettyModelBuilder prettyBuilder;
     private final ValidationService validationService;
     private final FHIRPathService fhirPathService;
+    private final ReferenceIntegrityChecker referenceChecker;
 
     /** Creates a service for the default (R4) FHIR version. */
     public FhirService() {
@@ -59,6 +60,7 @@ public class FhirService {
         this.prettyBuilder = new PrettyModelBuilder(modelAdapter);
         this.validationService = new ValidationService(context);
         this.fhirPathService = new FHIRPathService(context);
+        this.referenceChecker = new ReferenceIntegrityChecker(modelAdapter);
     }
 
     /** Opens a resource file from disk. */
@@ -189,6 +191,15 @@ public class FhirService {
      */
     public FHIRPathService.Result evaluateFHIRPath(IBaseResource resource, String expression) {
         return fhirPathService.evaluate(resource, expression);
+    }
+
+    /**
+     * Checks every reference in a resource or Bundle against the loaded data and the
+     * server base URL the resource came from, if any.
+     */
+    public ReferenceIntegrityChecker.Report checkReferences(IBaseResource resource,
+            String serverBaseUrl) {
+        return referenceChecker.check(resource, serverBaseUrl);
     }
 
     /** Returns the entries of a Bundle, or an empty list for other resources. */

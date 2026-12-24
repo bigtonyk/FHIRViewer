@@ -152,6 +152,28 @@ class WorkspaceRecoveryServiceTest {
         assertTrue(workspace.isDirty(), "a restored workspace has changes to save");
     }
 
+    @Test
+    @DisplayName("A snapshot from an earlier session is found and restores workspace metadata")
+    void snapshotIsFoundAfterRestartAndRestoresMetadata() throws Exception {
+        WorkspaceService firstRun = new WorkspaceService();
+        firstRun.newWorkspace("Crashed Session");
+        WorkspaceRecoveryService first = recovery(firstRun,
+                WorkspaceRecoveryService.CloseDecision.PROCEED, new AtomicBoolean());
+        first.takeSnapshotNow();
+        first.close();
+
+        WorkspaceService secondRun = new WorkspaceService();
+        WorkspaceRecoveryService second = recovery(secondRun,
+                WorkspaceRecoveryService.CloseDecision.PROCEED, new AtomicBoolean());
+        assertTrue(second.hasRecoverySnapshot(),
+                "a new service must discover the snapshot left on disk");
+        assertTrue(second.restoreFromLastSnapshot());
+        assertEquals("Crashed Session", secondRun.getCurrent().name(),
+                "restoring a snapshot must set the workspace metadata");
+        assertTrue(secondRun.isDirty());
+        second.close();
+    }
+
     /** Waits until the queued snapshot has been written and registered. */
     private void awaitCompletedSnapshot(WorkspaceRecoveryService recovery) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);

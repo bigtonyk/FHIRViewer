@@ -1,12 +1,18 @@
 package com.spiraleyes.fhirviewer;
 
+import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.List;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
 import com.spiraleyes.fhirviewer.ui.MainWindow;
 import com.spiraleyes.fhirviewer.ui.ThemeManager;
 
 import javafx.application.Application;
+import javafx.application.Platform;
 import javafx.scene.Scene;
 import javafx.scene.image.Image;
 import javafx.stage.Stage;
@@ -27,6 +33,30 @@ public class Main extends Application {
     private static final double MINIMUM_WIDTH = 860;
     private static final double MINIMUM_HEIGHT = 520;
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(Main.class);
+
+    /** Listens for launch links forwarded by a later process; closed when the app stops. */
+    private SingleInstance singleInstance;
+
+    /** Requests that arrived before the window was ready, kept in arrival order. */
+    private final Object forwardLock = new Object();
+    private final ArrayDeque<SingleInstance.Request> pendingForwards = new ArrayDeque<>();
+    private boolean forwardReady;
+    private MainWindow readyWindow;
+    private Stage readyStage;
+
+    @Override
+    public void init() {
+        // Take the listener before the window is built. A second start during the (slow)
+        // window build then queues its request here instead of timing out and opening a
+        // second window while this process still owns the lock.
+        try {
+            SingleInstance.start(this::onForwarded).ifPresent(listener -> singleInstance = listener);
+        } catch (IOException | RuntimeException unavailable) {
+            LOGGER.warn("New starts will open a new window: {}", unavailable.getMessage());
+        }
+    }
+
     @Override
     public void start(Stage stage) {
         // The window opens the previous session's workspace itself: it owns the workspace,
@@ -43,7 +73,53 @@ public class Main extends Application {
         stage.setMinHeight(MINIMUM_HEIGHT);
         stage.show();
 
+        List<SingleInstance.Request> waiting;
+        synchronized (forwardLock) {
+            readyWindow = mainWindow;
+            readyStage = stage;
+            forwardReady = true;
+            waiting = List.copyOf(pendingForwards);
+            pendingForwards.clear();
+        }
         openRequestedResource(mainWindow);
+        for (SingleInstance.Request request : waiting) {
+            Platform.runLater(() -> showForwarded(request));
+        }
+    }
+
+    /** Called on the listener thread; hands the request to the window once it exists. */
+    private void onForwarded(SingleInstance.Request request) {
+        synchronized (forwardLock) {
+            if (!forwardReady) {
+                pendingForwards.addLast(request);
+                return;
+            }
+        }
+        Platform.runLater(() -> showForwarded(request));
+    }
+
+    private void showForwarded(SingleInstance.Request request) {
+        MainWindow window;
+        Stage stage;
+        synchronized (forwardLock) {
+            window = readyWindow;
+            stage = readyStage;
+        }
+        if (window == null || stage == null) {
+            return;
+        }
+        stage.setIconified(false);
+        stage.toFront();
+        stage.requestFocus();
+        window.openForwarded(request);
+    }
+
+    @Override
+    public void stop() {
+        if (singleInstance != null) {
+            singleInstance.close();
+            singleInstance = null;
+        }
     }
 
     /** The upper-left window icon, exported from FHIRViewer.ico (JavaFX cannot read .ico). */
@@ -79,7 +155,11 @@ public class Main extends Application {
         }
     }
 
+    /**
+     * Starts the application when JavaFX runs {@link Main} from the module path.
+     * Forwarding to a running window lives in {@link Launcher} only.
+     */
     public static void main(String[] args) {
-        launch(args);
+        Launcher.main(args);
     }
 }

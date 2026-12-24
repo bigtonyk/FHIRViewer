@@ -1,8 +1,11 @@
 package com.spiraleyes.fhirviewer.server;
 
+import java.util.List;
 import java.util.Objects;
 
 import org.hl7.fhir.instance.model.api.IBaseResource;
+
+import com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome;
 
 /**
  * What a plugin reports when a single operation fails.
@@ -60,6 +63,7 @@ public class ServerOperationException extends Exception {
     private final Kind kind;
     private final Integer httpStatus;
     private final String diagnostics;
+    private final List<RestOperationOutcome> issues;
 
     public ServerOperationException(Kind kind, String message) {
         this(kind, message, null, null, null);
@@ -89,10 +93,27 @@ public class ServerOperationException extends Exception {
      */
     public ServerOperationException(Kind kind, String message, Integer httpStatus, Throwable cause,
             String diagnostics) {
+        this(kind, message, httpStatus, cause, diagnostics, List.of());
+    }
+
+    /**
+     * Builds an exception that keeps the server's structured {@code OperationOutcome} issues,
+     * so the UI can point at the element each issue names.
+     *
+     * @param issues the parsed issues, or {@code null} when the server sent none
+     */
+    public ServerOperationException(Kind kind, String message, Integer httpStatus, Throwable cause,
+            String diagnostics, List<RestOperationOutcome> issues) {
         super(message, cause);
         this.kind = Objects.requireNonNull(kind, "kind");
         this.httpStatus = httpStatus;
         this.diagnostics = diagnostics == null || diagnostics.isBlank() ? null : diagnostics.trim();
+        this.issues = issues == null ? List.of() : List.copyOf(issues);
+    }
+
+    /** The parsed {@code OperationOutcome} issues, never {@code null}; possibly empty. */
+    public List<RestOperationOutcome> issues() {
+        return issues;
     }
 
     /** What went wrong, at the level the UI messages depend on. */
@@ -108,11 +129,9 @@ public class ServerOperationException extends Exception {
     /**
      * What the server said, in its own words, or {@code null} when it said nothing.
      *
-     * <p>Several issues are joined into one line. This is a display string, not a
-     * structured value: the code, severity and location of each issue are not modelled
-     * here because nothing acts on them — the user either retries with different input
-     * or gives up — and keeping a FHIR model object on an exception would drag the FHIR
-     * version into every catch block.
+     * <p>Several issues are joined into one line. The structured issues are also kept on
+     * {@link #issues()}, as plain records so no FHIR model object has to travel through
+     * catch blocks.
      */
     public String diagnostics() {
         return diagnostics;

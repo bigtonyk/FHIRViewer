@@ -288,8 +288,16 @@ public final class JdkHttpRestClient implements RestClient {
         Objects.requireNonNull(request, "request");
         String url = RestUrls.join(baseUrlFor(request), request.path());
         String fullUrl = withQuery(url, request.queryParameters());
-        URI base = toUri(baseUrl);
-        URI current = toUri(fullUrl);
+        URI base;
+        URI current;
+        try {
+            base = toUri(baseUrl);
+            current = toUri(fullUrl);
+        } catch (IllegalArgumentException unusable) {
+            throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                    "The request URL is not valid. Check for spaces or invalid characters.",
+                    unusable);
+        }
         // Session credentials belong to the server's own origin only. A separate
         // administration URL on another origin does not receive them, and a cross-host
         // redirect cannot carry them away either.
@@ -324,6 +332,11 @@ public final class JdkHttpRestClient implements RestClient {
                     break;
                 }
                 if (!sameOrigin(current, next)) {
+                    // A request with a body can carry a secret or patient data. Never resend it
+                    // to another origin: stop here and return the redirect answer instead.
+                    if (method != RestMethod.GET || body != null) {
+                        break;
+                    }
                     // A redirect to another origin must not receive credentials.
                     includeAuthentication = false;
                     stripRequestSecrets = true;
@@ -540,7 +553,7 @@ public final class JdkHttpRestClient implements RestClient {
      * reaches a dialog and a log, and both must stay free of patient data and credentials.
      */
     private static String describe(RestRequest request) {
-        return request.method() + " " + request.path();
+        return request.method() + " " + RestRequest.pathWithoutQuery(request.path());
     }
 
     private static String requireBaseUrl(String baseUrl) {
@@ -550,6 +563,10 @@ public final class JdkHttpRestClient implements RestClient {
         String trimmed = baseUrl.trim();
         if (!RestUrls.isAbsolute(trimmed)) {
             throw new IllegalArgumentException("A base URL must be an http or https URL.");
+        }
+        if (com.spiraleyes.fhirviewer.server.TransportSecurity.hasEmbeddedCredentials(trimmed)) {
+            throw new IllegalArgumentException(
+                    "A base URL must not contain a user name or password.");
         }
         return trimmed;
     }

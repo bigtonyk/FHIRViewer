@@ -79,6 +79,26 @@ public class WorkspaceRecoveryService {
         } catch (IOException e) {
             LOG.warn("Could not create the recovery directory {}: {}", recoveryDir, e.getMessage());
         }
+        // Snapshots outlive the process. Look for the newest one so a restart can offer a
+        // workspace that was never saved to an archive file.
+        lastSnapshotPath = newestSnapshot();
+    }
+
+    /** The newest snapshot in the recovery directory, or {@code null} when there is none. */
+    private Path newestSnapshot() {
+        try (Stream<Path> entries = Files.list(recoveryDir)) {
+            return entries
+                    .filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String name = p.getFileName().toString();
+                        return name.startsWith("workspace-") && name.endsWith(".snap");
+                    })
+                    .max(java.util.Comparator.comparing(p -> p.getFileName().toString()))
+                    .orElse(null);
+        } catch (IOException | RuntimeException e) {
+            LOG.warn("Could not read the recovery directory {}: {}", recoveryDir, e.getMessage());
+            return null;
+        }
     }
 
     public void takeSnapshotNow() {
@@ -133,12 +153,11 @@ public class WorkspaceRecoveryService {
                 // Newer snapshot – do not auto-restore; the caller offers Inspect/Discard.
                 return false;
             }
-            workspaceService.restoreAll(m);
-            workspaceService.markDirty();
+            workspaceService.restoreRecovered(m);
             forgetSnapshot();
             LOG.info("Restored the workspace from a recovery snapshot");
             return true;
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             LOG.warn("Could not restore the recovery snapshot: {}", e.getMessage());
             forgetSnapshot();
             return false;
@@ -213,7 +232,12 @@ public class WorkspaceRecoveryService {
         try {
             Path t = p.resolveSibling(p.getFileName() + ".tmp");
             WorkspaceArchiveWriter.write(t, sm);
-            Files.move(t, p, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            try {
+                Files.move(t, p, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException noAtomicMove) {
+                Files.move(t, p, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) { LOG.warn("Could not write a recovery snapshot: {}", e.getMessage()); }
         synchronized (snapshotLock) {
             if (generation != snapshotGeneration) {

@@ -7,8 +7,10 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -53,6 +55,9 @@ public final class PackageRegistryService {
      * and become part of a file name, so nothing else is allowed through.
      */
     private static final Pattern FILE_NAME_PART = Pattern.compile("[A-Za-z0-9._+-]+");
+
+    /** Largest package file accepted; a FHIR package is far smaller than this. */
+    private static final long MAX_PACKAGE_BYTES = 128L * 1024 * 1024;
 
     private static final Logger logger = LoggerFactory.getLogger(PackageRegistryService.class);
 
@@ -404,14 +409,29 @@ public final class PackageRegistryService {
                     .header("Accept", "application/octet-stream")
                     .GET()
                     .build();
-            HttpResponse<Path> response = httpClient.send(request,
-                    HttpResponse.BodyHandlers.ofFile(targetPath));
-            if (response.statusCode() == 200) {
+            Path partPath = targetPath.resolveSibling(targetPath.getFileName() + ".part");
+            Files.deleteIfExists(partPath);
+            try {
+                HttpResponse<Path> response = httpClient.send(request,
+                        HttpResponse.BodyHandlers.ofFile(partPath));
+                if (response.statusCode() != 200) {
+                    throw new PackageRegistryException("Download of " + label
+                            + " failed with HTTP " + response.statusCode() + ".", null);
+                }
+                if (Files.size(partPath) > MAX_PACKAGE_BYTES) {
+                    throw new PackageRegistryException("The package " + label
+                            + " is larger than this application accepts.", null);
+                }
+                try {
+                    Files.move(partPath, targetPath, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException noAtomicMove) {
+                    Files.move(partPath, targetPath, StandardCopyOption.REPLACE_EXISTING);
+                }
                 return targetPath;
+            } finally {
+                Files.deleteIfExists(partPath);
             }
-            Files.deleteIfExists(targetPath); // clean up a partial download
-            throw new PackageRegistryException("Download of " + label + " failed with HTTP "
-                    + response.statusCode() + ".", null);
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();

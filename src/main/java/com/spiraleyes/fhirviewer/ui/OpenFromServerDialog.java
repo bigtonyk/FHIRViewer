@@ -130,6 +130,10 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
     /** True while a background call runs, so a close cannot race an in-flight read. */
     private boolean busy;
 
+    /** The call in flight, and whether the dialog has already closed. */
+    private BackgroundTasks.Running running;
+    private boolean closed;
+
     /** Holds the status label and the spinner; assigned while the content is built. */
     private Region busyRegion;
 
@@ -188,6 +192,12 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         getDialogPane().setContent(buildContent());
         initServers(preselected);
         restoreLastSearch();
+        setOnHidden(event -> {
+            closed = true;
+            if (running != null) {
+                running.cancel();
+            }
+        });
     }
 
     /**
@@ -613,9 +623,13 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         // One shared implementation; see BackgroundTasks for why this is not written out
         // per dialog any more. The local Attempt is bridged to the shared one in both
         // directions so this dialog's own call sites are unchanged by the refactor.
-        BackgroundTasks.runAttempt("fhir-open-from-server",
+        running = BackgroundTasks.runAttempt("fhir-open-from-server",
                 () -> work.call().toShared(),
                 shared -> {
+                    if (closed) {
+                        return;
+                    }
+                    running = null;
                     Attempt<T> result = Attempt.from(shared);
                     if (result.succeeded()) {
                         done.accept(result);

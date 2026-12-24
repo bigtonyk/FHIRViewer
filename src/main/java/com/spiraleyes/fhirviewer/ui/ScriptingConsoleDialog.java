@@ -363,6 +363,16 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
         getDialogPane().setContent(content);
         getDialogPane().getButtonTypes().addAll(ButtonType.CLOSE);
         getDialogPane().getStylesheets().addAll(stylesheets);
+        Button closeButton = (Button) getDialogPane().lookupButton(ButtonType.CLOSE);
+        if (closeButton != null) {
+            // Dialog.close() does not fire a close request, so the Close button needs its
+            // own guard or it discards unsaved scripts and an unreviewed unknown write.
+            closeButton.addEventFilter(javafx.event.ActionEvent.ACTION, event -> {
+                if (!mayCloseDialog()) {
+                    event.consume();
+                }
+            });
+        }
         getDialogPane().setPrefWidth(1220);
         getDialogPane().setMinWidth(820);
         getDialogPane().setPrefHeight(720);
@@ -385,15 +395,17 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
             coordinator.close();
         });
         setOnCloseRequest(event -> {
-            if (dirty() && !confirmDiscard()) {
-                event.consume();
-                return;
-            }
-            if (!mayClose()) {
+            if (!mayCloseDialog()) {
                 event.consume();
             }
         });
     }
+
+    /** True when the dialog may close: no unsaved edits and no unreviewed unknown write. */
+    private boolean mayCloseDialog() {
+        return (!dirty() || confirmDiscard()) && mayClose();
+    }
+
 
     /** Builds the script API objects for one write policy. */
     private ScriptBindings createBindings(WritePolicy writePolicy) {
@@ -1708,7 +1720,7 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
     private void openFile(Path path) {
         String content;
         try {
-            content = Files.readString(path, StandardCharsets.UTF_8);
+            content = com.spiraleyes.fhirviewer.util.FileSupport.readText(path);
         } catch (IOException | RuntimeException unreadable) {
             setStatus("Could not read " + path.getFileName() + ": "
                     + message(unreadable));

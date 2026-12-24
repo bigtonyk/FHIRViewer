@@ -113,7 +113,30 @@ public final class SmartUrls {
         return value.equals("localhost")
                 || value.equals("::1")
                 || value.equals("0:0:0:0:0:0:0:1")
-                || value.startsWith("127.");
+                || isIpv4Loopback(value);
+    }
+
+    /** True only for a dotted-quad address in 127.0.0.0/8, never for a host name. */
+    private static boolean isIpv4Loopback(String host) {
+        String[] octets = host.split("\\.", -1);
+        if (octets.length != 4 || !"127".equals(octets[0])) {
+            return false;
+        }
+        for (String octet : octets) {
+            if (octet.isEmpty() || octet.length() > 3) {
+                return false;
+            }
+            for (int i = 0; i < octet.length(); i++) {
+                char c = octet.charAt(i);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+            }
+            if (Integer.parseInt(octet) > 255) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

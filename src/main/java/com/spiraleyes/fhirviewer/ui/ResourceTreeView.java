@@ -1,5 +1,7 @@
 package com.spiraleyes.fhirviewer.ui;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import javafx.scene.control.TreeCell;
@@ -23,6 +25,8 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
     private ResourceNode rootNode;
     /** The filter currently applied to the tree; an empty string shows every element. */
     private String filterQuery = "";
+    /** The element path marked as the failing element, or {@code null}. */
+    private String highlightedPath;
 
     public ResourceTreeView() {
         setShowRoot(true);
@@ -63,6 +67,7 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
      */
     public void show(ResourceNode root) {
         rootNode = root;
+        highlightedPath = null;
         if (root == null) {
             setRoot(null);
             return;
@@ -121,6 +126,54 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
             scrollTo(row);
         }
         return true;
+    }
+
+    /**
+     * Selects, scrolls to and marks the node with the given path as the failing element.
+     *
+     * @return {@code true} when a node with that path was found
+     */
+    public boolean highlightPath(String path) {
+        if (!selectPath(path)) {
+            return false;
+        }
+        highlightedPath = path;
+        refresh();
+        return true;
+    }
+
+    /** Removes the failing-element mark, if any. */
+    public void clearHighlight() {
+        if (highlightedPath == null) {
+            return;
+        }
+        highlightedPath = null;
+        refresh();
+    }
+
+    /** The path currently marked as the failing element, or {@code null}. */
+    String highlightedPath() {
+        return highlightedPath;
+    }
+
+    /** Every element path currently present in the tree. */
+    public Set<String> paths() {
+        Set<String> paths = new LinkedHashSet<>();
+        collectPaths(getRoot(), paths);
+        return paths;
+    }
+
+    private static void collectPaths(TreeItem<ResourceNode> item, Set<String> paths) {
+        if (item == null) {
+            return;
+        }
+        ResourceNode node = item.getValue();
+        if (node != null && node.getPath() != null && !node.getPath().isBlank()) {
+            paths.add(node.getPath());
+        }
+        for (TreeItem<ResourceNode> child : item.getChildren()) {
+            collectPaths(child, paths);
+        }
     }
 
     /** Depth first search for the first node with the given element path. */
@@ -202,11 +255,12 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
     }
 
     /** Tree cell that renders the element text and shows metadata as a tooltip. */
-    private static final class ResourceNodeCell extends TreeCell<ResourceNode> {
+    private final class ResourceNodeCell extends TreeCell<ResourceNode> {
 
         @Override
         protected void updateItem(ResourceNode item, boolean empty) {
             super.updateItem(item, empty);
+            getStyleClass().remove("tree-issue-highlight");
             if (empty || item == null) {
                 setText(null);
                 setTooltip(null);
@@ -217,6 +271,9 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
                     item.getPath()
                             + "\nType: " + item.getElementInfo().getTypeCode()
                             + "\nCardinality: " + item.getElementInfo().getCardinality()));
+            if (highlightedPath != null && highlightedPath.equals(item.getPath())) {
+                getStyleClass().add("tree-issue-highlight");
+            }
         }
     }
 }

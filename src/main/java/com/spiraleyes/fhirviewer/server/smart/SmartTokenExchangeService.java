@@ -121,9 +121,9 @@ public final class SmartTokenExchangeService {
                 + "&token_type_hint=" + encode(tokenTypeHint == null ? "" : tokenTypeHint)
                 + "&client_id=" + encode(clientId.strip());
         URI endpoint = parseEndpoint(revocationEndpoint.strip());
-        HttpResponse<InputStream> response = post(endpoint, form);
-        String body = readCapped(response.body());
-        int status = response.statusCode();
+        HttpAnswer answer = post(endpoint, form);
+        String body = answer.body();
+        int status = answer.status();
         if (status < 200 || status >= 300) {
             throw new SmartAuthorizationException(
                     SmartAuthorizationException.Kind.TOKEN_EXCHANGE_FAILED,
@@ -136,9 +136,9 @@ public final class SmartTokenExchangeService {
     private SmartTokenResponse grant(String tokenEndpoint, String form, String what)
             throws SmartAuthorizationException {
         URI endpoint = parseEndpoint(tokenEndpoint.strip());
-        HttpResponse<InputStream> response = post(endpoint, form);
-        int status = response.statusCode();
-        String body = readCapped(response.body());
+        HttpAnswer answer = post(endpoint, form);
+        int status = answer.status();
+        String body = answer.body();
         if (status < 200 || status >= 300) {
             throw new SmartAuthorizationException(
                     SmartAuthorizationException.Kind.TOKEN_EXCHANGE_FAILED,
@@ -153,13 +153,11 @@ public final class SmartTokenExchangeService {
     }
 
     private URI parseEndpoint(String tokenEndpoint) throws SmartAuthorizationException {
-        URI endpoint;
-        try {
-            endpoint = URI.create(tokenEndpoint);
-        } catch (IllegalArgumentException e) {
+        URI endpoint = SmartUrls.parseOrNull(tokenEndpoint);
+        if (endpoint == null) {
             throw new SmartAuthorizationException(
                     SmartAuthorizationException.Kind.INVALID_REQUEST,
-                    "The token endpoint is not a usable URL.", e);
+                    "The token endpoint is not an http or https URL with a host.");
         }
         if ("http".equalsIgnoreCase(endpoint.getScheme())
                 && !SmartUrls.isLoopback(endpoint.getHost())) {
@@ -170,20 +168,28 @@ public final class SmartTokenExchangeService {
         return endpoint;
     }
 
-    private HttpResponse<InputStream> post(URI endpoint, String form)
+    private HttpAnswer post(URI endpoint, String form)
             throws SmartAuthorizationException {
-        HttpClient client = HttpClient.newBuilder()
+        HttpRequest request;
+        try {
+            request = HttpRequest.newBuilder(endpoint)
+                    .timeout(requestTimeout)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
+                    .build();
+        } catch (IllegalArgumentException invalid) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.INVALID_REQUEST,
+                    "The token endpoint is not a usable URL.", invalid);
+        }
+        try (HttpClient client = HttpClient.newBuilder()
                 .connectTimeout(connectTimeout)
                 .followRedirects(HttpClient.Redirect.NEVER)
-                .build();
-        HttpRequest request = HttpRequest.newBuilder(endpoint)
-                .timeout(requestTimeout)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .header("Accept", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
-                .build();
-        try {
-            return client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                .build()) {
+            HttpResponse<InputStream> response =
+                    client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            return new HttpAnswer(response.statusCode(), readCapped(response.body()));
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
@@ -193,7 +199,10 @@ public final class SmartTokenExchangeService {
         }
     }
 
-    private String readCapped(InputStream body) throws SmartAuthorizationException {
+    private record HttpAnswer(int status, String body) {
+    }
+
+    private static String readCapped(InputStream body) throws SmartAuthorizationException {
         try (InputStream in = body) {
             byte[] bytes = in.readNBytes(MAX_BODY_BYTES + 1);
             if (bytes.length > MAX_BODY_BYTES) {

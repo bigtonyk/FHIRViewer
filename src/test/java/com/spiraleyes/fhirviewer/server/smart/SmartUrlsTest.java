@@ -82,6 +82,12 @@ class SmartUrlsTest {
         assertFalse(SmartUrls.isLoopback("example.com"));
         assertFalse(SmartUrls.isLoopback("1270.example.com"),
                 "a host that merely starts with the digits is not this machine");
+        assertFalse(SmartUrls.isLoopback("127.evil.example"),
+                "a host name that starts with 127. is a remote host, not loopback");
+        assertFalse(SmartUrls.isLoopback("127.0.0.256"));
         assertFalse(SmartUrls.isLoopback(null));
+        assertEquals("https://127.evil.example/fhir",
+                SmartUrls.normalizeFhirBase("127.evil.example/fhir"),
+                "a remote host ending in 127.* must not get plain http");
     }
 }

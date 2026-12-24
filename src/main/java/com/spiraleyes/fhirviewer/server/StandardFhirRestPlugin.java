@@ -1,6 +1,9 @@
 package com.spiraleyes.fhirviewer.server;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -13,9 +16,11 @@ import org.slf4j.LoggerFactory;
 
 import com.spiraleyes.fhirviewer.server.rest.FhirOperationClient;
 import com.spiraleyes.fhirviewer.server.rest.JdkHttpRestClient;
+import com.spiraleyes.fhirviewer.server.rest.RestFailures;
 import com.spiraleyes.fhirviewer.server.rest.RestMethod;
 import com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome;
 import com.spiraleyes.fhirviewer.server.rest.RestOutcomeParser;
+import com.spiraleyes.fhirviewer.server.rest.RestResponse;
 
 import ca.uhn.fhir.context.FhirContext;
 import ca.uhn.fhir.rest.client.api.IGenericClient;
@@ -493,6 +498,144 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
     /**
      * {@inheritDoc}
      *
+     * <p>History goes over the shared REST transport and is parsed with the same FHIR
+     * context as every other resource. The first page asks for newest first and 50
+     * entries; later pages are fetched only from the server's own {@code next} link.</p>
+     */
+    @Override
+    public ResourceHistoryPage history(ServerSession session, String resourceType,
+            String resourceId) throws ServerOperationException {
+        requireSession(session);
+        requireToken(resourceType, "A resource type");
+        requireToken(resourceId, "A resource id");
+        String path = encodeSegment(resourceType) + "/" + encodeSegment(resourceId) + "/_history";
+        Map<String, List<String>> query = new LinkedHashMap<>();
+        query.put("_count", List.of("50"));
+        return fetchHistoryPage(session, path, query,
+                "Could not read the history of " + resourceType + "/" + resourceId);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public ResourceHistoryPage historyNextPage(ServerSession session, String pageUrl)
+            throws ServerOperationException {
+        requireSession(session);
+        if (pageUrl == null || pageUrl.isBlank()) {
+            throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                    "There is no history page to fetch; the server returned no next link.");
+        }
+        return fetchHistoryPage(session, pageUrl, Map.of(), "Could not fetch the next page of history");
+    }
+
+    private ResourceHistoryPage fetchHistoryPage(ServerSession session, String path,
+            Map<String, List<String>> query, String action) throws ServerOperationException {
+        long started = System.currentTimeMillis();
+        try (JdkHttpRestClient client = JdkHttpRestClient.forSession(session)) {
+            RestResponse response = client.get(path, query);
+            if (!response.isSuccess()) {
+                throw RestFailures.httpFailure(action, response);
+            }
+            org.hl7.fhir.r4.model.Bundle bundle;
+            try {
+                bundle = context.newJsonParser()
+                        .parseResource(org.hl7.fhir.r4.model.Bundle.class, response.bodyOrEmpty());
+            } catch (RuntimeException unreadable) {
+                throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                        action + ": the server's answer was not a FHIR Bundle.",
+                        response.statusCode(), unreadable);
+            }
+            ResourceHistoryPage page = ServerHistoryBundleReader.of(bundle);
+            page = resolveNextLink(session, path, page);
+            log.info("history baseUrl={} path={} versions={} hasNext={} elapsedMs={}",
+                    redactedBase(session), path, page.versions().size(), page.hasNextPage(),
+                    System.currentTimeMillis() - started);
+            return page;
+        }
+    }
+
+    /**
+     * Resolves the server's {@code next} link against the URL just requested. A link such as
+     * {@code ?page=2} or {@code Patient/1/_history?page=2} is then a full URL the next call can
+     * use; a non-HTTP link is dropped rather than followed.
+     */
+    private static ResourceHistoryPage resolveNextLink(ServerSession session, String path,
+            ResourceHistoryPage page) {
+        String next = page.nextPageUrl();
+        if (next == null) {
+            return page;
+        }
+        try {
+            java.net.URI requested = java.net.URI.create(
+                    com.spiraleyes.fhirviewer.server.rest.RestUrls.join(
+                            session.server().baseUrl(), path));
+            java.net.URI resolved = requested.resolve(next);
+            String scheme = resolved.getScheme();
+            if (resolved.isAbsolute() && resolved.getHost() != null
+                    && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+                return new ResourceHistoryPage(page.versions(), resolved.toString());
+            }
+        } catch (IllegalArgumentException unusable) {
+            // Keep the server's value as it came; the next call reports a bad link.
+        }
+        return page;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Reads exactly one version with {@code GET [type]/[id]/_history/[vid]} over the
+     * shared REST transport, so the session credentials and timeout apply unchanged.</p>
+     */
+    @Override
+    public IBaseResource vread(ServerSession session, String resourceType, String resourceId,
+            String versionId) throws ServerOperationException {
+        requireSession(session);
+        requireToken(resourceType, "A resource type");
+        requireToken(resourceId, "A resource id");
+        requireToken(versionId, "A version id");
+        String path = encodeSegment(resourceType) + "/" + encodeSegment(resourceId)
+                + "/_history/" + encodeSegment(versionId);
+        String action = "Could not read " + resourceType + "/" + resourceId
+                + " version " + versionId;
+        try (JdkHttpRestClient client = JdkHttpRestClient.forSession(session)) {
+            RestResponse response = client.get(path);
+            if (!response.isSuccess()) {
+                throw RestFailures.httpFailure(action, response);
+            }
+            String body = response.bodyOrEmpty();
+            if (body.isBlank()) {
+                throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                        action + ": the server returned no resource.", response.statusCode());
+            }
+            try {
+                return context.newJsonParser().parseResource(body);
+            } catch (RuntimeException unreadable) {
+                throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                        action + ": the server's answer was not a FHIR resource.",
+                        response.statusCode(), unreadable);
+            }
+        }
+    }
+
+    private static void requireToken(String value, String what) throws ServerOperationException {
+        if (value == null || value.isBlank()) {
+            throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                    what + " is required.");
+        }
+        if (value.trim().contains("/") || value.trim().contains("?")
+                || value.trim().contains("#")) {
+            throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                    what + " cannot contain '/', '?' or '#'.");
+        }
+    }
+
+    private static String encodeSegment(String value) {
+        return URLEncoder.encode(value.trim(), StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    /**
+     * {@inheritDoc}
+     *
      * <p>Writes the resource to the server with {@code POST [type]} and reads back the id
      * the server assigned.</p>
      */
@@ -812,12 +955,23 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
             throws ServerOperationException {
         String query = request.criteria().get(0).value();
         String path = request.resourceType() + "?" + query;
-        com.spiraleyes.fhirviewer.server.rest.RestResponse response =
-                com.spiraleyes.fhirviewer.server.rest.JdkHttpRestClient
-                        .forSession(session)
-                        .get(path, Map.of());
-        org.hl7.fhir.r4.model.Bundle bundle = context.newJsonParser()
-                .parseResource(org.hl7.fhir.r4.model.Bundle.class, response.body());
+        com.spiraleyes.fhirviewer.server.rest.RestResponse response;
+        try (com.spiraleyes.fhirviewer.server.rest.JdkHttpRestClient client =
+                com.spiraleyes.fhirviewer.server.rest.JdkHttpRestClient.forSession(session)) {
+            response = client.get(path, Map.of());
+        }
+        if (!response.isSuccess()) {
+            throw RestFailures.httpFailure("Search failed", response);
+        }
+        org.hl7.fhir.r4.model.Bundle bundle;
+        try {
+            bundle = context.newJsonParser()
+                    .parseResource(org.hl7.fhir.r4.model.Bundle.class, response.body());
+        } catch (RuntimeException unreadable) {
+            throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                    "Search failed: the server's answer was not a FHIR Bundle.",
+                    response.statusCode(), unreadable);
+        }
         SearchResultPage page = ServerSearchBundleReader.of(bundle);
         log.info("raw search baseUrl={} type={} results={} total={} elapsedMs={}",
                 redactedBase(session), request.resourceType(), page.resources().size(),
@@ -872,10 +1026,11 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
         }
         if (failure instanceof BaseServerResponseException responseFailure) {
             int status = responseFailure.getStatusCode();
-            String diagnostics = diagnosticsOf(responseFailure);
+            List<RestOperationOutcome> issues = issuesOf(responseFailure);
+            String diagnostics = diagnosticsOf(issues);
             return new ServerOperationException(ServerOperationException.kindOfStatus(status),
                     action + ": " + (diagnostics == null ? describeStatus(status) : diagnostics),
-                    status, failure, diagnostics);
+                    status, failure, diagnostics, issues);
         }
         String detail = failure == null || failure.getMessage() == null || failure.getMessage().isBlank()
                 ? failure == null ? "unknown error" : failure.getClass().getSimpleName()
@@ -893,9 +1048,13 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
      * that answered an error with HTML — a proxy page, typically — yields nothing, and
      * the status is all the caller gets, which is the honest description.</p>
      */
-    private String diagnosticsOf(BaseServerResponseException failure) {
-        List<RestOperationOutcome> issues = outcomeParser.parse(failure.getResponseBody());
-        if (issues.isEmpty()) {
+    private List<RestOperationOutcome> issuesOf(BaseServerResponseException failure) {
+        return outcomeParser.parse(failure.getResponseBody());
+    }
+
+    /** Joins the parsed issues into the one-line diagnostics the exception carries. */
+    private static String diagnosticsOf(List<RestOperationOutcome> issues) {
+        if (issues == null || issues.isEmpty()) {
             return null;
         }
         List<String> described = new ArrayList<>();

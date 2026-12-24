@@ -3,8 +3,10 @@ package com.spiraleyes.fhirviewer.util;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 
 /**
  * Small helpers for reading and writing resource files.
@@ -12,6 +14,9 @@ import java.nio.file.Path;
 public final class FileSupport {
 
     private static final char BYTE_ORDER_MARK = '\uFEFF';
+
+    /** Largest text file read into memory; a FHIR resource far smaller than this. */
+    public static final long MAX_TEXT_BYTES = 64L * 1024 * 1024;
 
     private FileSupport() {
         // static helpers
@@ -22,6 +27,10 @@ public final class FileSupport {
      * (editors on Windows sometimes add one, and FHIR parsers reject it).
      */
     public static String readText(Path path) throws IOException {
+        if (Files.size(path) > MAX_TEXT_BYTES) {
+            throw new IOException("File is too large to open (limit "
+                    + (MAX_TEXT_BYTES / (1024 * 1024)) + " MB): " + fileName(path));
+        }
         return stripByteOrderMark(Files.readString(path, StandardCharsets.UTF_8));
     }
 
@@ -35,13 +44,34 @@ public final class FileSupport {
         }
     }
 
-    /** Writes text as UTF-8, creating parent directories when needed. */
+    /**
+     * Writes text as UTF-8, creating parent directories when needed. The text goes to a
+     * temporary file in the same directory first, so an interrupted write cannot truncate
+     * or corrupt the existing file.
+     */
     public static void writeText(Path path, String text) throws IOException {
-        Path parent = path.getParent();
+        Path absolute = path.toAbsolutePath();
+        Path parent = absolute.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        Files.writeString(path, text, StandardCharsets.UTF_8);
+        Path temporary = path.resolveSibling(path.getFileName().toString() + ".tmp");
+        try {
+            Files.writeString(temporary, text, StandardCharsets.UTF_8);
+            try {
+                Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException noAtomicMove) {
+                Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException | RuntimeException failure) {
+            try {
+                Files.deleteIfExists(temporary);
+            } catch (IOException ignored) {
+                // Best effort cleanup; the original failure is the one to report.
+            }
+            throw failure;
+        }
     }
 
     /** The file name of a path, or the full path when it has no name part. */

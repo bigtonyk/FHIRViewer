@@ -17,11 +17,14 @@ import org.hl7.fhir.instance.model.api.IBase;
 import org.hl7.fhir.instance.model.api.IBaseResource;
 
 import com.spiraleyes.fhirviewer.model.LoadedResource;
+import com.spiraleyes.fhirviewer.AppPreferences;
+import com.spiraleyes.fhirviewer.SingleInstance;
 import com.spiraleyes.fhirviewer.model.ResourceFormat;
 import com.spiraleyes.fhirviewer.model.ResourceNode;
 import com.spiraleyes.fhirviewer.model.ValidationIssue;
 import com.spiraleyes.fhirviewer.model.ValidationReport;
 import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
 import com.spiraleyes.fhirviewer.service.PackageStorage;
 import com.spiraleyes.fhirviewer.service.ResourceEditorService;
 import com.spiraleyes.fhirviewer.service.ResourceTemplateFactory;
@@ -49,6 +52,8 @@ import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
 import com.spiraleyes.fhirviewer.server.smart.SmartLaunchStore;
 
 import javafx.application.HostServices;
+import javafx.application.Platform;
+import javafx.collections.ListChangeListener;
 import javafx.scene.Cursor;
 import javafx.scene.Node;
 import javafx.scene.Parent;
@@ -80,6 +85,7 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
+import javafx.stage.Window;
 
 /**
  * The main application window.
@@ -290,6 +296,25 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
      */
     private boolean closingFromAction;
 
+    /** Application-wide choices a second process also reads before starting. */
+    private final AppPreferences appPreferences = new AppPreferences();
+
+    /** Turns on one-window-per-start when unchecked; new starts open a new window. */
+    private final CheckMenuItem allowMultipleWindows = new CheckMenuItem("Allow multiple windows");
+
+    /**
+     * A forwarded start request waits here while a dialog is showing, so two dialogs never
+     * stack. Only the newest waiting request is kept.
+     */
+    private final ForwardedRequestQueue forwardedRequests =
+            new ForwardedRequestQueue(this::isDialogShowing, this::openForwardedNow);
+
+    /** Runs after a window opens or closes while a forwarded request waits. */
+    private final ListChangeListener<Window> dialogWindowListener =
+            change -> Platform.runLater(this::drainForwardedRequest);
+
+    private boolean watchingDialogs;
+
     public MainWindow(Stage stage, HostServices hostServices) {
         this.stage = stage;
         this.aboutDialog = new AboutDialog(stage, hostServices, themeManager,
@@ -407,9 +432,16 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                 themeManager, searchMemory, capabilitiesCache, serverPassphrase, this::setStatus,
                 this::persistServers, this::updateEditActions, serverResourceActions::serverFor,
                 MainWindow::pluginSettingsFile, MainWindow::smartLaunchFile, documentSession);
+        allowMultipleWindows.setSelected(appPreferences.allowMultipleWindows());
+        allowMultipleWindows.setOnAction(event -> {
+            appPreferences.setAllowMultipleWindows(allowMultipleWindows.isSelected());
+            setStatus(allowMultipleWindows.isSelected()
+                    ? "New starts will open a new window."
+                    : "New starts will reuse this window.");
+        });
         this.menus = new MainMenuFactory(documentSession, serverScreens, serverResourceActions,
                 igPackageActions, workspaceActions, aboutDialog, documentViews, showUnpopulated,
-                this::themeMenuItems, new MainMenuFactory.WindowActions() {
+                allowMultipleWindows, this::themeMenuItems, new MainMenuFactory.WindowActions() {
                     @Override
                     public void newResource() {
                         MainWindow.this.newResource();
@@ -423,6 +455,11 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                     @Override
                     public void validate() {
                         MainWindow.this.validateDisplayedResource();
+                    }
+
+                    @Override
+                    public void checkReferences() {
+                        MainWindow.this.checkReferences();
                     }
 
                     @Override
@@ -657,6 +694,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         bundleView.setOnEntrySelected(documentSession::displayBundleEntry);
         // Selecting a validation message highlights the element it refers to.
         statusView.setOnIssueSelected(this::locateIssueInTree);
+        // Selecting a server refusal issue highlights the element it names.
+        statusView.setOnWriteIssueSelected(documentSession::locateWriteIssue);
     }
 
     /**
@@ -717,6 +756,84 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         }
         setStatus("Opening the SMART Launch Workbench for " + link.issuer() + " ...");
         serverScreens.smartWorkbench(link);
+    }
+
+    /**
+     * Handles a start forwarded from a second process. A plain start only brings this
+     * window forward. A launch link or file opens at once when no dialog is showing, or
+     * waits for the current dialog to close so dialogs never stack. The newest waiting
+     * request wins.
+     *
+     * @param request what the running instance received from a later process
+     */
+    public void openForwarded(SingleInstance.Request request) {
+        switch (request.kind()) {
+            case FOCUS -> setStatus("FHIRViewer is already open. Its window is in front.");
+            case LAUNCH -> {
+                try {
+                    SmartLaunchLink.parse(request.value());
+                } catch (IllegalArgumentException invalid) {
+                    setStatus("The launch link was refused: " + invalid.getMessage());
+                    return;
+                }
+                offerForwarded(request,
+                        "A new launch link arrived. It will open after the current dialog closes.");
+            }
+            case FILE -> offerForwarded(request,
+                    "A file open request arrived. It will open after the current dialog closes.");
+        }
+    }
+
+    private void offerForwarded(SingleInstance.Request request, String queuedMessage) {
+        if (forwardedRequests.offer(request) == ForwardedRequestQueue.Outcome.QUEUED) {
+            setStatus(queuedMessage);
+            watchForDialogClose();
+        }
+    }
+
+    /** Opens a forwarded launch link or file; called immediately or after a dialog closes. */
+    private void openForwardedNow(SingleInstance.Request request) {
+        if (request.kind() == SingleInstance.RequestKind.LAUNCH) {
+            openSmartLaunchOnStartup(request.value());
+        } else if (request.kind() == SingleInstance.RequestKind.FILE) {
+            openOnStartup(request.value());
+        }
+    }
+
+    private boolean isDialogShowing() {
+        return DialogWindows.isDialogShowing(stage);
+    }
+
+    private void watchForDialogClose() {
+        if (!watchingDialogs) {
+            Window.getWindows().addListener(dialogWindowListener);
+            watchingDialogs = true;
+        }
+    }
+
+    private void stopWatchingDialogs() {
+        if (watchingDialogs) {
+            Window.getWindows().removeListener(dialogWindowListener);
+            watchingDialogs = false;
+        }
+    }
+
+    /** Opens the waiting forwarded request once its dialog has closed. */
+    private void drainForwardedRequest() {
+        if (!forwardedRequests.hasPending()) {
+            stopWatchingDialogs();
+            return;
+        }
+        if (!stage.isShowing()) {
+            // The main window is closing; a queued request has nowhere to open.
+            forwardedRequests.clear();
+            stopWatchingDialogs();
+            return;
+        }
+        forwardedRequests.drainIfIdle();
+        if (!forwardedRequests.hasPending()) {
+            stopWatchingDialogs();
+        }
     }
 
     /**
@@ -874,10 +991,37 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         setBusy(true);
         try {
             ValidationReport report = fhirService.validate(documentSession.resource(), canonical);
-            statusView.showValidation(report);
+            documentSession.showValidation(report);
         } finally {
             setBusy(false);
         }
+    }
+
+    /**
+     * Opens the reference integrity checker for the loaded resource. When the resource
+     * came from a configured server, missing targets are also checked on that server.
+     */
+    private void checkReferences() {
+        LoadedResource loaded = documentSession.loaded();
+        if (loaded == null || loaded.getResource() == null) {
+            setStatus("Nothing to check. Open a FHIR resource first.");
+            return;
+        }
+        ServerOrigin origin = documentSession.origin();
+        FhirServerConfiguration server = serverResourceActions.serverFor(origin);
+        String baseUrl = server != null ? server.baseUrl()
+                : origin != null ? origin.baseUrl() : null;
+        ReferenceIntegrityChecker.Report report =
+                fhirService.checkReferences(loaded.getResource(), baseUrl);
+        ReferenceIntegrityDialog dialog = new ReferenceIntegrityDialog(serverService, server,
+                report, path -> {
+                    if (documentSession.selectPath(path)) {
+                        setStatus("Selected " + path + " in the resource tree.");
+                    }
+                });
+        dialog.initOwner(stage);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        dialog.showAndWait();
     }
 
     /**
@@ -1060,6 +1204,9 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         boolean hasServer = !serverManager.servers().isEmpty();
         if (menus.items().refreshFromServer() != null) {
             menus.items().refreshFromServer().setDisable(!fromServer);
+        }
+        if (menus.items().history() != null) {
+            menus.items().history().setDisable(!fromServer);
         }
         if (menus.items().patchOnServer() != null) {
             menus.items().patchOnServer().setDisable(!fromServer);

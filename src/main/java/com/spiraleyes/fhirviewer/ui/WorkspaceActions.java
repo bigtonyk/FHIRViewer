@@ -38,6 +38,9 @@ final class WorkspaceActions {
     /** The extension a workspace archive carries, with the dot. */
     private static final String WORKSPACE_EXTENSION = ".fhirworkspace";
 
+    /** Prompt label for the unsaved-changes recovery snapshot. */
+    private static final String RECOVERY_PROMPT = "Recovered changes";
+
     /**
      * Moves the recovery snapshots off the home directory, for a portable run or a test.
      *
@@ -109,16 +112,22 @@ final class WorkspaceActions {
             // Nothing to offer. The open call is still made so a record whose archive has
             // moved is forgotten instead of being offered again next time.
             workspaceService.openLastFromPreferences();
-            return;
-        }
-        if (!restoreConfirmation.test(name)) {
+        } else if (!restoreConfirmation.test(name)) {
             status.accept("Started without the last workspace: " + name + ".");
-            return;
+        } else {
+            WorkspaceMetadata opened = workspaceService.openLastFromPreferences();
+            if (opened != null) {
+                status.accept("Opened the last workspace: " + opened.name());
+            }
         }
-        WorkspaceMetadata opened = workspaceService.openLastFromPreferences();
-        if (opened != null) {
-            recovery.forgetSnapshot();
-            status.accept("Opened the last workspace: " + opened.name());
+        // A snapshot can hold changes made after the last archive save. Offer it after the
+        // saved workspace is open, so the restore applies on top and Save keeps its target.
+        if (recovery.hasRecoverySnapshot() && restoreConfirmation.test(RECOVERY_PROMPT)) {
+            if (recovery.restoreFromLastSnapshot()) {
+                status.accept("Restored unsaved changes from the recovery snapshot.");
+            } else {
+                status.accept("Could not restore the recovery snapshot.");
+            }
         }
     }
 
@@ -285,8 +294,13 @@ final class WorkspaceActions {
         Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
         alert.initOwner(owner);
         alert.setTitle(APPLICATION_TITLE);
-        alert.setHeaderText("Reopen the last workspace?");
-        alert.setContentText("The previous session had \"" + name + "\" open.");
+        if (RECOVERY_PROMPT.equals(name)) {
+            alert.setHeaderText("Restore unsaved changes?");
+            alert.setContentText("The previous session closed before its workspace changes were saved.");
+        } else {
+            alert.setHeaderText("Reopen the last workspace?");
+            alert.setContentText("The previous session had \"" + name + "\" open.");
+        }
         DialogTheme.apply(alert.getDialogPane(), themeManager);
 
         ButtonType restore = new ButtonType("Reopen Workspace", ButtonBar.ButtonData.YES);

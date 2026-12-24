@@ -1,0 +1,271 @@
+package com.spiraleyes.fhirviewer.ui;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.awt.GraphicsEnvironment;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import com.spiraleyes.fhirviewer.model.LoadedResource;
+import com.spiraleyes.fhirviewer.server.FhirServerPluginRegistry;
+import com.spiraleyes.fhirviewer.server.FhirServerService;
+import com.spiraleyes.fhirviewer.server.ServerDefinition;
+import com.spiraleyes.fhirviewer.server.StandardFhirRestPlugin;
+import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
+import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Entry;
+import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Status;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+
+import javafx.application.Platform;
+
+/**
+ * Drives the reference integrity dialog on a real JavaFX toolkit: local references are
+ * classified and shown clearly, a filter keeps only problems, selecting a row locates the
+ * element, and missing references are checked on a stub server.
+ */
+class ReferenceIntegrityDialogUiTest {
+
+    private static final String PATIENT = """
+            {
+              "resourceType": "Patient",
+              "id": "p1",
+              "contained": [ { "resourceType": "Organization", "id": "org1", "name": "Clinic" } ],
+              "managingOrganization": { "reference": "#org1" },
+              "generalPractitioner": [
+                { "reference": "Practitioner/found" },
+                { "reference": "Practitioner/missing" },
+                { "reference": "http://other.example.org/fhir/Practitioner/p3" }
+              ]
+            }
+            """;
+
+    private static final String CAPABILITIES = "{ \"resourceType\": \"CapabilityStatement\","
+            + " \"status\": \"active\", \"date\": \"2024-01-01\", \"kind\": \"instance\","
+            + " \"fhirVersion\": \"4.0.1\", \"format\": [ \"json\" ], \"rest\": [ {"
+            + " \"mode\": \"server\", \"resource\": [ { \"type\": \"Patient\", \"interaction\": ["
+            + " { \"code\": \"read\" } ] } ] } ] }";
+
+    private static final String PRACTITIONER = "{ \"resourceType\": \"Practitioner\","
+            + " \"id\": \"found\" }";
+
+    private static final CountDownLatch STARTED = new CountDownLatch(1);
+    private static final AtomicReference<Throwable> TOOLKIT_FAILURE = new AtomicReference<>();
+
+    private final FhirService fhirService = new FhirService();
+    private HttpServer server;
+    private FhirServerService service;
+    private ServerDefinition definition;
+    private String baseUrl;
+    private final List<String> requestedPaths = Collections.synchronizedList(new ArrayList<>());
+
+    @BeforeAll
+    static void startToolkit() throws InterruptedException {
+        if (GraphicsEnvironment.isHeadless()) {
+            return;
+        }
+        try {
+            Platform.startup(() -> {
+                Platform.setImplicitExit(false);
+                STARTED.countDown();
+            });
+            STARTED.await(30, TimeUnit.SECONDS);
+        } catch (IllegalStateException alreadyStarted) {
+            Platform.runLater(() -> Platform.setImplicitExit(false));
+            STARTED.countDown();
+        } catch (Throwable toolkitProblem) {
+            TOOLKIT_FAILURE.set(toolkitProblem);
+        }
+    }
+
+    @BeforeEach
+    void setUp() throws IOException {
+        org.junit.jupiter.api.Assumptions.assumeFalse(GraphicsEnvironment.isHeadless(),
+                "No display available for the JavaFX toolkit.");
+        org.junit.jupiter.api.Assumptions.assumeTrue(TOOLKIT_FAILURE.get() == null,
+                "The JavaFX toolkit did not start: " + TOOLKIT_FAILURE.get());
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", this::handle);
+        server.start();
+        baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/fhir";
+        FhirServerPluginRegistry registry = new FhirServerPluginRegistry();
+        registry.register(new StandardFhirRestPlugin());
+        service = new FhirServerService(registry);
+        definition = ServerDefinition.named("Canned", baseUrl).build();
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (server != null) {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("The dialog lists references, marks missing ones, filters problems and locates the element")
+    void localReferencesAreShownAndMissingOnesMarked() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "patient.json");
+        ReferenceIntegrityChecker.Report report =
+                fhirService.checkReferences(loaded.getResource(), null);
+        List<String> located = Collections.synchronizedList(new ArrayList<>());
+        ReferenceIntegrityDialog dialog = showDialog(report, null, located::add);
+        try {
+            runOnFxThread(() -> {
+                assertEquals(4, dialog.table().getItems().size());
+                assertTrue(dialog.summaryLabel().getText().contains("1 contained"),
+                        dialog.summaryLabel().getText());
+                assertTrue(dialog.summaryLabel().getText().contains("2 missing"),
+                        dialog.summaryLabel().getText());
+                assertTrue(dialog.summaryLabel().getText().contains("1 another server"),
+                        dialog.summaryLabel().getText());
+                assertTrue(dialog.statusLabel().getText().contains("not in the loaded data"),
+                        dialog.statusLabel().getText());
+                assertTrue(dialog.checkServerButton().isDisabled(),
+                        "no server means nothing to check on a server");
+                assertEquals(Status.MISSING, dialog.table().getItems().get(1).status());
+                assertEquals("Patient.generalPractitioner[1]",
+                        dialog.table().getItems().get(1).path());
+
+                dialog.problemsOnly().fire();
+                assertEquals(3, dialog.table().getItems().size(),
+                        "the filter keeps missing and external references only");
+                assertTrue(dialog.table().getItems().stream()
+                        .allMatch(Entry::isProblem));
+                dialog.problemsOnly().fire();
+                assertEquals(4, dialog.table().getItems().size());
+
+                dialog.table().getSelectionModel().select(1);
+            });
+            assertEquals(List.of("Patient.generalPractitioner[1]"), located,
+                    "selecting a row asks the window to select the element in the tree");
+        } finally {
+            runOnFxThread(dialog::close);
+        }
+    }
+
+    @Test
+    @DisplayName("Missing references are checked on the server: found ones and missing ones are told apart")
+    void missingReferencesAreCheckedOnServer() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        ReferenceIntegrityChecker.Report report =
+                fhirService.checkReferences(loaded.getResource(), baseUrl);
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { });
+        try {
+            awaitFx(() -> dialog.statusLabel().getText().startsWith("Checked 2 references"));
+            runOnFxThread(() -> {
+                List<Entry> rows = new ArrayList<>(dialog.table().getItems());
+                Entry found = rows.stream()
+                        .filter(entry -> entry.target().equals("Practitioner/found"))
+                        .findFirst().orElseThrow();
+                Entry missing = rows.stream()
+                        .filter(entry -> entry.target().equals("Practitioner/missing"))
+                        .findFirst().orElseThrow();
+                assertEquals(Status.FOUND_ON_SERVER, found.status());
+                assertEquals(Status.MISSING, missing.status());
+                assertTrue(missing.detail().contains("Neither the loaded data nor the server"),
+                        missing.detail());
+                assertTrue(dialog.summaryLabel().getText().contains("1 on server"),
+                        dialog.summaryLabel().getText());
+                assertTrue(dialog.summaryLabel().getText().contains("1 missing"),
+                        dialog.summaryLabel().getText());
+                assertTrue(dialog.statusLabel().getText().contains("1 found, 1 missing"),
+                        dialog.statusLabel().getText());
+                assertFalse(dialog.checkServerButton().isDisabled(),
+                        "the still missing reference can be checked again");
+            });
+            assertTrue(requestedPaths.contains("/fhir/Practitioner/found"),
+                    "paths: " + requestedPaths);
+            assertTrue(requestedPaths.contains("/fhir/Practitioner/missing"),
+                    "paths: " + requestedPaths);
+            assertTrue(requestedPaths.stream().noneMatch(path -> path.contains("other.example.org")),
+                    "another server must not be contacted");
+        } finally {
+            runOnFxThread(dialog::close);
+        }
+    }
+
+    private ReferenceIntegrityDialog showDialog(ReferenceIntegrityChecker.Report report,
+            ServerDefinition serverDefinition, java.util.function.Consumer<String> locate)
+            throws Exception {
+        AtomicReference<ReferenceIntegrityDialog> holder = new AtomicReference<>();
+        runOnFxThread(() -> {
+            ReferenceIntegrityDialog dialog =
+                    new ReferenceIntegrityDialog(service, serverDefinition, report, locate);
+            holder.set(dialog);
+            dialog.show();
+        });
+        return holder.get();
+    }
+
+    private void handle(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getRawPath();
+        requestedPaths.add(path);
+        String body;
+        int status = 200;
+        if (path.endsWith("/metadata")) {
+            body = CAPABILITIES;
+        } else if (path.endsWith("/Practitioner/found")) {
+            body = PRACTITIONER;
+        } else {
+            status = 404;
+            body = "{ \"resourceType\": \"OperationOutcome\", \"issue\": [ {"
+                    + " \"severity\": \"error\", \"code\": \"not-found\","
+                    + " \"diagnostics\": \"not here\" } ] }";
+        }
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/fhir+json");
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+            out.write(bytes);
+        }
+    }
+
+    private static void awaitFx(BooleanSupplier condition) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (System.nanoTime() < deadline) {
+            boolean[] met = {false};
+            runOnFxThread(() -> met[0] = condition.getAsBoolean());
+            if (met[0]) {
+                return;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("The JavaFX condition did not become true in time.");
+    }
+
+    private static void runOnFxThread(Runnable action) throws Exception {
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Platform.runLater(() -> {
+            try {
+                action.run();
+            } catch (Throwable problem) {
+                failure.set(problem);
+            } finally {
+                done.countDown();
+            }
+        });
+        assertTrue(done.await(30, TimeUnit.SECONDS), "the JavaFX action did not finish");
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
+        }
+    }
+}

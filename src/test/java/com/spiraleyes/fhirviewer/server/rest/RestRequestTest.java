@@ -77,6 +77,15 @@ public class RestRequestTest {
     }
 
     @Test
+    @DisplayName("A description safe to log never prints a raw query string")
+    void toStringHidesRawQuery() {
+        RestRequest request = RestRequest.get("Patient?name=Smith&birthdate=1980-01-01");
+        assertFalse(request.toString().contains("Smith"), request.toString());
+        assertTrue(request.toString().startsWith("GET Patient "));
+        assertEquals("Patient", RestRequest.pathWithoutQuery("Patient?name=Smith#frag"));
+    }
+
+    @Test
     @DisplayName("A repeated query parameter keeps every value, in the order given")
     void queryParametersAreMultiValued() {
         RestRequest request = RestRequest.builder(RestMethod.GET, "Patient")

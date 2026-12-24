@@ -85,7 +85,7 @@ public final class RestRequestPane extends VBox {
     private final ComboBox<ServerAuthKind> authBox = new ComboBox<>();
     private final TextField userNameField = new TextField();
     private final PasswordField passwordField = new PasswordField();
-    private final TextField tokenField = new TextField();
+    private final PasswordField tokenField = new PasswordField();
     private final Button fetchTokenButton = new Button("Fetch token…");
     private final Label transportWarning = new Label();
     private final TableView<RestParameterList.Parameter> parameterGrid = new TableView<>();
@@ -532,8 +532,23 @@ private void configureControls() {
     private void applyCurl(CurlCommand.CurlRequest parsed, BiConsumer<String, String> onAuthorization) {
         String url = parsed.url();
         int query = url.indexOf('?');
-        baseUrlField.setText(query < 0 ? url : url.substring(0, query));
-        pathField.setText("/");
+        String plain = query < 0 ? url : url.substring(0, query);
+        // Keep the path in the path field, so a pasted resource URL does not gain a
+        // trailing slash when it is joined with the base URL again.
+        int scheme = plain.indexOf("://");
+        int authorityStart = scheme < 0 ? 0 : scheme + 3;
+        int slash = plain.indexOf('/', authorityStart);
+        String base;
+        String path;
+        if (slash < 0) {
+            base = plain;
+            path = "/";
+        } else {
+            base = plain.substring(0, slash);
+            path = plain.substring(slash);
+        }
+        baseUrlField.setText(base);
+        pathField.setText(path);
         serverBox.getSelectionModel().clearSelection();
         usingCustomUrl = true;
 

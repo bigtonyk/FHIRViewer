@@ -1,10 +1,13 @@
 package com.spiraleyes.fhirviewer.ui;
 
+import java.util.List;
+
 import org.hl7.fhir.instance.model.api.IBaseResource;
 
 import com.spiraleyes.fhirviewer.model.LoadedResource;
 import com.spiraleyes.fhirviewer.model.ValidationReport;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
+import com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome;
 
 /**
  * What the extracted UI classes need from the window's document state.
@@ -47,6 +50,12 @@ interface DocumentPort {
 
     /** Shows the issues a write or a validation run reported. */
     void showValidation(ValidationReport report);
+
+    /**
+     * Shows the server's refusal issues in the main window and locates the first one
+     * that matches an element in the resource tree.
+     */
+    void showWriteIssues(List<RestOperationOutcome> issues);
 
     /** Turns the window's busy cursor on or off. */
     void busy(boolean busy);

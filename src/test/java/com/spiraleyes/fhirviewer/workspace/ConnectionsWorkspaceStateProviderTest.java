@@ -109,6 +109,7 @@ class ConnectionsWorkspaceStateProviderTest {
         entry.put("fhirVersion", "R4");
         entry.put("pluginId", StandardFhirRestPlugin.PLUGIN_ID);
         entry.put("timeoutMillis", 5000);
+        entry.put("writeProtected", true);
 
         new ConnectionsWorkspaceStateProvider(manager, registry)
                 .restore(Map.of("Archived Server", entry));
@@ -117,9 +118,12 @@ class ConnectionsWorkspaceStateProviderTest {
         FhirServerConfiguration restored = manager.servers().get(0);
         assertEquals("Archived Server", restored.name());
         assertEquals("https://archived.example.org/fhir", restored.baseUrl());
-        // The id is the credential key: keeping it lets an already-saved password resolve.
-        assertEquals("archived-id", restored.credentialKey());
+        // An archive must not choose a credential key: it could point a saved password at
+        // another host. The restored server gets a fresh id.
+        org.junit.jupiter.api.Assertions.assertNotEquals("archived-id", restored.credentialKey(),
+                "a restored server must not reuse an archived credential key");
         assertEquals(5000, restored.timeoutMillis());
+        assertTrue(restored.writeProtected(), "the read-only flag must survive the restore");
     }
 
     @Test

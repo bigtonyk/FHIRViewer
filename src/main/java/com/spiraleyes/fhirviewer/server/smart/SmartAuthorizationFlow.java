@@ -226,7 +226,7 @@ public final class SmartAuthorizationFlow {
                     unavailable.message());
             throw new SmartAuthorizationException(
                     SmartAuthorizationException.Kind.BROWSER_UNAVAILABLE,
-                    unavailable.message() + " The authorization URL is: " + authorizeUrl);
+                    unavailable.message() + " The authorization URL was not opened.");
         }
         diagnostics.record(SmartDiagnosticsEvent.Phase.AUTHORIZATION,
                 SmartDiagnosticsEvent.Kind.BROWSER_LAUNCHED,

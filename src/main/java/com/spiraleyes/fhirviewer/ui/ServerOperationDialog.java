@@ -104,6 +104,7 @@ public class ServerOperationDialog extends Dialog<ServerOperationDialog.Outcome>
 
     private ServerOperationForm form;
     private BackgroundTasks.Running running;
+    private boolean closed;
     private ServerOperationResult lastResult;
     private Button openButton;
 
@@ -224,8 +225,11 @@ public class ServerOperationDialog extends Dialog<ServerOperationDialog.Outcome>
         getDialogPane().setContent(content);
 
         // Work still in flight is abandoned rather than left to call back into a dialog
-        // that is closing.
-        setOnCloseRequest(event -> cancelRunning());
+        // that is closing. setOnHidden covers the Close button too.
+        setOnHidden(event -> {
+            closed = true;
+            cancelRunning();
+        });
 
         loadOperations();
     }
@@ -265,6 +269,9 @@ public class ServerOperationDialog extends Dialog<ServerOperationDialog.Outcome>
      * server is never one click away from being run against the new one.</p>
      */
     private void loadOperations() {
+        if (running != null) {
+            running.cancel();
+        }
         FhirServerConfiguration server = serverBox.getValue();
         if (server == null) {
             operationList.getItems().clear();
@@ -276,6 +283,10 @@ public class ServerOperationDialog extends Dialog<ServerOperationDialog.Outcome>
         // without a catch block that could only re-wrap it.
         running = BackgroundTasks.run("fhir-server-discovery",
                 () -> serverService.supportedOperations(server), attempt -> {
+                    // Ignore an answer for a server the user already switched away from.
+                    if (closed || serverBox.getValue() != server) {
+                        return;
+                    }
                     setBusy(false, null);
                     if (!attempt.succeeded()) {
                         operationList.getItems().clear();

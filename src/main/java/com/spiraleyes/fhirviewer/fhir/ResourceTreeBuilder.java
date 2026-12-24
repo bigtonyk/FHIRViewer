@@ -34,6 +34,9 @@ import com.spiraleyes.fhirviewer.model.ResourceNode;
  */
 public class ResourceTreeBuilder {
 
+    /** Deep enough for real resources, shallow enough to stop a hostile recursive tree. */
+    private static final int MAX_DEPTH = 100;
+
     private final FhirModelAdapter adapter;
 
     public ResourceTreeBuilder(FhirModelAdapter adapter) {
@@ -66,19 +69,25 @@ public class ResourceTreeBuilder {
                 .valueText(valueText)
                 .build();
         ResourceNode root = new ResourceNode(label, info, valueText);
-        addChildren(root, resource, resource.fhirType(), includeUnpopulated);
+        addChildren(root, resource, resource.fhirType(), includeUnpopulated, 0);
         return root;
     }
 
-    private void addChildren(ResourceNode parent, IBase element, String path, boolean includeUnpopulated) {
-        addChildProperties(parent, adapter.propertiesOf(element), path, includeUnpopulated);
+    private void addChildren(ResourceNode parent, IBase element, String path,
+            boolean includeUnpopulated, int depth) {
+        addChildProperties(parent, adapter.propertiesOf(element), path, includeUnpopulated, depth);
     }
 
     private void addChildProperties(
             ResourceNode parent,
             List<ElementProperty> properties,
             String path,
-            boolean includeUnpopulated) {
+            boolean includeUnpopulated,
+            int depth) {
+
+        if (depth >= MAX_DEPTH) {
+            return;
+        }
 
         for (ElementProperty property : properties) {
             List<IBase> values = property.values();
@@ -90,7 +99,7 @@ public class ResourceTreeBuilder {
             String propertyPath = path + "." + property.name();
 
             if (property.isRepeating() || values.size() > 1) {
-                addRepeatingProperty(parent, property, values, propertyPath, includeUnpopulated);
+                addRepeatingProperty(parent, property, values, propertyPath, includeUnpopulated, depth);
             } else if (values.isEmpty()) {
                 // Only reachable when includeUnpopulated is enabled.
                 ElementInfo info = ElementInfo.builder()
@@ -111,7 +120,8 @@ public class ResourceTreeBuilder {
                         propertyPath,
                         property.min(),
                         property.max(),
-                        includeUnpopulated);
+                        includeUnpopulated,
+                        depth);
             }
         }
     }
@@ -121,7 +131,8 @@ public class ResourceTreeBuilder {
             ElementProperty property,
             List<IBase> values,
             String propertyPath,
-            boolean includeUnpopulated) {
+            boolean includeUnpopulated,
+            int depth) {
 
         ElementInfo groupInfo = ElementInfo.builder()
                 .path(propertyPath)
@@ -143,7 +154,8 @@ public class ResourceTreeBuilder {
                     propertyPath + "[" + index + "]",
                     1,
                     1,
-                    includeUnpopulated);
+                    includeUnpopulated,
+                    depth);
         }
     }
 
@@ -159,7 +171,8 @@ public class ResourceTreeBuilder {
             String path,
             int min,
             int max,
-            boolean includeUnpopulated) {
+            boolean includeUnpopulated,
+            int depth) {
 
         ElementInfo.Kind kind = kindOf(value);
         String valueText = valueTextOf(value);
@@ -179,8 +192,8 @@ public class ResourceTreeBuilder {
         // Primitives only get children when they carry something extra (an id or an
         // extension); complex values, references and nested resources are expanded.
         List<ElementProperty> childProperties = adapter.propertiesOf(value);
-        if (isComplex(value) || hasAnyValues(childProperties)) {
-            addChildProperties(node, childProperties, path, includeUnpopulated);
+        if ((isComplex(value) || hasAnyValues(childProperties)) && depth + 1 < MAX_DEPTH) {
+            addChildProperties(node, childProperties, path, includeUnpopulated, depth + 1);
         }
     }
 

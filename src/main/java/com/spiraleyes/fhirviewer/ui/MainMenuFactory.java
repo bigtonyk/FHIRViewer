@@ -38,6 +38,8 @@ final class MainMenuFactory {
 
         void validate();
 
+        void checkReferences();
+
         void showUserGuide();
 
         void showSmartGuide();
@@ -48,7 +50,7 @@ final class MainMenuFactory {
     /** The menu items whose enabled state the window sets. */
     record Items(MenuItem save, MenuItem saveAs, MenuItem undo, MenuItem addChild, MenuItem delete,
             MenuItem openFromServer, MenuItem saveToServer, MenuItem refreshFromServer,
-            MenuItem patchOnServer, MenuItem deleteFromServer) {
+            MenuItem history, MenuItem patchOnServer, MenuItem deleteFromServer) {
     }
 
     /** The built bar and the handles to its state-dependent items. */
@@ -63,14 +65,15 @@ final class MainMenuFactory {
     private final AboutDialog aboutDialog;
     private final DocumentViews views;
     private final CheckMenuItem showUnpopulated;
+    private final CheckMenuItem allowMultipleWindows;
     private final Supplier<List<MenuItem>> themeItems;
     private final WindowActions window;
 
     MainMenuFactory(DocumentSession documentSession, ServerScreens serverScreens,
             ServerResourceActions serverResourceActions, IgPackageActions igPackageActions,
             WorkspaceActions workspaceActions, AboutDialog aboutDialog, DocumentViews views,
-            CheckMenuItem showUnpopulated, Supplier<List<MenuItem>> themeItems,
-            WindowActions window) {
+            CheckMenuItem showUnpopulated, CheckMenuItem allowMultipleWindows,
+            Supplier<List<MenuItem>> themeItems, WindowActions window) {
         this.documentSession = documentSession;
         this.serverScreens = serverScreens;
         this.serverResourceActions = serverResourceActions;
@@ -79,6 +82,7 @@ final class MainMenuFactory {
         this.aboutDialog = aboutDialog;
         this.views = views;
         this.showUnpopulated = showUnpopulated;
+        this.allowMultipleWindows = allowMultipleWindows;
         this.themeItems = themeItems;
         this.window = window;
     }
@@ -93,11 +97,13 @@ final class MainMenuFactory {
                 new MenuItem("Open from FHIR Server..."),
                 new MenuItem("Save to FHIR Server..."),
                 new MenuItem("Refresh from FHIR Server"),
+                new MenuItem("Version History..."),
                 new MenuItem("Patch on FHIR Server..."),
                 new MenuItem("Delete from FHIR Server..."));
 
         // Server actions start disabled: nothing is displayed and no server is known yet.
         items.refreshFromServer().setDisable(true);
+        items.history().setDisable(true);
         items.patchOnServer().setDisable(true);
         items.deleteFromServer().setDisable(true);
 
@@ -226,7 +232,9 @@ final class MainMenuFactory {
                 collapseAll,
                 new SeparatorMenuItem(),
                 themesMenu,
-                showUnpopulated);
+                showUnpopulated,
+                new SeparatorMenuItem(),
+                allowMultipleWindows);
         return viewMenu;
     }
 
@@ -234,6 +242,9 @@ final class MainMenuFactory {
         MenuItem validate = new MenuItem("Validate Resource");
         validate.setAccelerator(KeyCombination.keyCombination("Shortcut+T"));
         validate.setOnAction(event -> window.validate());
+
+        MenuItem checkReferences = new MenuItem("Check References...");
+        checkReferences.setOnAction(event -> window.checkReferences());
 
         MenuItem searchServer = new MenuItem("Search FHIR Server...");
         searchServer.setAccelerator(KeyCombination.keyCombination("Shortcut+K"));
@@ -277,6 +288,7 @@ final class MainMenuFactory {
 
         // Resource actions, enabled only when the displayed resource came from a server.
         items.refreshFromServer().setOnAction(event -> serverResourceActions.refresh());
+        items.history().setOnAction(event -> serverResourceActions.history());
         items.patchOnServer().setOnAction(event -> serverResourceActions.patch());
         items.deleteFromServer().setOnAction(event -> serverResourceActions.delete());
 
@@ -284,8 +296,8 @@ final class MainMenuFactory {
         // displayed resource, which is what the File menu is for. What remains here is
         // the server administration, plus the actions on a resource already read from
         // one.
-        return new Menu("Tools", null, validate, new SeparatorMenuItem(), searchServer,
-                items.refreshFromServer(), items.patchOnServer(),
+        return new Menu("Tools", null, validate, checkReferences, new SeparatorMenuItem(), searchServer,
+                items.refreshFromServer(), items.history(), items.patchOnServer(),
                 items.deleteFromServer(), new SeparatorMenuItem(), manageServers, managePlugins,
                 new SeparatorMenuItem(), serverStatus, runOperation,
                 new SeparatorMenuItem(), restConsole,

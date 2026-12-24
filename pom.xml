@@ -323,6 +323,7 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-clean-plugin</artifactId>
+        <version>3.4.1</version>
         <configuration>
           <failOnError>false</failOnError>
           <filesets>

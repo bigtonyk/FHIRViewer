@@ -32,12 +32,12 @@ jobs:
 
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       # The build JDK is 21, as in ci.yml: JavaFX 21 ships classes a JDK 21
       # javac can read. jpackage is present in every standard JDK from 21 onwards.
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           java-version: '21'
           distribution: temurin
@@ -50,7 +50,7 @@ jobs:
         run: |
           $raw = "${{ inputs.version || github.ref_name }}"
           $v = $raw -replace '^v', ''
-          if ($v -notmatch '^\d+\.\d+(\.\d+)?([-+].*)?$') {
+          if ($v -notmatch '^\d+\.\d+(\.\d+)?([-+][0-9A-Za-z.-]+)?$') {
             Write-Error "'$raw' is not a version like 0.1 or 0.1.0"
             exit 1
           }
@@ -67,7 +67,9 @@ jobs:
       # "dist.version" as the start of a lifecycle phase and fails with
       # "Unknown lifecycle phase .version=0.1.0".
       - name: Build the launcher
-        run: ./mvnw --batch-mode --no-transfer-progress -Pdist -DskipTests '-Ddist.version=${{ steps.version.outputs.version }}' package
+        env:
+          DIST_VERSION: ${{ steps.version.outputs.version }}
+        run: ./mvnw --batch-mode --no-transfer-progress -Pdist -DskipTests ('-Ddist.version=' + $env:DIST_VERSION) package
         shell: pwsh
 
       # The image is proven by being started here rather than by inspecting it.
@@ -116,14 +118,16 @@ jobs:
       # Zipped because a release asset has to be a single file, and because a
       # zip is what someone unzips to get a runnable folder.
       - name: Zip the launcher
+        env:
+          DIST_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $name = "FHIRViewer-${{ steps.version.outputs.version }}-windows"
+          $name = "FHIRViewer-$env:DIST_VERSION-windows"
           Compress-Archive -Path 'target\dist-image\FHIRViewer' -DestinationPath "$name.zip"
           Write-Host "created $name.zip"
         shell: pwsh
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           # On a manual run there is no tag, so the release is made from the
           # current branch instead; a tag push attaches to the tag that

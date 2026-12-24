@@ -1,5 +1,6 @@
 package com.spiraleyes.fhirviewer.ui;
 
+import java.util.List;
 import java.util.function.Consumer;
 
 import javafx.geometry.Insets;
@@ -23,6 +24,9 @@ public class StatusView extends VBox {
     private final Label statusLabel = new Label(READY_MESSAGE);
     private final ListView<ValidationIssue> issueList = new ListView<>();
     private final TitledPane issuesPane = new TitledPane("Validation messages", issueList);
+    private final ListView<ServerWriteIssue> writeIssueList = new ListView<>();
+    private final TitledPane refusalPane =
+            new TitledPane("Write refused by server", writeIssueList);
 
     public StatusView() {
         getStyleClass().add("status-bar");
@@ -36,7 +40,15 @@ public class StatusView extends VBox {
         issuesPane.setExpanded(false);
         issuesPane.setCollapsible(true);
 
-        getChildren().addAll(statusLabel, issuesPane);
+        writeIssueList.setCellFactory(view -> new WriteIssueCell());
+        writeIssueList.setPrefHeight(120);
+        VBox.setVgrow(writeIssueList, Priority.ALWAYS);
+        refusalPane.setExpanded(true);
+        refusalPane.setCollapsible(true);
+        refusalPane.setVisible(false);
+        refusalPane.setManaged(false);
+
+        getChildren().addAll(statusLabel, issuesPane, refusalPane);
     }
 
     /** Sets the status message shown in the status bar. */
@@ -71,6 +83,68 @@ public class StatusView extends VBox {
         issueList.getItems().clear();
         issuesPane.setText("Validation messages");
         issuesPane.setExpanded(false);
+    }
+
+    /**
+     * Shows the server's refusal issues in the "Write refused by server" panel.
+     */
+    public void showWriteIssues(List<ServerWriteIssue> issues) {
+        if (issues == null || issues.isEmpty()) {
+            clearWriteIssues();
+            return;
+        }
+        writeIssueList.getItems().setAll(issues);
+        refusalPane.setText("Write refused by server (" + issues.size() + ")");
+        refusalPane.setVisible(true);
+        refusalPane.setManaged(true);
+        refusalPane.setExpanded(true);
+    }
+
+    /** Hides the refusal panel and clears its issues. */
+    public void clearWriteIssues() {
+        writeIssueList.getItems().clear();
+        refusalPane.setText("Write refused by server");
+        refusalPane.setVisible(false);
+        refusalPane.setManaged(false);
+    }
+
+    /** Registers the handler called when the user picks a refusal issue. */
+    public void setOnWriteIssueSelected(Consumer<ServerWriteIssue> handler) {
+        writeIssueList.getSelectionModel().selectedItemProperty().addListener(
+                (observable, previous, issue) -> {
+                    if (issue != null && handler != null) {
+                        handler.accept(issue);
+                    }
+                });
+    }
+
+    ListView<ServerWriteIssue> writeIssueList() {
+        return writeIssueList;
+    }
+
+    TitledPane refusalPane() {
+        return refusalPane;
+    }
+
+    /** List cell for one server refusal issue, with severity colouring. */
+    private static final class WriteIssueCell extends ListCell<ServerWriteIssue> {
+
+        @Override
+        protected void updateItem(ServerWriteIssue item, boolean empty) {
+            super.updateItem(item, empty);
+            if (empty || item == null) {
+                setText(null);
+                return;
+            }
+            setText(item.getDisplayText());
+            setWrapText(true);
+            getStyleClass().removeAll("status-error", "status-warning");
+            if (item.issue().isError()) {
+                getStyleClass().add("status-error");
+            } else {
+                getStyleClass().add("status-warning");
+            }
+        }
     }
 
     /** List cell that renders a validation message, including its severity. */

@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 
 public class WorkspaceService {
@@ -130,6 +131,14 @@ public class WorkspaceService {
         // Persist that a new workspace was created (no path yet)
         prefs.put(KEY_LAST_ID, meta.workspaceId().toString());
         prefs.put(KEY_LAST_NAME, name);
+        // A new workspace has no archive yet; the previous session's archive must not
+        // reopen on the next start.
+        prefs.remove(KEY_LAST_PATH);
+        try {
+            prefs.flush();
+        } catch (BackingStoreException ignored) {
+            // The in-memory choice still applies for this session.
+        }
         return meta;
     }
 
@@ -198,7 +207,13 @@ public class WorkspaceService {
             return null;
         }
 
-        Path path = Path.of(savedPath);
+        Path path;
+        try {
+            path = Path.of(savedPath);
+        } catch (java.nio.file.InvalidPathException invalid) {
+            forgetLastWorkspace();
+            return null;
+        }
         if (!Files.isRegularFile(path)) {
             // Archive missing or moved: forget it, so the next Save asks where.
             forgetLastWorkspace();
@@ -224,13 +239,19 @@ public class WorkspaceService {
      */
     public String lastWorkspaceName() {
         String savedPath = prefs.get(KEY_LAST_PATH, null);
-        if (savedPath == null || !Files.isRegularFile(Path.of(savedPath))) {
+        if (savedPath == null) {
             return null;
         }
-        String name = prefs.get(KEY_LAST_NAME, null);
-        return name == null || name.isBlank()
-                ? Path.of(savedPath).getFileName().toString()
-                : name;
+        try {
+            Path path = Path.of(savedPath);
+            if (!Files.isRegularFile(path)) {
+                return null;
+            }
+            String name = prefs.get(KEY_LAST_NAME, null);
+            return name == null || name.isBlank() ? path.getFileName().toString() : name;
+        } catch (java.nio.file.InvalidPathException invalid) {
+            return null;
+        }
     }
 
     /** Drops the recorded last-workspace identity: there is no archive to reopen. */
@@ -299,6 +320,17 @@ public class WorkspaceService {
             }
         }
         return new WorkspaceMetadata(base.schemaVersion(), base.workspaceId(), base.name(), connections, rest, tree, fp, val);
+    }
+
+    /**
+     * Applies a recovery snapshot as the current workspace. The saved archive path is kept
+     * when there is one, so Save still writes over the file the user last chose.
+     */
+    public void restoreRecovered(WorkspaceMetadata meta) {
+        Objects.requireNonNull(meta, "meta");
+        restoreAll(meta);
+        current = meta;
+        dirty = true;
     }
 
     public void restoreAll(WorkspaceMetadata meta) {
