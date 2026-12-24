@@ -1,7 +1,10 @@
 // Copyright (c) 2026 FHIRViewer contributors. SPDX-License-Identifier: GPL-3.0-only.
 package com.spiraleyes.fhirviewer.service;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -57,20 +60,35 @@ public final class PackageRegistryService {
     private static final Pattern FILE_NAME_PART = Pattern.compile("[A-Za-z0-9._+-]+");
 
     /** Largest package file accepted; a FHIR package is far smaller than this. */
-    private static final long MAX_PACKAGE_BYTES = 128L * 1024 * 1024;
+    public static final long MAX_PACKAGE_BYTES = 128L * 1024 * 1024;
+
+    /** Largest registry metadata answer accepted, enforced while streaming. */
+    public static final long MAX_PACKUMENT_BYTES = 8L * 1024 * 1024;
 
     private static final Logger logger = LoggerFactory.getLogger(PackageRegistryService.class);
 
+    private final String registryUrl;
     private final HttpClient httpClient;
+    private final long maxPackumentBytes;
+    private final long maxPackageBytes;
     private final ObjectMapper objectMapper;
     /** Package id -> packument JSON, so one session does not refetch metadata. */
     private final Map<String, String> packumentCache = new ConcurrentHashMap<>();
 
     public PackageRegistryService() {
-        this.httpClient = HttpClient.newBuilder()
+        this(REGISTRY_URL, HttpClient.newBuilder()
                 .connectTimeout(REQUEST_TIMEOUT)
                 .followRedirects(HttpClient.Redirect.NORMAL)
-                .build();
+                .build(), MAX_PACKUMENT_BYTES, MAX_PACKAGE_BYTES);
+    }
+
+    /** Test seam: a local registry and smaller limits, without real downloads. */
+    PackageRegistryService(String registryUrl, HttpClient httpClient, long maxPackumentBytes,
+            long maxPackageBytes) {
+        this.registryUrl = registryUrl;
+        this.httpClient = httpClient;
+        this.maxPackumentBytes = maxPackumentBytes;
+        this.maxPackageBytes = maxPackageBytes;
         this.objectMapper = new ObjectMapper();
     }
 
@@ -215,9 +233,8 @@ public final class PackageRegistryService {
         if (cached != null) {
             return cached;
         }
-        String url = REGISTRY_URL + "/"
+        String url = registryUrl + "/"
                 + java.net.URLEncoder.encode(packageId, StandardCharsets.UTF_8);
-        HttpResponse<String> response;
         try {
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(url))
@@ -225,7 +242,28 @@ public final class PackageRegistryService {
                     .header("Accept", "application/json")
                     .GET()
                     .build();
-            response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<InputStream> response = httpClient.send(request,
+                    HttpResponse.BodyHandlers.ofInputStream());
+            try (InputStream body = response.body()) {
+                if (response.statusCode() == 404) {
+                    return null; // unknown package id
+                }
+                if (response.statusCode() != 200) {
+                    throw new PackageRegistryException("The FHIR package registry replied with HTTP "
+                            + response.statusCode() + " for package '" + packageId + "'.", null);
+                }
+                long declared = response.headers().firstValueAsLong("Content-Length").orElse(-1L);
+                if (declared > maxPackumentBytes) {
+                    throw new PackageRegistryException("The registry metadata for package '"
+                            + packageId + "' is larger than this application accepts.", null);
+                }
+                byte[] bytes = readCapped(body, maxPackumentBytes,
+                        "The registry metadata for package '" + packageId
+                                + "' is larger than this application accepts.");
+                String json = new String(bytes, StandardCharsets.UTF_8);
+                packumentCache.put(packageId, json);
+                return json;
+            }
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
@@ -233,15 +271,38 @@ public final class PackageRegistryService {
             throw new PackageRegistryException("Cannot reach the FHIR package registry at "
                     + REGISTRY_URL + ". Check your network connection. (" + e.getMessage() + ")", e);
         }
-        if (response.statusCode() == 404) {
-            return null; // unknown package id
+    }
+
+    /** Reads a response stream up to {@code maxBytes}, stopping as soon as the limit is crossed. */
+    private static byte[] readCapped(InputStream in, long maxBytes, String tooLargeMessage)
+            throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        long total = 0;
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new PackageRegistryException(tooLargeMessage, null);
+            }
+            out.write(buffer, 0, read);
         }
-        if (response.statusCode() != 200) {
-            throw new PackageRegistryException("The FHIR package registry replied with HTTP "
-                    + response.statusCode() + " for package '" + packageId + "'.", null);
+        return out.toByteArray();
+    }
+
+    /** Copies a downloaded package to disk while enforcing the size cap on every chunk. */
+    private static void copyPackageCapped(InputStream in, OutputStream out, long maxBytes,
+            String tooLargeMessage) throws IOException {
+        byte[] buffer = new byte[8192];
+        long total = 0;
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new PackageRegistryException(tooLargeMessage, null);
+            }
+            out.write(buffer, 0, read);
         }
-        packumentCache.put(packageId, response.body());
-        return response.body();
     }
 
     /**
@@ -412,15 +473,23 @@ public final class PackageRegistryService {
             Path partPath = targetPath.resolveSibling(targetPath.getFileName() + ".part");
             Files.deleteIfExists(partPath);
             try {
-                HttpResponse<Path> response = httpClient.send(request,
-                        HttpResponse.BodyHandlers.ofFile(partPath));
-                if (response.statusCode() != 200) {
-                    throw new PackageRegistryException("Download of " + label
-                            + " failed with HTTP " + response.statusCode() + ".", null);
-                }
-                if (Files.size(partPath) > MAX_PACKAGE_BYTES) {
-                    throw new PackageRegistryException("The package " + label
-                            + " is larger than this application accepts.", null);
+                String tooLarge = "The package " + label
+                        + " is larger than this application accepts.";
+                HttpResponse<InputStream> response = httpClient.send(request,
+                        HttpResponse.BodyHandlers.ofInputStream());
+                try (InputStream body = response.body()) {
+                    if (response.statusCode() != 200) {
+                        throw new PackageRegistryException("Download of " + label
+                                + " failed with HTTP " + response.statusCode() + ".", null);
+                    }
+                    long declared = response.headers().firstValueAsLong("Content-Length")
+                            .orElse(-1L);
+                    if (declared > maxPackageBytes) {
+                        throw new PackageRegistryException(tooLarge, null);
+                    }
+                    try (OutputStream out = Files.newOutputStream(partPath)) {
+                        copyPackageCapped(body, out, maxPackageBytes, tooLarge);
+                    }
                 }
                 try {
                     Files.move(partPath, targetPath, StandardCopyOption.REPLACE_EXISTING,

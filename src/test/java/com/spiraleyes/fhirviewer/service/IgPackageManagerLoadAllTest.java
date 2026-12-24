@@ -1,6 +1,7 @@
 package com.spiraleyes.fhirviewer.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -73,6 +74,39 @@ class IgPackageManagerLoadAllTest {
         IgPackageManager manager = new IgPackageManager(FhirContext.forR4());
         assertEquals(0, manager.loadAllFrom(dir.resolve("does-not-exist")));
         assertEquals(0, manager.loadAllFrom(null));
+    }
+
+    @Test
+    @DisplayName("A dependency name cannot escape the package directory")
+    void dependencyPathCannotEscape(@TempDir Path dir) throws IOException {
+        Path packages = dir.resolve("packages");
+        Files.createDirectories(packages);
+        Path outside = dir.resolve("outside-1.0.0.tgz");
+        TgzFixtures.writeTgz(outside, Map.of("package/package.json",
+                packageJson("outside", "1.0.0", "")));
+        Path rootFile = packages.resolve("root.ig-1.0.0.tgz");
+        TgzFixtures.writeTgz(rootFile, Map.of("package/package.json",
+                packageJson("root.ig", "1.0.0",
+                        "\"dependencies\":{\"../outside\":\"1.0.0\"}")));
+
+        IgPackageManager manager = new IgPackageManager(FhirContext.forR4());
+        manager.loadPackageFromFile(rootFile);
+
+        assertEquals(1, manager.getLoadedPackageCount(),
+                "the package outside the directory must not be loaded");
+        assertEquals("root.ig", manager.getLoadedPackages().get(0).name());
+        assertFalse(manager.getLoadedPackages().stream()
+                .anyMatch(pkg -> pkg.name().equals("outside")));
+        assertTrue(manager.getUnmetDependencies().contains("../outside#1.0.0"),
+                "the unsafe dependency must be reported as unmet: "
+                        + manager.getUnmetDependencies());
+    }
+
+    private static String packageJson(String name, String version, String extra) {
+        return "{\"name\":\"" + name + "\",\"version\":\"" + version
+                + "\",\"fhirVersion\":\"R4\",\"fhirVersions\":[\"4.0.1\"],"
+                + "\"canonical\":\"http://example.org/" + name + "\""
+                + (extra.isEmpty() ? "" : "," + extra) + "}";
     }
 
     /** Writes a minimal npm-style tgz: package/package.json + one StructureDefinition. */

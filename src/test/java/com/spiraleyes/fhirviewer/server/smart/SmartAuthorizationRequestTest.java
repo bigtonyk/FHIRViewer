@@ -76,6 +76,14 @@ class SmartAuthorizationRequestTest {
                 .clientId("c").redirectUri("custom-scheme:/callback").build());
         assertThrows(IllegalArgumentException.class, () -> SmartAuthorizationRequest.to(ENDPOINT)
                 .clientId("c").redirectUri("").build());
+        assertThrows(IllegalArgumentException.class, () -> SmartAuthorizationRequest.to(ENDPOINT)
+                .clientId("c").redirectUri("http://user:secret@127.0.0.1:54321/callback")
+                .build(), "a redirect URI with embedded credentials must be refused");
+        assertThrows(IllegalArgumentException.class,
+                () -> SmartAuthorizationRequest.to(
+                        "https://user:secret@auth.example.com/authorize")
+                        .clientId("c").redirectUri(REDIRECT).build(),
+                "an authorization endpoint with embedded credentials must be refused");
     }
 
     @Test

@@ -95,8 +95,12 @@ public final class SearchCriterion {
         return value;
     }
 
+    /**
+     * Never prints the value: a search term can be a patient name or another identifier.
+     * The shape is kept so a log line can still say which parameter was searched.
+     */
     @Override
     public String toString() {
-        return isRaw() ? "?" + value : name + "=" + value;
+        return isRaw() ? "?<raw query>" : name + "=<value>";
     }
 }

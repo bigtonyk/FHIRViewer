@@ -60,6 +60,7 @@ import com.spiraleyes.fhirviewer.service.scripting.api.LogApi;
 import com.spiraleyes.fhirviewer.service.scripting.api.ScriptBindings;
 import com.spiraleyes.fhirviewer.service.scripting.api.ServerApi;
 import com.spiraleyes.fhirviewer.service.scripting.api.SmartApi;
+import com.spiraleyes.fhirviewer.service.scripting.api.SmartSessionUndo;
 import com.spiraleyes.fhirviewer.service.scripting.api.TestApi;
 import com.spiraleyes.fhirviewer.service.scripting.api.ValidationApi;
 import com.spiraleyes.fhirviewer.service.scripting.api.ViewerApi;
@@ -153,7 +154,11 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
     private final FhirService fhirService;
     private final FhirServerService serverService;
     private final FhirServerManager serverManager;
-    private final SmartApi smartApi;
+    private final SmartSessionHolder smartSessions;
+    /** Read-only view used only for presence, URL and undo checks on screen. */
+    private final SmartApi smartState;
+    /** Local undo helper; never bound to scripts. */
+    private final SmartSessionUndo smartUndo;
     private final BatchProcessor batch = new BatchProcessor();
     private final WritePolicy.Confirmation writeConfirmation;
     private final WriteJournal writeJournal = new WriteJournal();
@@ -251,10 +256,11 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
         this.fhirService = fhirService;
         this.serverService = serverService;
         this.serverManager = serverManager;
-        this.smartApi = smartSessions == null ? new SmartApi() : smartSessions.api();
-        // The holder hands every console the same facade, so a write grant left over from a
-        // previous console is cleared rather than inherited by this one.
-        this.smartApi.useWritePolicy(WritePolicy.READ_ONLY);
+        this.smartSessions = smartSessions == null ? new SmartSessionHolder() : smartSessions;
+        // Each binding set gets its own policy-scoped facade over the shared session, so a
+        // grant from a previous console or from another binding set is never inherited.
+        this.smartState = this.smartSessions.api(WritePolicy.READ_ONLY);
+        this.smartUndo = this.smartSessions.undo();
         this.writeConfirmation = writeConfirmation == null
                 ? this::confirmWriteOnFxThread
                 : writeConfirmation;
@@ -414,7 +420,7 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
                 new ViewerApi(fhirService),
                 new ValidationApi(fhirService),
                 new ServerApi(serverService, serverManager),
-                new LogApi(), new TestApi(), smartApi, batch);
+                new LogApi(), new TestApi(), smartSessions.api(writePolicy), batch);
     }
 
     /** Applies a write policy and keeps the toolbar and the next run in step. */
@@ -426,7 +432,6 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
                         WRITE_IDLE_TIMEOUT, writeScope)
                 : WritePolicy.READ_ONLY;
         writePolicy = policy;
-        smartApi.useWritePolicy(policy);
         bindings = createBindings(policy);
         writeTarget = enabled ? serverManager.active().orElse(null) : null;
         allowWrites.setSelected(enabled);
@@ -549,7 +554,7 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
         warning.initOwner(owner);
         warning.setTitle("Allow server writes?");
         warning.setHeaderText("Allow scripts in this window to change " + server.name() + "?");
-        String smartTarget = smartApi.sessionBaseUrl();
+        String smartTarget = smartState.sessionBaseUrl();
         warning.setContentText("Writes go to:\n" + server.name() + " (" + server.baseUrl() + ")"
                 + (smartTarget == null ? ""
                         : "\nand, through the authorized SMART session, to " + smartTarget
@@ -654,7 +659,7 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
                 revokeGrant("the grant expired or was revoked.");
                 return;
             }
-            if (!smartApi.isSessionActive()) {
+            if (!smartState.isSessionActive()) {
                 setStatus("The SMART session is no longer authorized, so its write cannot be"
                         + " undone here.");
                 return;
@@ -741,7 +746,7 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
             // A create is undone by deleting what it made, and only the transport differs: a
             // SMART entry's delete carries the session's bearer to the URL it names.
             if (isSmartEntry(entry)) {
-                smartApi.deleteCreated(entry.serverBaseUrl(), plan);
+                smartUndo.deleteCreated(entry.serverBaseUrl(), plan);
             } else {
                 undoCreate(entry, plan);
             }
@@ -755,7 +760,7 @@ public class ScriptingConsoleDialog extends Dialog<Void> {
         if (isSmartEntry(entry)) {
             // Only this request carries the session's bearer, and only to the URL the entry
             // names; everything around it is the same recovery path.
-            smartApi.restoreBeforeImage(entry.serverBaseUrl(), plan);
+            smartUndo.restoreBeforeImage(entry.serverBaseUrl(), plan);
         } else {
             restoreOnConfiguredServer(entry, plan, before);
         }

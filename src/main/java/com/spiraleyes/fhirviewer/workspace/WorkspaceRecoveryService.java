@@ -5,7 +5,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -84,16 +88,49 @@ public class WorkspaceRecoveryService {
         lastSnapshotPath = newestSnapshot();
     }
 
+    private static final String SNAPSHOT_PREFIX = "workspace-";
+    private static final String SNAPSHOT_SUFFIX = ".snap";
+    private static final Pattern SNAPSHOT_NAME = Pattern.compile(
+            "^workspace-(.+)-(\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}(?:\\.\\d+)?Z)\\.snap$");
+    private static final Pattern SNAPSHOT_INSTANT = Pattern.compile(
+            "^(\\d{4}-\\d{2}-\\d{2})T(\\d{2})-(\\d{2})-(\\d{2})(\\.\\d+)?Z$");
+
+    private static boolean isSnapshotFile(Path path) {
+        String name = path.getFileName().toString();
+        return name.startsWith(SNAPSHOT_PREFIX) && name.endsWith(SNAPSHOT_SUFFIX);
+    }
+
+    /** The timestamp encoded in a snapshot file name, when it has the expected form. */
+    private static Optional<Instant> snapshotInstant(Path path) {
+        Matcher name = SNAPSHOT_NAME.matcher(path.getFileName().toString());
+        if (!name.matches()) {
+            return Optional.empty();
+        }
+        Matcher time = SNAPSHOT_INSTANT.matcher(name.group(2));
+        if (!time.matches()) {
+            return Optional.empty();
+        }
+        String normalized = time.group(1) + "T" + time.group(2) + ":" + time.group(3) + ":"
+                + time.group(4) + (time.group(5) == null ? "" : time.group(5)) + "Z";
+        try {
+            return Optional.of(Instant.parse(normalized));
+        } catch (RuntimeException e) {
+            return Optional.empty();
+        }
+    }
+
+    /** Oldest timestamp first; the file name breaks ties so ordering is stable. */
+    private static final Comparator<Path> SNAPSHOT_ORDER = Comparator
+            .comparing((Path p) -> snapshotInstant(p).orElse(Instant.MIN))
+            .thenComparing(p -> p.getFileName().toString());
+
     /** The newest snapshot in the recovery directory, or {@code null} when there is none. */
     private Path newestSnapshot() {
         try (Stream<Path> entries = Files.list(recoveryDir)) {
             return entries
                     .filter(Files::isRegularFile)
-                    .filter(p -> {
-                        String name = p.getFileName().toString();
-                        return name.startsWith("workspace-") && name.endsWith(".snap");
-                    })
-                    .max(java.util.Comparator.comparing(p -> p.getFileName().toString()))
+                    .filter(WorkspaceRecoveryService::isSnapshotFile)
+                    .max(SNAPSHOT_ORDER)
                     .orElse(null);
         } catch (IOException | RuntimeException e) {
             LOG.warn("Could not read the recovery directory {}: {}", recoveryDir, e.getMessage());
@@ -171,21 +208,30 @@ public class WorkspaceRecoveryService {
     public void forgetSnapshot() {
         // Bumping the generation also disowns snapshots that are still queued or being
         // written: clearing the path alone let one finish afterwards and offer itself back.
-        Path disowned;
         synchronized (snapshotLock) {
             snapshotGeneration++;
-            disowned = lastSnapshotPath;
             lastSnapshotPath = null;
         }
-        // A snapshot that finished before this call is already on disk. Disowning only
-        // the path left that file behind as a recovery point for a state nobody owns.
-        if (disowned != null) {
-            try {
-                Files.deleteIfExists(disowned);
-            } catch (IOException e) {
-                LOG.warn("Could not remove the forgotten snapshot {}: {}",
-                        disowned.getFileName(), e.getMessage());
+        // Every snapshot this service wrote is on disk in its recovery directory. Removing
+        // only the newest path left older ones behind to be discovered again after a restart.
+        if (!Files.isDirectory(recoveryDir)) {
+            return;
+        }
+        try (Stream<Path> entries = Files.list(recoveryDir)) {
+            List<Path> owned = entries
+                    .filter(Files::isRegularFile)
+                    .filter(WorkspaceRecoveryService::isSnapshotFile)
+                    .toList();
+            for (Path snapshot : owned) {
+                try {
+                    Files.deleteIfExists(snapshot);
+                } catch (IOException e) {
+                    LOG.warn("Could not remove the forgotten snapshot {}: {}",
+                            snapshot.getFileName(), e.getMessage());
+                }
             }
+        } catch (IOException e) {
+            LOG.warn("Could not read the recovery directory {}: {}", recoveryDir, e.getMessage());
         }
     }
 
@@ -262,7 +308,11 @@ public class WorkspaceRecoveryService {
         // Files.list owns a directory handle: closing the stream releases it, while the
         // unclosed stream below would leak one per prune for the life of the process.
         try (Stream<Path> entries = Files.list(recoveryDir)) {
-            List<Path> stale = entries.filter(p -> p.getFileName().toString().startsWith("workspace-")).sorted().toList();
+            List<Path> stale = entries
+                    .filter(Files::isRegularFile)
+                    .filter(WorkspaceRecoveryService::isSnapshotFile)
+                    .sorted(SNAPSHOT_ORDER)
+                    .toList();
             int del = stale.size() - MAX_SNAPSHOTS;
             for (int i = 0; i < del; i++) { try { Files.delete(stale.get(i)); } catch (IOException ex) { LOG.warn("Could not prune {}: {}", stale.get(i), ex.getMessage()); } }
         } catch (IOException e) { LOG.warn("Could not read the recovery directory: {}", e.getMessage()); }

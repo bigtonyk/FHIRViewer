@@ -84,4 +84,28 @@ public class RestUrlsTest {
         assertThrows(NullPointerException.class, () -> RestUrls.join(null, "metadata"));
         assertThrows(NullPointerException.class, () -> RestUrls.join("https://example.com", null));
     }
+
+    @Test
+    @DisplayName("Same origin requires the same scheme, host and effective port")
+    void sameOrigin() {
+        assertTrue(RestUrls.sameOrigin("https://example.com/fhir",
+                "https://example.com/fhir/Patient?_page=2"));
+        assertTrue(RestUrls.sameOrigin("https://example.com/fhir",
+                "https://example.com:443/other"));
+        assertTrue(RestUrls.sameOrigin("http://127.0.0.1:8080/fhir",
+                "http://127.0.0.1:8080/fhir/Patient"));
+
+        assertFalse(RestUrls.sameOrigin("https://example.com/fhir",
+                "https://other.example/fhir/Patient"));
+        assertFalse(RestUrls.sameOrigin("https://example.com/fhir",
+                "http://example.com/fhir/Patient"), "a scheme change is another origin");
+        assertFalse(RestUrls.sameOrigin("http://127.0.0.1:8080/fhir",
+                "http://127.0.0.1:8081/fhir/Patient"), "a different port is another origin");
+        assertFalse(RestUrls.sameOrigin("https://example.com/fhir",
+                "https://user:secret@example.com/fhir/Patient"),
+                "embedded credentials are not an acceptable link");
+        assertFalse(RestUrls.sameOrigin("https://example.com/fhir", "not a url"));
+        assertFalse(RestUrls.sameOrigin("https://example.com/fhir",
+                "file:///etc/passwd"));
+    }
 }

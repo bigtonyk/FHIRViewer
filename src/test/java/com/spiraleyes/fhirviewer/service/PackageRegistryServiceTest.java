@@ -1,13 +1,23 @@
 package com.spiraleyes.fhirviewer.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.http.HttpClient;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import com.sun.net.httpserver.HttpServer;
 
 import com.spiraleyes.fhirviewer.service.PackageRegistryService.PackageInfo;
 
@@ -95,6 +105,64 @@ class PackageRegistryServiceTest {
                 () -> PackageRegistryService.fileNameOf(info("hl7.fhir.us.core", "../../1.0.0")));
         assertThrows(PackageRegistryService.PackageRegistryException.class,
                 () -> PackageRegistryService.fileNameOf(info("C:\\evil", "1.0.0")));
+    }
+
+    @Test
+    @DisplayName("Registry metadata larger than the streaming cap is refused")
+    void oversizedPackumentIsRefused() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(new byte[200]);
+            }
+        });
+        server.start();
+        try {
+            PackageRegistryService service = new PackageRegistryService(
+                    "http://127.0.0.1:" + server.getAddress().getPort(),
+                    HttpClient.newHttpClient(), 100, 100);
+            PackageRegistryService.PackageRegistryException failure = assertThrows(
+                    PackageRegistryService.PackageRegistryException.class,
+                    () -> service.resolveVersion("example.ig", null, null));
+            assertTrue(failure.getMessage().contains("larger than"), failure.getMessage());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("A package download larger than the streaming cap is refused and removed")
+    void oversizedDownloadIsRefused(@TempDir Path dir) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/pkg", exchange -> {
+            try {
+                exchange.sendResponseHeaders(200, 0);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(new byte[200]);
+                }
+            } catch (IOException clientStopped) {
+                // Expected once the cap is crossed.
+            }
+        });
+        server.start();
+        try {
+            PackageRegistryService service = new PackageRegistryService(
+                    "http://127.0.0.1:" + server.getAddress().getPort(),
+                    HttpClient.newHttpClient(), 100, 100);
+            PackageInfo pkg = new PackageInfo("example.ig", "1.0.0", "Example", "", "R4",
+                    "https://example.org/",
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/pkg",
+                    "example.ig");
+            PackageRegistryService.PackageRegistryException failure = assertThrows(
+                    PackageRegistryService.PackageRegistryException.class,
+                    () -> service.downloadPackage(pkg, dir));
+            assertTrue(failure.getMessage().contains("larger than"), failure.getMessage());
+            assertFalse(Files.exists(dir.resolve("example.ig-1.0.0.tgz")));
+            assertFalse(Files.exists(dir.resolve("example.ig-1.0.0.tgz.part")));
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static PackageInfo info(String packageId, String version) {

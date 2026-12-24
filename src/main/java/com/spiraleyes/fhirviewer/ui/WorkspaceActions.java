@@ -234,6 +234,8 @@ final class WorkspaceActions {
             } else {
                 workspaceService.save();
             }
+            // The archive now holds this state, so the recovery snapshot has nothing left to protect.
+            recovery.forgetSnapshot();
             status.accept("Workspace saved: " + target.getFileName());
             return true;
         } catch (Exception ex) {

@@ -58,6 +58,8 @@ class ServerHistoryTest {
     private ServerSession session;
     private final AtomicReference<String> lastPath = new AtomicReference<>();
     private final AtomicReference<String> lastQuery = new AtomicReference<>();
+    /** When set, the canned first page advertises this next link instead of the default. */
+    private final AtomicReference<String> nextLink = new AtomicReference<>();
 
     @BeforeEach
     void startServer() throws IOException {
@@ -126,6 +128,25 @@ class ServerHistoryTest {
     }
 
     @Test
+    @DisplayName("A history next link on another origin is dropped and cannot be followed")
+    void dropsCrossOriginHistoryNextLink() throws Exception {
+        nextLink.set("http://127.0.0.1:1/elsewhere?page=2");
+
+        ResourceHistoryPage page = plugin.history(session, "Patient", "p1");
+
+        assertEquals(2, page.versions().size(), "the page itself still loads");
+        assertFalse(page.hasNextPage(), "a link to another host must not be offered");
+        assertNull(page.nextPageToken());
+
+        ServerOperationException failure = assertThrows(ServerOperationException.class,
+                () -> plugin.historyNextPage(session,
+                        "http://127.0.0.1:1/elsewhere?page=2"));
+        assertEquals(ServerOperationException.Kind.BAD_REQUEST, failure.kind());
+        assertTrue(failure.getMessage().contains("another server"),
+                "the refusal must say why: " + failure.getMessage());
+    }
+
+    @Test
     @DisplayName("Version read fetches one exact version and maps a missing version to NOT_FOUND")
     void vreadReadsVersionAndMapsMissing() throws Exception {
         org.hl7.fhir.instance.model.api.IBaseResource version =
@@ -163,7 +184,9 @@ class ServerHistoryTest {
             if (query != null && query.contains("page=2")) {
                 body = HISTORY_PAGE_TWO;
             } else {
-                body = HISTORY_PAGE_ONE.replace("NEXT_URL", baseUrl + "/Patient/p1/_history?page=2");
+                String link = nextLink.get();
+                body = HISTORY_PAGE_ONE.replace("NEXT_URL",
+                        link == null ? baseUrl + "/Patient/p1/_history?page=2" : link);
             }
         } else if (path.endsWith("/Patient/p1/_history/1")) {
             body = PATIENT_V1;

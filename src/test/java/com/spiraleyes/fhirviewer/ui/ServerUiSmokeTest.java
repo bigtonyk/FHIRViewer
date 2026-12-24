@@ -268,6 +268,7 @@ class ServerUiSmokeTest {
         FhirServerManager fresh = new FhirServerManager();
         ServerDefinition added = ServerDefinition.named("Canned", "https://example.org/fhir")
                 .build();
+        AtomicReference<ServerManagerDialog.Result> result = new AtomicReference<>();
 
         runOnFxThread(() -> {
             ServerManagerDialog dialog = new ServerManagerDialog(service, fresh, null);
@@ -276,6 +277,7 @@ class ServerUiSmokeTest {
             dialog.form().urlField().setText(added.baseUrl());
             dialog.saveButton().fire();
             dialog.close();
+            result.set(dialog.result());
         });
 
         assertEquals(1, fresh.servers().size(),
@@ -283,6 +285,90 @@ class ServerUiSmokeTest {
                         + " added and every server feature stays dead");
         assertEquals(added.name(), fresh.servers().get(0).name());
         assertEquals(added.baseUrl(), fresh.servers().get(0).baseUrl());
+        assertTrue(result.get().changed(),
+                "closing the dialog must still report the change so the caller persists it");
+    }
+
+    @Test
+    @DisplayName("Changing the search server clears results from the previous server")
+    void changingSearchServerClearsResults() throws Exception {
+        FhirServerManager two = new FhirServerManager();
+        two.add(ServerDefinition.named("First", server.baseUrl()).build());
+        two.add(ServerDefinition.named("Second", server.baseUrl()).build());
+        FhirServerService stubService = new FhirServerService(new FhirServerPluginRegistry()) {
+            @Override
+            public com.spiraleyes.fhirviewer.server.SearchResultPage search(
+                    FhirServerConfiguration ignored, SearchRequest request) {
+                Patient first = new Patient();
+                first.setId("stub-0");
+                Patient second = new Patient();
+                second.setId("stub-1");
+                return new com.spiraleyes.fhirviewer.server.SearchResultPage(
+                        List.of(first, second), 2,
+                        new com.spiraleyes.fhirviewer.server.SearchPageLinks(
+                                null, null, null, "https://first.example/fhir/Patient?page=2",
+                                null));
+            }
+        };
+        AtomicReference<ServerSearchDialog> dialogRef = new AtomicReference<>();
+
+        runOnFxThread(() -> {
+            ServerSearchDialog dialog = new ServerSearchDialog(stubService, two, null,
+                    themeManager, new SearchMemory());
+            dialogRef.set(dialog);
+            dialog.simulateCapabilitiesArriving(List.of("Patient"));
+            dialog.searchButton().fire();
+        });
+
+        AtomicInteger found = new AtomicInteger();
+        waitUntil("search results never arrived", () -> {
+            try {
+                runOnFxThread(() -> found.set(dialogRef.get().resultsForTest().getItems().size()));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            return found.get() > 0;
+        });
+
+        runOnFxThread(() -> {
+            ServerSearchDialog dialog = dialogRef.get();
+            assertEquals(2, dialog.resultsForTest().getItems().size());
+            assertFalse(dialog.nextButton().isDisabled(),
+                    "the first server's next-page link should be active before switching");
+            dialog.serverBox().getSelectionModel().select(1);
+            assertTrue(dialog.resultsForTest().getItems().isEmpty(),
+                    "results from the old server must not remain after switching servers");
+            assertNull(dialog.selectedResource(),
+                    "the old selection must be cleared so Open cannot attach it to the new server");
+            assertTrue(dialog.nextButton().isDisabled(),
+                    "old paging links must not stay active for the new server");
+            dialog.close();
+        });
+    }
+
+    @Test
+    @DisplayName("Changing the open-from-server server clears old results")
+    void changingOpenServerClearsResults() throws Exception {
+        FhirServerManager two = new FhirServerManager();
+        two.add(ServerDefinition.named("First", server.baseUrl())
+                .pluginId(ShapePlugin.PLUGIN_ID).build());
+        two.add(ServerDefinition.named("Second", server.baseUrl())
+                .pluginId(ShapePlugin.PLUGIN_ID).build());
+
+        runOnFxThread(() -> {
+            OpenFromServerDialog dialog = new OpenFromServerDialog(service, two, null,
+                    new SearchMemory());
+            Patient patient = new Patient();
+            patient.setId("Patient/123");
+            dialog.resultsForTest().getItems().setAll(List.of(patient));
+            dialog.resultsForTest().getSelectionModel().select(0);
+            dialog.serverBoxForTest().getSelectionModel().select(1);
+            assertTrue(dialog.resultsForTest().getItems().isEmpty(),
+                    "results from the old server must not remain after switching servers");
+            assertNull(dialog.resultsForTest().getSelectionModel().getSelectedItem(),
+                    "the old selection must be cleared with the results");
+            dialog.close();
+        });
     }
 
     @Test

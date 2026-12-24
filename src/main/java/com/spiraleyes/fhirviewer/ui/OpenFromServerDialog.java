@@ -130,6 +130,9 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
     /** True while a background call runs, so a close cannot race an in-flight read. */
     private boolean busy;
 
+    /** The server whose search filled the results table, or {@code null} when it is empty. */
+    private FhirServerConfiguration resultsServer;
+
     /** The call in flight, and whether the dialog has already closed. */
     private BackgroundTasks.Running running;
     private boolean closed;
@@ -282,11 +285,15 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
             });
         }
         serverBox.valueProperty().addListener((obs, old, current) -> {
-            // The advertised types belong to the server that was selected before, so they
+            // The advertised types and results belong to the server selected before, so they
             // are dropped when it changes. The type itself is kept: it is usually the same
             // on the new server, and clearing it would silently change what is searched.
             typeBox.getItems().clear();
+            results.getItems().clear();
+            results.getSelectionModel().clearSelection();
+            resultsServer = null;
             status.setText(" ");
+            updateOpenButton();
         });
     }
 
@@ -426,6 +433,11 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         return results;
     }
 
+    /** The server selector, for tests. */
+    ComboBox<FhirServerConfiguration> serverBoxForTest() {
+        return serverBox;
+    }
+
     /** Enables Open when a row is chosen or both a type and an id are given. */
     private void updateOpenButton() {
         if (openButton == null) {
@@ -482,7 +494,8 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         // return a newer version than the one they chose, which would be a different
         // resource from the one whose version they can see in the table.
         if (selected != null) {
-            openSelected(server, selected);
+            FhirServerConfiguration sourceServer = resultsServer != null ? resultsServer : server;
+            openSelected(sourceServer, selected);
             return;
         }
         setBusy(true, "Reading " + type + "/" + id + " ...");
@@ -545,13 +558,21 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         setBusy(true, "Searching " + type + " ...");
         run(() -> new Attempt<>(serverService.search(server, request), null), attempt -> {
             setBusy(false, null);
+            if (serverBox.getValue() != server) {
+                // The selector moved while this request was in flight; do not attach the
+                // old server's results to the newly selected server.
+                return;
+            }
             if (!attempt.succeeded()) {
                 reportFailure(attempt.failure());
                 return;
             }
             List<IBaseResource> found = attempt.value() == null
                     ? List.of() : attempt.value().resources();
+            resultsServer = server;
+            results.getSelectionModel().clearSelection();
             results.getItems().setAll(found);
+            updateOpenButton();
             status.setText(found.size() + " resource(s) returned by " + server.name() + ".");
         });
     }
@@ -572,6 +593,9 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         setBusy(true, "Reading capabilities of " + server.name() + " ...");
         run(() -> new Attempt<>(serverService.capabilities(server), null), attempt -> {
             setBusy(false, null);
+            if (serverBox.getValue() != server) {
+                return;
+            }
             if (!attempt.succeeded()) {
                 reportFailure(attempt.failure());
                 return;

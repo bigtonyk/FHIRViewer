@@ -193,6 +193,41 @@ class WorkspaceWiringTest {
     }
 
     @Test
+    @DisplayName("Save Workspace clears the recovery snapshot")
+    void saveWorkspaceClearsRecoverySnapshot() throws Exception {
+        WorkspaceService service = new WorkspaceService();
+        service.newWorkspace("Saved By Action");
+        service.saveAs(dir.resolve("saved-by-action.fhirworkspace"));
+        WorkspaceActions actions = actionsFor(service, new ArrayList<>());
+
+        actions.markWorkspaceChanged();
+        Path recoveryDir = Path.of(System.getProperty("user.home"))
+                .resolve(".fhirviewer-recovery");
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (recoverySnapshots(recoveryDir).isEmpty()
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertFalse(recoverySnapshots(recoveryDir).isEmpty(),
+                "the dirty workspace should have a recovery snapshot before saving");
+
+        actions.save();
+
+        assertEquals(List.of(), recoverySnapshots(recoveryDir),
+                "saving the workspace must remove the recovery snapshot");
+        assertFalse(service.isDirty(), "the saved workspace should be clean");
+    }
+
+    private static List<Path> recoverySnapshots(Path recoveryDir) throws Exception {
+        if (!Files.isDirectory(recoveryDir)) {
+            return List.of();
+        }
+        try (java.util.stream.Stream<Path> entries = Files.list(recoveryDir)) {
+            return entries.filter(p -> p.getFileName().toString().endsWith(".snap")).toList();
+        }
+    }
+
+    @Test
     @DisplayName("Closing a clean workspace asks nothing")
     void closingACleanWorkspaceAsksNothing() throws Exception {
         recordedWorkspace("Clean");

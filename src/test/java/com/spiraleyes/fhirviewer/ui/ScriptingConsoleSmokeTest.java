@@ -451,17 +451,27 @@ class ScriptingConsoleSmokeTest {
             return created;
         });
 
+        java.util.concurrent.atomic.AtomicReference<ScriptBindings> enabledBindings =
+                new java.util.concurrent.atomic.AtomicReference<>();
         onFxThread(() -> {
-            assertFalse(holder.api().isWriteEnabled(), "writes start off for a session");
+            assertFalse(holder.api().isWriteEnabled(),
+                    "the holder's read-only facade stays read-only");
+            assertFalse(console.bindingsForTest().smart.isWriteEnabled(),
+                    "writes start off for a session");
             console.allowWritesForTest().fire();
-            assertTrue(holder.api().isWriteEnabled(),
-                    "the opt-in must reach the shared SMART facade");
+            assertTrue(console.bindingsForTest().smart.isWriteEnabled(),
+                    "the opt-in must reach the console's own SMART facade");
+            assertFalse(holder.api().isWriteEnabled(),
+                    "another read-only facade must not inherit the console's grant");
+            enabledBindings.set(console.bindingsForTest());
             console.close();
             return null;
         });
         onFxThread(() -> {
+            assertFalse(enabledBindings.get().smart.isWriteEnabled(),
+                    "a closed console must revoke the grant its bindings held");
             assertFalse(holder.api().isWriteEnabled(),
-                    "a closed console must not leave a live grant on the shared facade");
+                    "a closed console must not leave a live grant on any facade");
             return null;
         });
     }
@@ -528,6 +538,50 @@ class ScriptingConsoleSmokeTest {
             console.close();
             return null;
         });
+    }
+
+    /**
+     * A read-only suite must not write through the SMART session even while the interactive
+     * Run is write-enabled: each binding set gets its own policy-scoped SMART facade.
+     */
+    @Test
+    @DisplayName("A read-only suite cannot write through the shared SMART session")
+    void readOnlySuiteCannotWriteThroughSmart() throws Exception {
+        requireToolkit();
+        SmartSessionHolder holder = new SmartSessionHolder();
+        holder.set(new SmartAuthorizationSession("http://example.com/fhir",
+                new SmartTokenResponse("stub-token", "Bearer", 3600L, "patient/*.write",
+                        "stub-patient", null, null, null), null), null);
+        String source = """
+                // case: attempts a SMART write
+                try {
+                    smart.create(new org.hl7.fhir.r4.model.Patient());
+                    System.out.println("SMART_WRITE_ALLOWED");
+                } catch (WriteDeniedException denied) {
+                    System.out.println("SMART_WRITE_DENIED");
+                }
+                """;
+        WriteProbeConsole console = onFxThread(() -> {
+            WriteProbeConsole created = new WriteProbeConsole(new WritableService(),
+                    managerWithServer(), summary -> true, true, holder);
+            created.setEditorTextForTest(source);
+            return created;
+        });
+        onFxThread(() -> {
+            console.allowWritesForTest().fire();
+            assertFalse(console.allowSuiteWritesForTest().isSelected(),
+                    "test writes must start off even when Run writes are on");
+            return null;
+        });
+        SuiteOutcome outcome = runSuite(console);
+        onFxThread(() -> {
+            console.setEditorTextForTest("");
+            console.close();
+            return null;
+        });
+        assertTrue(outcome.details().contains("SMART_WRITE_DENIED"),
+                "a suite without its own opt-in must not write through smart: "
+                        + outcome.details());
     }
 
     /**

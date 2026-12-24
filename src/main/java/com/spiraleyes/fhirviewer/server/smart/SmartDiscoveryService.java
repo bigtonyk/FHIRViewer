@@ -202,8 +202,13 @@ public final class SmartDiscoveryService {
         try {
             URI uri = URI.create(url.trim());
             String scheme = uri.getScheme() == null ? "" : uri.getScheme() + "://";
-            String authority = uri.getAuthority() != null ? uri.getAuthority() : uri.getHost();
-            return scheme + (authority == null ? "(no host)" : authority);
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) {
+                return scheme + "(no host)";
+            }
+            // Build from host and port only: the authority may contain userinfo,
+            // which must never reach a log line or status message.
+            return scheme + host + (uri.getPort() >= 0 ? ":" + uri.getPort() : "");
         } catch (IllegalArgumentException e) {
             return "(an unparseable address)";
         }

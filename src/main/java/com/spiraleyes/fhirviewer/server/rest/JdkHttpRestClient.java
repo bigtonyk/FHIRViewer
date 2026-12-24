@@ -1,5 +1,8 @@
 package com.spiraleyes.fhirviewer.server.rest;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLEncoder;
@@ -60,6 +63,9 @@ public final class JdkHttpRestClient implements RestClient {
 
     /** How many redirect hops one request may follow before the last answer is returned. */
     private static final int MAX_REDIRECTS = 5;
+
+    /** Largest response body this client will read, enforced while streaming. */
+    public static final long MAX_RESPONSE_BYTES = 32L * 1024 * 1024;
 
     private final String baseUrl;
     /**
@@ -309,8 +315,8 @@ public final class JdkHttpRestClient implements RestClient {
                 includeAuthentication, stripRequestSecrets);
         long started = System.currentTimeMillis();
         try {
-            HttpResponse<String> response =
-                    httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<InputStream> response =
+                    httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofInputStream());
             int redirects = 0;
             while (isRedirect(response.statusCode()) && redirects < MAX_REDIRECTS) {
                 String location = response.headers().firstValue("Location").orElse(null);
@@ -348,10 +354,12 @@ public final class JdkHttpRestClient implements RestClient {
                     method = RestMethod.GET;
                     body = null;
                 }
+                response.body().close();
                 current = next;
                 httpRequest = toHttpRequest(request, current, method, body,
                         includeAuthentication, stripRequestSecrets);
-                response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+                response = httpClient.send(httpRequest,
+                        HttpResponse.BodyHandlers.ofInputStream());
                 redirects++;
             }
             return toRestResponse(request, response, started);
@@ -361,6 +369,12 @@ public final class JdkHttpRestClient implements RestClient {
             Thread.currentThread().interrupt();
             throw RestFailures.transportFailure(describe(request),
                     RestFailures.RestFailure.TIMEOUT, fullUrl, interrupted);
+        } catch (ResponseTooLargeException tooLarge) {
+            log.info("rest request failed {} kind=RESPONSE_TOO_LARGE elapsedMs={}", request,
+                    System.currentTimeMillis() - started);
+            throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                    describe(request) + ": the server's answer is larger than "
+                            + (MAX_RESPONSE_BYTES / (1024 * 1024)) + " MB.");
         } catch (Exception failure) {
             RestFailures.RestFailure kind = RestFailures.failureOf(failure);
             log.info("rest request failed {} kind={} elapsedMs={}", request, kind,
@@ -495,14 +509,37 @@ public final class JdkHttpRestClient implements RestClient {
      * Turns the JDK response into a {@link RestResponse}, parsing the
      * {@code OperationOutcome} when there is one so the server's explanation survives.
      */
-    private RestResponse toRestResponse(RestRequest request, HttpResponse<String> response,
-            long started) {
-        String body = response.body();
+    private RestResponse toRestResponse(RestRequest request, HttpResponse<InputStream> response,
+            long started) throws IOException {
+        String body;
+        try (InputStream in = response.body()) {
+            body = readBodyCapped(in);
+        }
         List<RestOperationOutcome> issues = outcomeParser.parse(body);
         log.info("rest {} -> HTTP {} issues={} elapsedMs={}", request, response.statusCode(),
                 issues.size(), System.currentTimeMillis() - started);
         return RestResponse.of(response.statusCode(), RestHeaders.of(response.headers().map()),
                 body, issues);
+    }
+
+    /** Reads a response body up to {\@link #MAX_RESPONSE_BYTES}, stopping as soon as it exceeds it. */
+    private static String readBodyCapped(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        long total = 0;
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > MAX_RESPONSE_BYTES) {
+                throw new ResponseTooLargeException();
+            }
+            out.write(buffer, 0, read);
+        }
+        return out.toString(StandardCharsets.UTF_8);
+    }
+
+    /** Signals a response that grew past the size cap while it was being read. */
+    private static final class ResponseTooLargeException extends IOException {
     }
 
     /**

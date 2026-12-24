@@ -29,6 +29,7 @@ import com.spiraleyes.fhirviewer.server.PatchFormat;
 import com.spiraleyes.fhirviewer.server.StandardFhirRestPlugin;
 import com.spiraleyes.fhirviewer.server.smart.SmartAuthorizationSession;
 import com.spiraleyes.fhirviewer.server.smart.SmartFhirAccess;
+import com.spiraleyes.fhirviewer.server.smart.SmartSessionSource;
 import com.spiraleyes.fhirviewer.server.smart.SmartTokenResponse;
 
 /**
@@ -52,7 +53,8 @@ class SmartApiWriteTest {
     private HttpServer server;
     private String baseUrl;
     private SmartAuthorizationSession session;
-    private SmartApi api;
+    private SmartSessionSource source;
+    private SmartSessionUndo undo;
 
     private final AtomicReference<String> lastMethod = new AtomicReference<>();
     private final AtomicReference<String> lastAuthorization = new AtomicReference<>();
@@ -78,7 +80,8 @@ class SmartApiWriteTest {
         session = new SmartAuthorizationSession(baseUrl, new SmartTokenResponse(
                 "tok-write", "Bearer", 3600L, "patient/*.write", "example-1", null, null, null),
                 null);
-        api = new SmartApi(session, access);
+        source = new SmartSessionSource(session, access);
+        undo = new SmartSessionUndo(source);
     }
 
     @AfterEach
@@ -152,8 +155,7 @@ class SmartApiWriteTest {
     }
 
     private SmartApi api(WritePolicy policy) {
-        api.useWritePolicy(policy);
-        return api;
+        return source.api(policy);
     }
 
     private static Patient patient(String id) {
@@ -219,6 +221,31 @@ class SmartApiWriteTest {
     }
 
     @Test
+    @DisplayName("Each policy-scoped view keeps its own write policy over the same session")
+    void scopedViewsDoNotShareAWritePolicy() {
+        SmartApi writing = api(WritePolicy.enabled());
+        SmartApi readOnly = api(WritePolicy.READ_ONLY);
+
+        assertTrue(writing.isWriteEnabled());
+        assertFalse(readOnly.isWriteEnabled());
+        assertThrows(WriteDeniedException.class, () -> readOnly.create(new Patient()));
+        assertNull(lastMethod.get(), "the read-only view must refuse before any request");
+        assertEquals("new-1", writing.create(new Patient()).resourceId(),
+                "the write-enabled view must still work");
+    }
+
+    @Test
+    @DisplayName("Undo methods are not part of the script-facing SmartApi")
+    void undoMethodsAreNotScriptFacing() {
+        assertThrows(NoSuchMethodException.class, () -> SmartApi.class.getMethod(
+                "restoreBeforeImage", String.class, WriteJournal.Undo.class));
+        assertThrows(NoSuchMethodException.class, () -> SmartApi.class.getMethod(
+                "deleteCreated", String.class, WriteJournal.Undo.class));
+        assertThrows(NoSuchMethodException.class, () -> SmartApi.class.getMethod(
+                "useWritePolicy", WritePolicy.class));
+    }
+
+    @Test
     @DisplayName("A logged-out session is refused before any request")
     void loggedOutSessionSendsNothing() {
         session.logout();
@@ -280,7 +307,7 @@ class SmartApiWriteTest {
         writing.update(patient("example-1"));
         WriteJournal.Undo plan = journal.undoFor(journal.entries().get(0)).orElseThrow();
 
-        writing.restoreBeforeImage(baseUrl, plan);
+        undo.restoreBeforeImage(baseUrl, plan);
 
         assertEquals("PUT", lastMethod.get());
         assertTrue(lastAuthorization.get().contains("tok-write"),
@@ -310,7 +337,7 @@ class SmartApiWriteTest {
                 "Undo Last Write must not offer a write with no before-image");
 
         ScriptApiException refused = assertThrows(ScriptApiException.class,
-                () -> writing.restoreBeforeImage(baseUrl, new WriteJournal.Undo("update",
+                () -> undo.restoreBeforeImage(baseUrl, new WriteJournal.Undo("update",
                         "Patient", "example-1", "2", null)));
         assertTrue(refused.getMessage().contains("No before-image"), refused.getMessage());
     }
@@ -327,7 +354,7 @@ class SmartApiWriteTest {
         assertNotNull(plan.before(), "a delete must capture the resource it removes");
 
         ScriptApiException refused = assertThrows(ScriptApiException.class,
-                () -> writing.restoreBeforeImage(baseUrl, plan));
+                () -> undo.restoreBeforeImage(baseUrl, plan));
         assertTrue(refused.getMessage().contains("exists again"), refused.getMessage());
         assertEquals("GET", lastMethod.get(), "nothing may be written when the id is occupied");
     }
@@ -341,7 +368,7 @@ class SmartApiWriteTest {
         WriteJournal.Undo plan = journal.undoFor(journal.entries().get(0)).orElseThrow();
 
         resourceAbsent = true;
-        writing.restoreBeforeImage(baseUrl, plan);
+        undo.restoreBeforeImage(baseUrl, plan);
 
         assertEquals("PUT", lastMethod.get());
         assertTrue(lastAuthorization.get().contains("tok-write"));
@@ -362,7 +389,7 @@ class SmartApiWriteTest {
 
         // A session that may write but not read, as after re-authorizing with narrower scopes.
         refuseReads = true;
-        writing.restoreBeforeImage(baseUrl, plan);
+        undo.restoreBeforeImage(baseUrl, plan);
 
         assertEquals("PUT", lastMethod.get(),
                 "a read the token may not make must not block the restore it may write");
@@ -379,7 +406,7 @@ class SmartApiWriteTest {
                 patient("example-1"));
 
         ScriptApiException refused = assertThrows(ScriptApiException.class,
-                () -> writing.restoreBeforeImage("http://other.example/fhir", plan));
+                () -> undo.restoreBeforeImage("http://other.example/fhir", plan));
 
         assertTrue(refused.getMessage().contains("not the one that made this write"),
                 refused.getMessage());
@@ -413,7 +440,7 @@ class SmartApiWriteTest {
         writing.create(new Patient());
         WriteJournal.Undo plan = journal.undoFor(journal.entries().get(0)).orElseThrow();
 
-        writing.deleteCreated(baseUrl, plan);
+        undo.deleteCreated(baseUrl, plan);
 
         assertEquals("DELETE", lastMethod.get());
         assertTrue(lastAuthorization.get().contains("tok-write"),
@@ -433,7 +460,7 @@ class SmartApiWriteTest {
         WriteJournal.Undo plan = journal.undoFor(journal.entries().get(0)).orElseThrow();
 
         ScriptApiException refused = assertThrows(ScriptApiException.class,
-                () -> writing.deleteCreated("http://other.example/fhir", plan));
+                () -> undo.deleteCreated("http://other.example/fhir", plan));
 
         assertTrue(refused.getMessage().contains("not the one that made this write"),
                 refused.getMessage());
@@ -450,7 +477,7 @@ class SmartApiWriteTest {
 
         deleteConflict = true;
         ScriptApiException refused = assertThrows(ScriptApiException.class,
-                () -> writing.deleteCreated(baseUrl, plan));
+                () -> undo.deleteCreated(baseUrl, plan));
 
         assertTrue(refused.getMessage().contains("changed after the create"),
                 refused.getMessage());

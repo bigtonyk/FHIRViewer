@@ -28,6 +28,21 @@ import java.util.jar.JarFile;
  */
 public final class PluginJarScanner {
 
+    /** Most jars one folder scan will inspect. */
+    static final int MAX_JARS = 200;
+
+    /** Largest jar file accepted for scanning. */
+    static final long MAX_JAR_BYTES = 64L * 1024 * 1024;
+
+    /** Most entries one jar may contain before it is refused. */
+    static final int MAX_JAR_ENTRIES = 20_000;
+
+    /** Largest service declaration file accepted from one jar. */
+    static final int MAX_SERVICE_ENTRY_BYTES = 256 * 1024;
+
+    /** Most plugin class names accepted from one service declaration. */
+    static final int MAX_DECLARED_CLASSES = 1_000;
+
     private PluginJarScanner() {
     }
 
@@ -59,6 +74,7 @@ public final class PluginJarScanner {
         try (var entries = Files.list(folder)) {
             for (Path file : entries.filter(PluginJarScanner::looksLikeJar)
                     .sorted()
+                    .limit(MAX_JARS)
                     .toList()) {
                 results.add(inspect(file));
             }
@@ -76,26 +92,51 @@ public final class PluginJarScanner {
      */
     public static ScannedJar inspect(Path jar) {
         String serviceEntry = "META-INF/services/" + FhirServerPlugin.class.getName();
-        try (JarFile archive = new JarFile(jar.toFile())) {
-            JarEntry entry = archive.getJarEntry(serviceEntry);
-            if (entry == null) {
-                return new ScannedJar(jar, List.of(), "not a server plugin");
+        try {
+            if (Files.size(jar) > MAX_JAR_BYTES) {
+                return new ScannedJar(jar, List.of(), "too large to scan");
             }
-            List<String> names = new ArrayList<>();
-            try (InputStream in = archive.getInputStream(entry)) {
-                for (String line : new String(in.readAllBytes(),
+            try (JarFile archive = new JarFile(jar.toFile())) {
+                int entries = 0;
+                var allEntries = archive.entries();
+                while (allEntries.hasMoreElements()) {
+                    allEntries.nextElement();
+                    if (++entries > MAX_JAR_ENTRIES) {
+                        return new ScannedJar(jar, List.of(), "too many entries to scan");
+                    }
+                }
+                JarEntry entry = archive.getJarEntry(serviceEntry);
+                if (entry == null) {
+                    return new ScannedJar(jar, List.of(), "not a server plugin");
+                }
+                if (entry.getSize() > MAX_SERVICE_ENTRY_BYTES) {
+                    return new ScannedJar(jar, List.of(), "service file is too large to scan");
+                }
+                byte[] bytes;
+                try (InputStream in = archive.getInputStream(entry)) {
+                    bytes = in.readNBytes(MAX_SERVICE_ENTRY_BYTES + 1);
+                }
+                if (bytes.length > MAX_SERVICE_ENTRY_BYTES) {
+                    return new ScannedJar(jar, List.of(), "service file is too large to scan");
+                }
+                List<String> names = new ArrayList<>();
+                for (String line : new String(bytes,
                         java.nio.charset.StandardCharsets.UTF_8).split("\\R")) {
                     String trimmed = line.trim();
                     // '#' starts a comment, per the ServiceLoader specification.
                     if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
+                        if (names.size() >= MAX_DECLARED_CLASSES) {
+                            return new ScannedJar(jar, List.of(),
+                                    "service file declares too many plugin classes");
+                        }
                         names.add(trimmed);
                     }
                 }
+                if (names.isEmpty()) {
+                    return new ScannedJar(jar, List.of(), "service file is empty");
+                }
+                return new ScannedJar(jar, List.copyOf(names), null);
             }
-            if (names.isEmpty()) {
-                return new ScannedJar(jar, List.of(), "service file is empty");
-            }
-            return new ScannedJar(jar, List.copyOf(names), null);
         } catch (IOException e) {
             return new ScannedJar(jar, List.of(), "could not be read (" + e.getMessage() + ")");
         }

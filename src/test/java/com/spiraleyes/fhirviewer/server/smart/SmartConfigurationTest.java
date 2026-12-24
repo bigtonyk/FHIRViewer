@@ -142,6 +142,26 @@ class SmartConfigurationTest {
     }
 
     @Test
+    @DisplayName("An endpoint with embedded credentials is reported and unusable")
+    void credentialEndpointsAreRefused() throws Exception {
+        SmartConfiguration config = SmartConfiguration.parse("""
+                {
+                  "issuer": "https://ehr.example.com",
+                  "authorization_endpoint": "https://user:secret@ehr.example.com/auth/authorize",
+                  "token_endpoint": "https://ehr.example.com/auth/token",
+                  "capabilities": ["launch-standalone"],
+                  "grant_types_supported": ["authorization_code"],
+                  "code_challenge_methods_supported": ["S256"]
+                }
+                """);
+
+        assertFalse(config.isUsable());
+        assertTrue(config.problems().stream()
+                        .anyMatch(p -> p.contains("user name or password")),
+                "the problem must name the credentials: " + config.problems());
+    }
+
+    @Test
     @DisplayName("A server without S256 — or with plain PKCE — is told why a launch fails")
     void pkceProblemsAreReported() throws Exception {
         SmartConfiguration without = SmartConfiguration.parse("""

@@ -2,6 +2,7 @@ package com.spiraleyes.fhirviewer.server.smart;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -57,6 +58,27 @@ class SmartUrlsTest {
         assertThrows(IllegalArgumentException.class,
                 () -> SmartUrls.normalizeFhirBase("https://example.com/fhir#section"),
                 "a fragment is never sent to a server, so keeping it would silently drop it");
+    }
+
+    @Test
+    @DisplayName("SMART URLs with embedded credentials are refused everywhere")
+    void embeddedCredentialsAreRefused() {
+        assertThrows(IllegalArgumentException.class,
+                () -> SmartUrls.normalizeFhirBase("https://user:secret@example.com/fhir"));
+        assertThrows(IllegalArgumentException.class,
+                () -> SmartUrls.normalizeFhirBase("https://user@example.com/fhir"));
+        assertThrows(IllegalArgumentException.class,
+                () -> SmartUrls.discoveryUrl(
+                        "https://user:secret@example.com/fhir/.well-known/smart-configuration"));
+        assertNull(SmartUrls.parseOrNull("https://user:secret@example.com/auth/authorize"),
+                "SMART endpoints must not carry embedded credentials");
+    }
+
+    @Test
+    @DisplayName("The origin used in messages never contains embedded credentials")
+    void originHidesEmbeddedCredentials() {
+        assertEquals("https://example.com:8443",
+                SmartDiscoveryService.originOf("https://user:secret@example.com:8443/fhir"));
     }
 
     @Test

@@ -176,6 +176,9 @@ public final class SmartLaunchConfig {
         java.util.List<String> found = new java.util.ArrayList<>();
         if (issuer == null || issuer.isBlank()) {
             found.add("A FHIR server base URL (iss) is required.");
+        } else if (com.spiraleyes.fhirviewer.server.TransportSecurity
+                .hasEmbeddedCredentials(issuer)) {
+            found.add("The FHIR server base URL (iss) must not contain a user name or password.");
         }
         if (clientId == null || clientId.isBlank()) {
             found.add("An OAuth client id is required.");

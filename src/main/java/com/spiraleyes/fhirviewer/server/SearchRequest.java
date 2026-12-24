@@ -69,8 +69,12 @@ public final class SearchRequest {
         return pageSize;
     }
 
+    /**
+     * Describes the shape only: the resource type, how many criteria there are and the
+     * page size. Criterion values can hold patient data and must not reach a log line.
+     */
     @Override
     public String toString() {
-        return resourceType + " " + criteria + " (page size " + pageSize + ")";
+        return resourceType + " (" + criteria.size() + " criteria, page size " + pageSize + ")";
     }
 }

@@ -159,6 +159,9 @@ public final class SmartConfiguration {
         List<String> found = new ArrayList<>();
         if (issuer == null || issuer.isBlank()) {
             found.add("The document does not declare an issuer.");
+        } else if (com.spiraleyes.fhirviewer.server.TransportSecurity
+                .hasEmbeddedCredentials(issuer)) {
+            found.add("The issuer must not contain a user name or password.");
         }
         checkEndpoint(found, "authorization_endpoint", authorizationEndpoint, true);
         checkEndpoint(found, "token_endpoint", tokenEndpoint, true);
@@ -215,6 +218,10 @@ public final class SmartConfiguration {
             if (required) {
                 found.add("The document has no " + field + ".");
             }
+            return;
+        }
+        if (com.spiraleyes.fhirviewer.server.TransportSecurity.hasEmbeddedCredentials(value)) {
+            found.add("The " + field + " must not contain a user name or password.");
             return;
         }
         java.net.URI uri = SmartUrls.parseOrNull(value);

@@ -1,5 +1,6 @@
 package com.spiraleyes.fhirviewer.server;
 
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -20,7 +21,9 @@ import com.spiraleyes.fhirviewer.server.rest.RestFailures;
 import com.spiraleyes.fhirviewer.server.rest.RestMethod;
 import com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome;
 import com.spiraleyes.fhirviewer.server.rest.RestOutcomeParser;
+import com.spiraleyes.fhirviewer.server.rest.RestRequest;
 import com.spiraleyes.fhirviewer.server.rest.RestResponse;
+import com.spiraleyes.fhirviewer.server.rest.RestUrls;
 
 import ca.uhn.fhir.context.FhirContext;
 import ca.uhn.fhir.rest.client.api.IGenericClient;
@@ -431,8 +434,10 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
             }
             org.hl7.fhir.r4.model.Bundle bundle = query.execute();
             SearchResultPage page = ServerSearchBundleReader.of(bundle);
-            log.info("search baseUrl={} request={} results={} total={} elapsedMs={}",
-                    redactedBase(session), request, page.resources().size(), page.total(),
+            // Only the shape reaches the log: a criterion value can be a patient name.
+            log.info("search baseUrl={} type={} criteria={} pageSize={} results={} total={} elapsedMs={}",
+                    redactedBase(session), request.resourceType(), request.criteria().size(),
+                    request.pageSize(), page.resources().size(), page.total(),
                     System.currentTimeMillis() - started);
             return page;
         } catch (RuntimeException e) {
@@ -459,18 +464,38 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
             throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
                     "There is no page to fetch; the search returned no such link.");
         }
+        // A page link is server-supplied input. Only the configured server's own origin is
+        // followed, and the request goes through the shared REST transport, which strips
+        // session credentials on any cross-origin hop as a second line of defence.
+        String resolvedUrl = resolveSameOriginUrl(session, pageUrl);
+        String action = "Could not fetch that page of results";
         long started = System.currentTimeMillis();
-        IGenericClient client = newClient(session);
-        try {
-            org.hl7.fhir.r4.model.Bundle bundle = client.loadPage().byUrl(pageUrl)
-                    .andReturnBundle(org.hl7.fhir.r4.model.Bundle.class).execute();
+        try (JdkHttpRestClient client = JdkHttpRestClient.forSession(session)) {
+            RestRequest.Builder request = RestRequest.builder(RestMethod.GET, resolvedUrl);
+            for (Map.Entry<String, String> header : session.server().extraHeaders().entrySet()) {
+                if (header.getKey() != null && !header.getKey().isBlank()
+                        && header.getValue() != null) {
+                    request.header(header.getKey(), header.getValue());
+                }
+            }
+            RestResponse response = client.execute(request.build());
+            if (!response.isSuccess()) {
+                throw RestFailures.httpFailure(action, response);
+            }
+            org.hl7.fhir.r4.model.Bundle bundle;
+            try {
+                bundle = context.newJsonParser().parseResource(
+                        org.hl7.fhir.r4.model.Bundle.class, response.bodyOrEmpty());
+            } catch (RuntimeException unreadable) {
+                throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                        action + ": the server's answer was not a FHIR Bundle.",
+                        response.statusCode(), unreadable);
+            }
             SearchResultPage page = ServerSearchBundleReader.of(bundle);
             log.info("fetched page baseUrl={} results={} links={} elapsedMs={}",
                     redactedBase(session), page.resources().size(), page.links().describe(),
                     System.currentTimeMillis() - started);
             return page;
-        } catch (RuntimeException e) {
-            throw convertFailure("Could not fetch that page of results", e);
         }
     }
 
@@ -524,7 +549,9 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
             throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
                     "There is no history page to fetch; the server returned no next link.");
         }
-        return fetchHistoryPage(session, pageUrl, Map.of(), "Could not fetch the next page of history");
+        String resolvedUrl = resolveSameOriginUrl(session, pageUrl);
+        return fetchHistoryPage(session, resolvedUrl, Map.of(),
+                "Could not fetch the next page of history");
     }
 
     private ResourceHistoryPage fetchHistoryPage(ServerSession session, String path,
@@ -546,17 +573,18 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
             }
             ResourceHistoryPage page = ServerHistoryBundleReader.of(bundle);
             page = resolveNextLink(session, path, page);
+            // Never log the query: a history page token or _since value is patient-related.
             log.info("history baseUrl={} path={} versions={} hasNext={} elapsedMs={}",
-                    redactedBase(session), path, page.versions().size(), page.hasNextPage(),
-                    System.currentTimeMillis() - started);
+                    redactedBase(session), pathForLog(path), page.versions().size(),
+                    page.hasNextPage(), System.currentTimeMillis() - started);
             return page;
         }
     }
 
     /**
-     * Resolves the server's {@code next} link against the URL just requested. A link such as
-     * {@code ?page=2} or {@code Patient/1/_history?page=2} is then a full URL the next call can
-     * use; a non-HTTP link is dropped rather than followed.
+     * Resolves the server's {@code next} link against the URL just requested, and keeps it
+     * only when it points to the session's own origin. A bad link, or one naming another
+     * host, is dropped rather than followed, so history paging cannot probe a third party.
      */
     private static ResourceHistoryPage resolveNextLink(ServerSession session, String path,
             ResourceHistoryPage page) {
@@ -565,19 +593,71 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
             return page;
         }
         try {
-            java.net.URI requested = java.net.URI.create(
-                    com.spiraleyes.fhirviewer.server.rest.RestUrls.join(
-                            session.server().baseUrl(), path));
-            java.net.URI resolved = requested.resolve(next);
+            URI requested = URI.create(RestUrls.join(session.server().baseUrl(), path));
+            URI resolved = requested.resolve(next);
             String scheme = resolved.getScheme();
-            if (resolved.isAbsolute() && resolved.getHost() != null
-                    && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+            boolean http = resolved.isAbsolute() && resolved.getHost() != null
+                    && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                    && resolved.getRawUserInfo() == null;
+            if (http && RestUrls.sameOrigin(session.server().baseUrl(), resolved.toString())) {
                 return new ResourceHistoryPage(page.versions(), resolved.toString());
             }
         } catch (IllegalArgumentException unusable) {
-            // Keep the server's value as it came; the next call reports a bad link.
+            // Fall through: an unusable link is dropped below.
         }
-        return page;
+        return new ResourceHistoryPage(page.versions(), null);
+    }
+
+    /**
+     * Resolves a server-supplied paging link against the session's base URL and refuses it
+     * unless it is an HTTP(S) URL on the session's own origin with no embedded credentials.
+     */
+    private static String resolveSameOriginUrl(ServerSession session, String link)
+            throws ServerOperationException {
+        String base = session.server().baseUrl();
+        try {
+            String trimmed = base.trim();
+            while (trimmed.endsWith("/")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
+            URI resolved = new URI(trimmed + "/").resolve(link.trim());
+            String scheme = resolved.getScheme();
+            boolean http = resolved.isAbsolute() && resolved.getHost() != null
+                    && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                    && resolved.getRawUserInfo() == null;
+            if (!http) {
+                throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                        "That paging link is not a valid http or https URL on the configured server.");
+            }
+            String url = resolved.toString();
+            if (!RestUrls.sameOrigin(base, url)) {
+                throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                        "That paging link points to another server. Only links on the configured"
+                                + " server are followed.");
+            }
+            return url;
+        } catch (java.net.URISyntaxException | IllegalArgumentException unusable) {
+            throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                    "That paging link is not a valid http or https URL on the configured server.",
+                    unusable);
+        }
+    }
+
+    /** The path up to any query or fragment, safe for a log line. */
+    private static String pathForLog(String path) {
+        if (path == null) {
+            return "";
+        }
+        int end = path.length();
+        int question = path.indexOf('?');
+        if (question >= 0 && question < end) {
+            end = question;
+        }
+        int hash = path.indexOf('#');
+        if (hash >= 0 && hash < end) {
+            end = hash;
+        }
+        return path.substring(0, end);
     }
 
     /**

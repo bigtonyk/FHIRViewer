@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 
 import com.spiraleyes.fhirviewer.server.smart.SmartAuthorizationSession;
 import com.spiraleyes.fhirviewer.server.smart.SmartFhirAccess;
+import com.spiraleyes.fhirviewer.server.smart.SmartSessionSource;
 import com.spiraleyes.fhirviewer.server.smart.SmartTokenResponse;
 
 /** Tests {@link SmartApi} with synthetic sessions: no real patient data, no network. */
@@ -148,18 +149,24 @@ class SmartApiTest {
     }
 
     @Test
-    void updateSessionReplacesSession() {
-        SmartApi api = new SmartApi();
-        assertFalse(api.isSessionActive());
+    void sessionUpdatesAreVisibleToEveryPolicyScopedView() {
+        SmartSessionSource source = new SmartSessionSource();
+        SmartApi readOnly = source.api(WritePolicy.READ_ONLY);
+        SmartApi writing = source.api(WritePolicy.enabled());
+        assertFalse(readOnly.isSessionActive());
+        assertFalse(writing.isSessionActive());
 
         SmartAuthorizationSession session = session("tok-alice", "example-1");
-        api.updateSession(session, null);
-        assertTrue(api.isSessionActive());
-        assertEquals("example-1", api.launchPatientId());
+        source.update(session, null);
+        assertTrue(readOnly.isSessionActive());
+        assertTrue(writing.isSessionActive());
+        assertEquals("example-1", readOnly.launchPatientId());
+        assertEquals("example-1", writing.launchPatientId());
 
-        api.updateSession(null, null);
-        assertFalse(api.isSessionActive());
-        assertNull(api.launchPatientId());
+        source.update(null, null);
+        assertFalse(readOnly.isSessionActive());
+        assertFalse(writing.isSessionActive());
+        assertNull(readOnly.launchPatientId());
     }
 
     @Test

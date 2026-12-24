@@ -17,10 +17,16 @@ The open cleanup items are listed once under "Low / cleanup".
   - Manual check (not run yet): start the app, then during the first window build start a
     second process with a file and a third with a launch link. Confirm one window opens
     and both requests are handled in order. Then repeat with "Allow multiple windows" on
-    and confirm a new window opens without forwarding.
-  - Tests (not run yet): `SingleInstanceTest` covers the file lock, wait and forward
-    paths, but no test starts the real JavaFX `Main` listener before the window. A UI test
-    would need a JavaFX toolkit; the manual check above is the current guard.
+    and confirm a new window opens without forwarding. Check that a forwarded request
+    waits while a modal dialog is showing and opens after the dialog closes.
+  - Test notes: `SingleInstanceTest` covers the file lock, wait and forward paths and
+    the "Allow multiple windows" bypass. `ForwardedRequestQueueTest` covers the waiting
+    queue, dialog blocking, and newest-request-wins behavior. `ForwardedLaunchQueueUiTest`
+    covers dialog detection on a real JavaFX toolkit and is skipped when no display is
+    available. No automated test yet starts the real JavaFX `Main` listener before the
+    window is built; run these three tests and keep the manual check above as the guard
+    for that startup window.
+    Command: `./mvnw -q -Dtest=SingleInstanceTest,ForwardedRequestQueueTest,ForwardedLaunchQueueUiTest test`.
 - [x] Workspace recovery snapshots: fixed. A new service finds the newest snapshot on
   disk, restore sets workspace metadata, start-up offers it, and Save keeps its path.
 - [x] Scripting write outcome: fixed. A timeout or a connection error that may happen
@@ -44,6 +50,41 @@ The open cleanup items are listed once under "Low / cleanup".
 - [x] `pom.xml`: fixed. `maven-clean-plugin` pinned to 3.4.1.
 - [x] Release workflow: fixed. All actions in `release.yml` and `ci.yml` use full SHAs
   with a version comment.
+
+## Latest code review follow-up
+
+These findings are fixed in the working tree but are still open until they are committed
+and re-verified. Targeted tests for each area passed in the working tree.
+
+- [ ] SMART script bypass: fixed in working tree. `SmartApi` is now scoped to a write
+  policy, session state is shared through `SmartSessionSource`, and undo is kept in
+  `SmartSessionUndo`; a SMART session can no longer use read or write paths outside its
+  policy. Tests: `SmartApiTest`, `SmartApiWriteTest`, `ScriptingConsoleSmokeTest`.
+- [ ] Cross-origin paging and search/history logging: fixed in working tree. Paging and
+  history links must stay on the same HTTP(S) origin with no embedded credentials.
+  Search and history logs hide criteria values and query strings. Tests: `RestUrlsTest`,
+  `StandardFhirOperationsTest`, `StandardFhirRestPluginTest`, `ServerHistoryTest`,
+  `RawSearchTest`, `JdkHttpRestClientTest`, `RestRequestTest`, `FirelyPluginTest`.
+- [ ] Data-loss paths: fixed in working tree. `ServerManagerDialog` reports edits on X
+  and Esc; search dialogs clear results and paging on server change and keep the
+  producing server; Save Workspace clears the recovery snapshot; snapshots sort by
+  timestamp and `forgetSnapshot()` deletes all owned snapshots. Tests:
+  `WorkspaceRecoveryServiceTest`, `WorkspaceWiringTest`, `ServerSearchResultTest`,
+  `ServerUiSmokeTest`.
+- [ ] Resource limits: fixed in working tree. `JdkHttpRestClient` caps streamed responses
+  at 32 MB; `PackageRegistryService` caps metadata at 8 MB and downloads at 128 MB; IG
+  archives are capped at 128 MB, 10,000 entries and 512 MB expanded, with dependency
+  paths kept inside the package directory; plugin jar scans cap jars, jar size, entries,
+  service file size and declared classes; SMART URLs reject embedded credentials. Tests:
+  `JdkHttpRestClientTest`, `JdkHttpRestClientAuthTest`, `PackageRegistryServiceTest`,
+  `NpmPackageReaderTest`, `PackageInstallerTest`, `IgPackageManagerLoadAllTest`,
+  `IgPackageManagerTest`, `PluginJarScannerTest`, `PluginLoaderTest`, `SmartUrlsTest`,
+  `SmartLaunchLinkTest`, `SmartConfigurationTest`, `SmartLaunchConfigTest`,
+  `SmartDiscoveryServiceTest`, `SmartAuthorizationRequestTest`, `SmartTokenExchangeTest`,
+  `SmartSessionRefreshTest`, `SmartFhirAccessTest`, `SmartAuthorizationFlowTest`.
+- [ ] Still open after these fixes: commit the working tree, run the full test suite, and
+  complete the manual startup forwarding check above. A live SMART end-to-end check
+  against a public test server is also still pending.
 
 ## Low / cleanup
 
@@ -71,5 +112,13 @@ The open cleanup items are listed once under "Low / cleanup".
 ## Verification
 
 - `test-compile` passes.
-- Targeted tests pass, including workspace recovery, workspace wiring, ZIP round trip,
-  FHIRPath, resource tree, server history, scripting, and single-instance tests.
+- Targeted tests pass in the working tree for workspace recovery, workspace wiring,
+  ZIP round trip, FHIRPath, resource tree, server history, scripting, single-instance
+  forwarding queue, HTTP and package limits, plugin jar scanning, and SMART URLs.
+- Latest review follow-up test commands:
+  - `./mvnw -q -Dtest=WorkspaceRecoveryServiceTest,WorkspaceWiringTest,ServerSearchResultTest,ServerUiSmokeTest test`
+  - `./mvnw -q -Dtest=JdkHttpRestClientTest,JdkHttpRestClientAuthTest,PackageRegistryServiceTest,PackageInstallerTest,NpmPackageReaderTest,IgPackageManagerLoadAllTest,IgPackageManagerTest,PluginJarScannerTest,PluginLoaderTest,SmartUrlsTest,SmartLaunchLinkTest,SmartConfigurationTest,SmartDiscoveryServiceTest,SmartAuthorizationRequestTest,SmartFhirAccessTest test`
+  - `./mvnw -q -Dtest=SmartUrlsTest,SmartLaunchLinkTest,SmartConfigurationTest,SmartDiscoveryServiceTest,SmartAuthorizationRequestTest,SmartLaunchConfigTest,SmartTokenExchangeTest,SmartSessionRefreshTest,SmartFhirAccessTest,SmartAuthorizationFlowTest test`
+- Not run yet: the full test suite and the manual startup forwarding check.
+- Uncommitted: latest review fixes are in the working tree only; do not treat them as
+  landed until they are committed.

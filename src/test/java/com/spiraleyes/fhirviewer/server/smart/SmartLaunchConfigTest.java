@@ -68,6 +68,20 @@ class SmartLaunchConfigTest {
     }
 
     @Test
+    @DisplayName("An issuer with embedded credentials is reported as a problem")
+    void embeddedCredentialsInIssuerAreReported() {
+        SmartLaunchConfig config = SmartLaunchConfig.builder()
+                .id("id-cred").name("Credentialed")
+                .issuer("https://user:secret@example.org/fhir")
+                .clientId("public-client").build();
+
+        assertFalse(config.isComplete());
+        assertTrue(config.problems().stream()
+                        .anyMatch(p -> p.contains("user name or password")),
+                String.valueOf(config.problems()));
+    }
+
+    @Test
     @DisplayName("A launch with no iss or client id says exactly what is missing")
     void missingEssentialsAreNamed() {
         SmartLaunchConfig config = SmartLaunchConfig.builder()

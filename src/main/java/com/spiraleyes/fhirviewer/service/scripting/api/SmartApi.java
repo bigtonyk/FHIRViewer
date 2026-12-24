@@ -13,7 +13,7 @@ import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.server.ServerWriteResult;
 import com.spiraleyes.fhirviewer.server.smart.SmartAuthorizationSession;
 import com.spiraleyes.fhirviewer.server.smart.SmartFhirAccess;
-import com.spiraleyes.fhirviewer.server.smart.SmartUrls;
+import com.spiraleyes.fhirviewer.server.smart.SmartSessionSource;
 
 /**
  * Script-facing facade over an existing authorized SMART session. Never exposes tokens.
@@ -22,51 +22,45 @@ import com.spiraleyes.fhirviewer.server.smart.SmartUrls;
  * write opt-in is on: they are journalled and confirmed like any other write, while the
  * scopes the server granted decide what the token may actually do. Nothing here ever sends a
  * token anywhere but the URL the session was authorized for.</p>
+ *
+ * <p>Each binding set gets its own instance with its own write policy, sharing only the live
+ * session through {@link SmartSessionSource}. A read-only suite therefore cannot write
+ * through the console's write-enabled instance. Undo of a journalled write lives in
+ * {@link SmartSessionUndo} and is never bound to scripts.</p>
  */
 public class SmartApi {
 
     /** The journal name for a write through this session: no configured server owns it. */
     public static final String JOURNAL_SERVER_NAME = "SMART session";
 
-    private volatile SmartAuthorizationSession session;
-    private volatile SmartFhirAccess access;
-    private volatile WritePolicy writePolicy = WritePolicy.READ_ONLY;
+    private final SmartSessionSource source;
+    private final WritePolicy writePolicy;
 
     public SmartApi(SmartAuthorizationSession session, SmartFhirAccess access) {
-        this.session = session;
-        this.access = access;
+        this(new SmartSessionSource(session, access), WritePolicy.READ_ONLY);
     }
 
     public SmartApi() {
-        this(null, null);
+        this(new SmartSessionSource(), WritePolicy.READ_ONLY);
     }
 
     /**
-     * Replaces the backing SMART session and accessor, for example when a launch completes
-     * and an authorized session becomes available. Safe to call from any thread; the next
-     * script evaluation sees the new session.
-     *
-     * @param session the active SMART session, or {@code null} to clear it
-     * @param access the authorized FHIR accessor for the session, or {@code null}
+     * Creates a facade over shared live session state with its own write policy. Used by
+     * {@link SmartSessionSource#api(WritePolicy)} for the session holder and console; the
+     * source is never handed to scripts.
      */
-    public void updateSession(SmartAuthorizationSession session, SmartFhirAccess access) {
-        this.session = session;
-        this.access = access;
-    }
-
-    /**
-     * Applies the console's write grant, or clears it when writes are turned off. Reads are
-     * unaffected.
-     */
-    public void useWritePolicy(WritePolicy policy) {
+    public SmartApi(SmartSessionSource source, WritePolicy policy) {
+        this.source = Objects.requireNonNull(source, "source");
         this.writePolicy = policy == null ? WritePolicy.READ_ONLY : policy;
     }
 
     public boolean isSessionActive() {
+        SmartAuthorizationSession session = source.session();
         return session != null && !session.needsReauthorization();
     }
 
     public List<String> grantedScopes() {
+        SmartAuthorizationSession session = source.session();
         if (session == null) return List.of();
         String scope = session.grantedScope();
         if (scope == null || scope.isBlank()) return List.of();
@@ -74,15 +68,19 @@ public class SmartApi {
     }
 
     public String launchPatientId() {
+        SmartAuthorizationSession session = source.session();
         return session == null ? null : session.patient();
     }
 
     public String launchEncounterId() {
+        SmartAuthorizationSession session = source.session();
         return session == null ? null : session.encounter();
     }
 
     public IBaseResource read(String resourceType, String id) throws ScriptApiException {
         if (!isSessionActive()) throw new ScriptApiException("No active SMART session");
+        SmartAuthorizationSession session = source.session();
+        SmartFhirAccess access = source.access();
         try {
             Optional<IBaseResource> r = access.read(session, resourceType, id);
             return r.orElse(null);
@@ -102,7 +100,8 @@ public class SmartApi {
      * would go; the URL carries no token.
      */
     public String sessionBaseUrl() {
-        return isSessionActive() ? session.fhirBaseUrl() : null;
+        if (!isSessionActive()) return null;
+        return source.session().fhirBaseUrl();
     }
 
     /** Creates a resource through the session. Refused unless the console's writes are on. */
@@ -110,6 +109,7 @@ public class SmartApi {
         Objects.requireNonNull(resource, "resource");
         String type = resource.fhirType();
         SmartAuthorizationSession current = requireWrite("create", type);
+        SmartFhirAccess access = source.access();
         long started = System.nanoTime();
         try {
             ServerWriteResult result = access.create(current, resource);
@@ -136,7 +136,8 @@ public class SmartApi {
         String resourceId = id.getIdPart();
         String versionId = resource.getMeta() == null ? null : resource.getMeta().getVersionId();
         SmartAuthorizationSession current = requireWrite("update", type);
-        IBaseResource before = readBefore(current, type, resourceId);
+        SmartFhirAccess access = source.access();
+        IBaseResource before = readBefore(current, access, type, resourceId);
         long started = System.nanoTime();
         try {
             ServerWriteResult result = access.update(current, resource, versionId);
@@ -166,7 +167,8 @@ public class SmartApi {
         }
         Objects.requireNonNull(format, "format");
         SmartAuthorizationSession current = requireWrite("patch", resourceType);
-        IBaseResource before = readBefore(current, resourceType, resourceId);
+        SmartFhirAccess access = source.access();
+        IBaseResource before = readBefore(current, access, resourceType, resourceId);
         long started = System.nanoTime();
         try {
             ServerWriteResult result = access.patch(current, resourceType, resourceId, body,
@@ -192,6 +194,7 @@ public class SmartApi {
      */
     public void delete(String resourceType, String resourceId, String versionId) {
         SmartAuthorizationSession current = requireWrite("delete", resourceType);
+        SmartFhirAccess access = source.access();
         String summary = "Delete " + resourceType + "/" + resourceId
                 + " through the SMART session (" + current.fhirBaseUrl() + ")"
                 + (versionId == null ? "" : " version " + versionId);
@@ -203,7 +206,7 @@ public class SmartApi {
         }
         // Read only after the confirmation, so the before-image is as close as possible to
         // the delete and a cancelled prompt costs no extra request.
-        IBaseResource before = readBefore(current, resourceType, resourceId);
+        IBaseResource before = readBefore(current, access, resourceType, resourceId);
         try {
             access.delete(current, resourceType, resourceId, versionId);
             record("delete", resourceType, resourceId, versionId,
@@ -224,10 +227,11 @@ public class SmartApi {
     private SmartAuthorizationSession requireWrite(String operation, String resourceType) {
         writePolicy.requireWriteWithItsOwnAuthorization(operation, resourceType,
                 "the SMART session");
-        if (!isSessionActive() || access == null) {
+        SmartAuthorizationSession current = source.session();
+        if (current == null || current.needsReauthorization() || source.access() == null) {
             throw new ScriptApiException("No active SMART session");
         }
-        return session;
+        return current;
     }
 
     /**
@@ -235,8 +239,8 @@ public class SmartApi {
      * undo, exactly as a configured-server write does. A failed read must never block the
      * write the user approved: the undo is optional and this extra request is best effort.
      */
-    private IBaseResource readBefore(SmartAuthorizationSession current, String resourceType,
-            String resourceId) {
+    private IBaseResource readBefore(SmartAuthorizationSession current, SmartFhirAccess access,
+            String resourceType, String resourceId) {
         if (writePolicy.journal() == null || current == null || access == null
                 || resourceType == null || resourceId == null) {
             return null;
@@ -245,151 +249,6 @@ public class SmartApi {
             return access.read(current, resourceType, resourceId).orElse(null);
         } catch (ServerOperationException | RuntimeException unreadable) {
             return null;
-        }
-    }
-
-    /**
-     * Puts a captured before-image back, as the console's Undo Last Write does.
-     *
-     * <p>Local recovery only: this is not a script operation, and it deliberately ignores the
-     * grant's operation and resource scope so narrowing the scope cannot strand a reversal. It
-     * still needs an active session -- the bearer is the only credential -- and only ever
-     * writes to the URL that session was granted for, which must be the URL the entry names:
-     * a later session for another server must not receive this before-image. The two URLs are
-     * compared after normalization, so the same server written with a trailing slash is not
-     * mistaken for a different one.</p>
-     *
-     * <p>An update or patch is reverted with {@code If-Match} naming the version that write
-     * produced, because the before-image's own version predates it. A delete is reverted by a
-     * restore carrying {@code If-None-Match: *} after trying to check the id is still free, so a
-     * resource recreated later is never overwritten; a session that may write but not read
-     * still sends that conditional restore, and the server's refusal is what stops it.</p>
-     *
-     * @param serverBaseUrl the URL the journalled write was made against
-     * @param plan the recorded plan, which must carry a before-image
-     * @throws ScriptApiException when the session is gone or different, the plan has no
-     *         before-image, or the server refuses the recovery write
-     */
-    public void restoreBeforeImage(String serverBaseUrl, WriteJournal.Undo plan) {
-        Objects.requireNonNull(plan, "plan");
-        IBaseResource before = plan.before();
-        if (before == null) {
-            throw new ScriptApiException("No before-image was captured for this write.");
-        }
-        if (plan.resourceType() == null || plan.resourceId() == null) {
-            throw new ScriptApiException("The write has no resource id to restore.");
-        }
-        SmartAuthorizationSession current = undoSession(serverBaseUrl);
-        String type = plan.resourceType();
-        String id = plan.resourceId();
-        boolean restoring = "delete".equals(plan.operation());
-        if (restoring) {
-            requireStillAbsent(type, id);
-        }
-        try {
-            if (restoring) {
-                access.restore(current, before);
-            } else {
-                access.update(current, before, plan.versionId());
-            }
-        } catch (ServerOperationException refused) {
-            if (restoring && refused.kind() == ServerOperationException.Kind.CONFLICT) {
-                throw new ScriptApiException(type + "/" + id + " was taken by a new resource"
-                        + " before the restore arrived (" + refused.getMessage() + "), so the"
-                        + " undo wrote nothing and will not overwrite it.", refused);
-            }
-            throw new ScriptApiException("Undo failed: " + refused.getMessage(), refused);
-        }
-    }
-
-    /**
-     * Removes the resource a create made, as the console's Undo Last Write does.
-     *
-     * <p>The counterpart of {@link #restoreBeforeImage} for the one write with no
-     * before-image: local recovery rather than a script operation, so it ignores the grant's
-     * operation and resource scope, and it needs an active session for the URL the create went
-     * through because that bearer is the only credential. The delete carries the version the
-     * create produced as {@code If-Match}, so a resource someone has replaced at that id since
-     * is left alone and the server's refusal is reported instead of removing it.</p>
-     *
-     * @param serverBaseUrl the URL the journalled create was made against
-     * @param plan the recorded plan, which must carry the id the create returned
-     * @throws ScriptApiException when the session is gone or different, the plan has no id,
-     *         or the server refuses the delete
-     */
-    public void deleteCreated(String serverBaseUrl, WriteJournal.Undo plan) {
-        Objects.requireNonNull(plan, "plan");
-        if (plan.resourceType() == null || plan.resourceId() == null) {
-            throw new ScriptApiException("The created resource id is unknown.");
-        }
-        SmartAuthorizationSession current = undoSession(serverBaseUrl);
-        try {
-            access.delete(current, plan.resourceType(), plan.resourceId(), plan.versionId());
-        } catch (ServerOperationException refused) {
-            if (refused.kind() == ServerOperationException.Kind.CONFLICT) {
-                throw new ScriptApiException(plan.resourceType() + "/" + plan.resourceId()
-                        + " changed after the create (" + refused.getMessage() + "), so the"
-                        + " undo deleted nothing and will not remove a newer resource.", refused);
-            }
-            throw new ScriptApiException("Undo failed: " + refused.getMessage(), refused);
-        }
-    }
-
-    /**
-     * The session an undo may use: the one the journalled write was made through, still
-     * active, for the same server. A session since authorized for another URL never receives
-     * this write's recovery request.
-     */
-    private SmartAuthorizationSession undoSession(String serverBaseUrl) {
-        String currentUrl = sessionBaseUrl();
-        if (currentUrl == null || access == null) {
-            throw new ScriptApiException(
-                    "No active SMART session, so its write cannot be undone here.");
-        }
-        if (!sameServer(currentUrl, serverBaseUrl)) {
-            throw new ScriptApiException("The active SMART session is not the one that made this"
-                    + " write (it is authorized for " + currentUrl + "), so this write cannot be"
-                    + " undone here.");
-        }
-        return session;
-    }
-
-    /**
-     * Cancels restoring a deleted resource when a readable id is already occupied again.
-     *
-     * <p>The boundary is the conditional write, not this read: the restore carries
-     * {@code If-None-Match: *}, so the server refuses an id that something took between the
-     * read and the write -- the one gap a read alone can only narrow. The read therefore only
-     * makes the usual answer readable instead of a bare {@code 412}; it must never be able to
-     * block the restore. A session may hold write scope without read scope, and a delete such
-     * a session could have made must stay revertible, so a refused or failed read falls
-     * through to the conditional write and the server decides.</p>
-     */
-    private void requireStillAbsent(String type, String id) {
-        boolean present;
-        try {
-            present = access.read(session, type, id).isPresent();
-        } catch (ServerOperationException unreadable) {
-            // Not permitted, or not answered: the token may still write, so the conditional
-            // restore is sent. Diagnostics already recorded the failed read.
-            return;
-        }
-        if (present) {
-            throw new ScriptApiException(type + "/" + id + " exists again, so restoring the"
-                    + " before-image would overwrite a resource created after the delete."
-                    + " Nothing was sent.");
-        }
-    }
-
-    /**
-     * True when both base URLs name the same server, compared after the normalization the
-     * bearer's destination goes through. A URL that cannot be normalized matches nothing.
-     */
-    private static boolean sameServer(String one, String other) {
-        try {
-            return SmartUrls.normalizeFhirBase(one).equals(SmartUrls.normalizeFhirBase(other));
-        } catch (IllegalArgumentException unusable) {
-            return false;
         }
     }
 
@@ -413,7 +272,7 @@ public class SmartApi {
         if (journal == null) {
             return;
         }
-        SmartAuthorizationSession current = session;
+        SmartAuthorizationSession current = source.session();
         journal.record(JOURNAL_SERVER_NAME, current == null ? "" : current.fhirBaseUrl(),
                 operation, resourceType, resourceId, versionId, status, detail,
                 Duration.ofNanos(Math.max(0L, System.nanoTime() - started)), undo);
@@ -430,7 +289,7 @@ public class SmartApi {
                 unknown ? WriteJournal.Status.UNKNOWN : WriteJournal.Status.FAILED,
                 failure.kind().name(), started);
         if (unknown) {
-            SmartAuthorizationSession current = session;
+            SmartAuthorizationSession current = source.session();
             return new WriteOutcomeUnknownException(operation, JOURNAL_SERVER_NAME,
                     current == null ? "" : current.fhirBaseUrl(), failure);
         }

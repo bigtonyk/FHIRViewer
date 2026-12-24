@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
@@ -172,6 +173,55 @@ class WorkspaceRecoveryServiceTest {
                 "restoring a snapshot must set the workspace metadata");
         assertTrue(secondRun.isDirty());
         second.close();
+    }
+
+    @Test
+    @DisplayName("Snapshots are ordered by timestamp, not by workspace id")
+    void newestSnapshotUsesTimestamp() throws Exception {
+        Path recoveryDir = dir.resolve(".fhirviewer-recovery");
+        Files.createDirectories(recoveryDir);
+        UUID olderId = UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff");
+        UUID newerId = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        WorkspaceArchiveWriter.write(
+                recoveryDir.resolve("workspace-" + olderId + "-2026-01-01T00-00-00Z.snap"),
+                new WorkspaceMetadata(WorkspaceMetadata.CURRENT_SCHEMA_VERSION, olderId, "Older"));
+        WorkspaceArchiveWriter.write(
+                recoveryDir.resolve("workspace-" + newerId + "-2026-02-01T00-00-00Z.snap"),
+                new WorkspaceMetadata(WorkspaceMetadata.CURRENT_SCHEMA_VERSION, newerId, "Newer"));
+
+        WorkspaceService workspace = new WorkspaceService();
+        WorkspaceRecoveryService recovery = recovery(workspace,
+                WorkspaceRecoveryService.CloseDecision.PROCEED, new AtomicBoolean());
+
+        assertTrue(recovery.hasRecoverySnapshot(), "both snapshots should be found");
+        assertTrue(recovery.restoreFromLastSnapshot(), "the newest snapshot should restore");
+        assertEquals("Newer", workspace.getCurrent().name(),
+                "the later timestamp must win even when an earlier one has a larger id");
+        recovery.close();
+    }
+
+    @Test
+    @DisplayName("Forgetting a snapshot removes every snapshot this service wrote")
+    void forgetSnapshotDeletesAllOwnedSnapshots() throws Exception {
+        Path recoveryDir = dir.resolve(".fhirviewer-recovery");
+        Files.createDirectories(recoveryDir);
+        UUID id = UUID.randomUUID();
+        for (String stamp : List.of("2026-01-01T00-00-00Z", "2026-01-02T00-00-00Z",
+                "2026-01-03T00-00-00Z")) {
+            WorkspaceArchiveWriter.write(
+                    recoveryDir.resolve("workspace-" + id + "-" + stamp + ".snap"),
+                    new WorkspaceMetadata(WorkspaceMetadata.CURRENT_SCHEMA_VERSION, id, "State"));
+        }
+        Files.writeString(recoveryDir.resolve("unrelated.txt"), "keep");
+
+        WorkspaceRecoveryService recovery = recovery(new WorkspaceService(),
+                WorkspaceRecoveryService.CloseDecision.PROCEED, new AtomicBoolean());
+        recovery.forgetSnapshot();
+        recovery.close();
+
+        assertEquals(1, snapshotFiles().size(),
+                "forgetSnapshot must delete every owned snapshot and leave other files alone");
+        assertEquals("unrelated.txt", snapshotFiles().get(0).toString());
     }
 
     /** Waits until the queued snapshot has been written and registered. */

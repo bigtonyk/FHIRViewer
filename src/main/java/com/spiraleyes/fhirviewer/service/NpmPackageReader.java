@@ -1,12 +1,16 @@
 // Copyright (c) 2026 FHIRViewer contributors. SPDX-License-Identifier: GPL-3.0-only.
 package com.spiraleyes.fhirviewer.service;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.zip.GZIPInputStream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,6 +30,15 @@ import org.hl7.fhir.utilities.npm.NpmPackage;
 public final class NpmPackageReader {
 
     private static final Logger logger = LoggerFactory.getLogger(NpmPackageReader.class);
+
+    /** Largest compressed package archive accepted. */
+    public static final long MAX_ARCHIVE_BYTES = 128L * 1024 * 1024;
+
+    /** Largest number of tar entries accepted in one package archive. */
+    public static final int MAX_ARCHIVE_ENTRIES = 10_000;
+
+    /** Total uncompressed bytes accepted while scanning the archive. */
+    private static final long MAX_UNCOMPRESSED_BYTES = 512L * 1024 * 1024;
 
     private NpmPackageReader() {
     }
@@ -55,9 +68,11 @@ public final class NpmPackageReader {
      * @throws IOException when the stream is not a readable NPM package
      */
     public static NpmPackage read(InputStream in) throws IOException {
+        byte[] archive = readArchive(in);
+        validateArchive(archive);
         NpmPackage npm;
         try {
-            npm = NpmPackage.fromPackage(in);
+            npm = NpmPackage.fromPackage(new ByteArrayInputStream(archive));
         } catch (RuntimeException e) {
             throw new IOException("Not a readable FHIR NPM package: " + e.getMessage(), e);
         }
@@ -67,10 +82,111 @@ public final class NpmPackageReader {
         return npm;
     }
 
+    /** Reads the archive while enforcing the compressed size cap. */
+    private static byte[] readArchive(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        long total = 0;
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > MAX_ARCHIVE_BYTES) {
+                throw new IOException("Package archive is larger than "
+                        + (MAX_ARCHIVE_BYTES / (1024 * 1024)) + " MB");
+            }
+            out.write(buffer, 0, read);
+        }
+        return out.toByteArray();
+    }
+
+    /** Scans the gzip/tar entry headers before the archive is handed to FHIR parsing. */
+    private static void validateArchive(byte[] archive) throws IOException {
+        try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(archive))) {
+            byte[] header = new byte[512];
+            int entries = 0;
+            long totalUncompressed = 0;
+            while (true) {
+                int read = readHeader(gzip, header);
+                if (read == 0 || isZeroBlock(header)) {
+                    return;
+                }
+                if (read < header.length) {
+                    throw new IOException("Package archive has an incomplete tar header");
+                }
+                entries++;
+                if (entries > MAX_ARCHIVE_ENTRIES) {
+                    throw new IOException("Package archive exceeds entry limit of "
+                            + MAX_ARCHIVE_ENTRIES);
+                }
+                long size = tarSize(header);
+                totalUncompressed += size;
+                if (totalUncompressed > MAX_UNCOMPRESSED_BYTES) {
+                    throw new IOException("Package archive expands beyond the accepted size");
+                }
+                skipFully(gzip, size + ((512 - (size % 512)) % 512));
+            }
+        }
+    }
+
+    private static int readHeader(InputStream in, byte[] header) throws IOException {
+        int offset = 0;
+        while (offset < header.length) {
+            int read = in.read(header, offset, header.length - offset);
+            if (read < 0) {
+                return offset;
+            }
+            offset += read;
+        }
+        return offset;
+    }
+
+    private static boolean isZeroBlock(byte[] header) {
+        for (byte b : header) {
+            if (b != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static long tarSize(byte[] header) throws IOException {
+        String field = new String(header, 124, 12, StandardCharsets.US_ASCII);
+        int end = 0;
+        while (end < field.length() && field.charAt(end) != 0
+                && field.charAt(end) != ' ') {
+            end++;
+        }
+        String digits = field.substring(0, end);
+        if (digits.isEmpty()) {
+            return 0;
+        }
+        try {
+            return Long.parseLong(digits, 8);
+        } catch (NumberFormatException e) {
+            throw new IOException("Package archive has an invalid entry size", e);
+        }
+    }
+
+    private static void skipFully(InputStream in, long bytes) throws IOException {
+        long remaining = bytes;
+        byte[] discard = new byte[8192];
+        while (remaining > 0) {
+            int read = in.read(discard, 0, (int) Math.min(discard.length, remaining));
+            if (read < 0) {
+                throw new IOException("Package archive ended before its entries did");
+            }
+            remaining -= read;
+        }
+    }
+
     /** Parses an archive from disk. */
     public static NpmPackage read(Path packageFile) throws IOException {
         if (!Files.exists(packageFile)) {
             throw new IOException("Package file not found: " + packageFile);
+        }
+        if (Files.size(packageFile) > MAX_ARCHIVE_BYTES) {
+            throw new IOException("Package archive is larger than "
+                    + (MAX_ARCHIVE_BYTES / (1024 * 1024)) + " MB");
         }
         try (InputStream in = Files.newInputStream(packageFile)) {
             return read(in);

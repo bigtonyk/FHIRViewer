@@ -112,15 +112,11 @@ public class ServerManagerDialog extends Dialog<Void> {
         ButtonType closeType = new ButtonType("Close", ButtonBar.ButtonData.OK_DONE);
         getDialogPane().getButtonTypes().add(closeType);
 
-        // Registered on the pane's own button, compared by identity against the very
-        // ButtonType added above. An earlier version added a custom button and compared it
-        // to ButtonType.OK, which is a different object: every press produced null and the
-        // dialog silently did nothing.
-        final Button closeButton = (Button) getDialogPane().lookupButton(closeType);
-        closeButton.addEventFilter(javafx.event.ActionEvent.ACTION, event -> {
-            if (event.getTarget() == closeButton) {
-                lastResult = changed ? new Result(true, statusLabel.getText()) : Result.UNCHANGED;
-            }
+        // Recorded on every close path, not only the Close button: the window's X button and
+        // Esc hide the dialog without firing the button action, so edits saved through the
+        // form were never persisted by the caller.
+        setOnHidden(event -> {
+            lastResult = changed ? new Result(true, statusLabel.getText()) : Result.UNCHANGED;
         });
 
         setResultConverter(button -> null);

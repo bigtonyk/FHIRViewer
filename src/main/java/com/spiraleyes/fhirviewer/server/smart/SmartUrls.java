@@ -59,6 +59,10 @@ public final class SmartUrls {
         }
         String withScheme = ensureScheme(trimmed);
         URI uri = parse(withScheme);
+        if (uri.getRawUserInfo() != null) {
+            throw new IllegalArgumentException(
+                    "The base URL must not contain a user name or password.");
+        }
         if (uri.getHost() == null || uri.getHost().isBlank()) {
             throw new IllegalArgumentException(
                     "The base URL must name a host, for example https://example.com/fhir.");
@@ -88,7 +92,8 @@ public final class SmartUrls {
             throw new IllegalArgumentException("A FHIR server base URL is required.");
         }
         if (baseUrl.endsWith(DISCOVERY_PATH)) {
-            return baseUrl;
+            String base = baseUrl.substring(0, baseUrl.length() - DISCOVERY_PATH.length());
+            return normalizeFhirBase(base) + DISCOVERY_PATH;
         }
         String normalized = normalizeFhirBase(baseUrl);
         return normalized + DISCOVERY_PATH;
@@ -155,6 +160,9 @@ public final class SmartUrls {
                 ? ""
                 : uri.getScheme().toLowerCase(Locale.ROOT);
         if (!scheme.equals("http") && !scheme.equals("https")) {
+            return null;
+        }
+        if (uri.getRawUserInfo() != null) {
             return null;
         }
         return uri.getHost() == null || uri.getHost().isBlank() ? null : uri;

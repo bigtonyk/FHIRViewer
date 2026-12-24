@@ -95,6 +95,10 @@ class SmartLaunchLinkTest {
                 () -> SmartLaunchLink.parse(
                         "fhirviewer://launch?iss=https%3A%2F%2Fehr.example.com%2Ffhir%23frag"
                                 + "&launch=tok"));
+        assertThrows(IllegalArgumentException.class,
+                () -> SmartLaunchLink.parse(SmartLaunchLink.format(
+                        "https://user:secret@ehr.example.com/fhir", "tok")),
+                "an issuer with embedded credentials must be refused");
     }
 
     @Test

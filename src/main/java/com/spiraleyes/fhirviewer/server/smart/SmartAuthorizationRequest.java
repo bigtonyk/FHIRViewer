@@ -286,6 +286,10 @@ public final class SmartAuthorizationRequest {
                 throw new IllegalArgumentException(
                         "The redirect URI is not a valid URI: " + e.getMessage(), e);
             }
+            if (redirect.getRawUserInfo() != null) {
+                throw new IllegalArgumentException(
+                        "The redirect URI must not contain a user name or password.");
+            }
             String scheme = redirect.getScheme();
             if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
                 throw new IllegalArgumentException(

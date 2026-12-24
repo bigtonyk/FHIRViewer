@@ -201,6 +201,17 @@ public class JdkHttpRestClientTest {
     }
 
     @Test
+    @DisplayName("A response larger than the cap is refused while it streams")
+    void oversizedResponseIsRefused() {
+        ServerOperationException failure = assertThrows(ServerOperationException.class,
+                () -> client.get("Large"));
+
+        assertEquals(ServerOperationException.Kind.SERVER_ERROR, failure.kind());
+        assertTrue(failure.getMessage().contains("larger than"),
+                "the message must say the answer is too large: " + failure.getMessage());
+    }
+
+    @Test
     @DisplayName("A timeout of zero or less means the default, as ServerDefinition documents")
     void zeroTimeoutMeansDefault() {
         try (JdkHttpRestClient defaulted = new JdkHttpRestClient(baseUrl, 0)) {
@@ -218,6 +229,10 @@ public class JdkHttpRestClientTest {
         String path = exchange.getRequestURI().getPath();
         if (path.contains("Slow")) {
             sleep(1_500);
+        }
+        if (path.endsWith("/Large")) {
+            respondHuge(exchange, JdkHttpRestClient.MAX_RESPONSE_BYTES + 1024);
+            return;
         }
         if (path.endsWith("/Patient/99")) {
             respond(exchange, 404, OUTCOME_JSON);
@@ -246,6 +261,22 @@ public class JdkHttpRestClientTest {
         exchange.sendResponseHeaders(status, bytes.length);
         try (OutputStream out = exchange.getResponseBody()) {
             out.write(bytes);
+        }
+    }
+
+    private static void respondHuge(HttpExchange exchange, long length) throws IOException {
+        exchange.getResponseHeaders().add("Content-Type", "application/fhir+json");
+        exchange.sendResponseHeaders(200, length);
+        byte[] chunk = new byte[8192];
+        try (OutputStream out = exchange.getResponseBody()) {
+            long sent = 0;
+            while (sent < length) {
+                int write = (int) Math.min(chunk.length, length - sent);
+                out.write(chunk, 0, write);
+                sent += write;
+            }
+        } catch (IOException clientStoppedReading) {
+            // The client is expected to close the stream once the cap is crossed.
         }
     }
 

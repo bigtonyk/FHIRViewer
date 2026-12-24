@@ -121,6 +121,14 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
     private String lastPageToken;
     /** The links of the Bundle currently shown, which decide which page buttons are live. */
     private SearchPageLinks lastLinks = SearchPageLinks.none();
+    /**
+     * The server that produced the results and paging links currently shown.
+     *
+     * <p>Kept separately from the server selector: switching servers clears the results, and
+     * opening or paging must never attach them to a different server than the one that sent
+     * them.</p>
+     */
+    private com.spiraleyes.fhirviewer.server.FhirServerConfiguration resultsServer;
 
     public ServerSearchDialog(
             FhirServerService serverService,
@@ -249,13 +257,21 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
             cancel.getStyleClass().add("button-ghost");
         }
 
+        serverBox.valueProperty().addListener((observable, previous, current) -> {
+            if (previous != current) {
+                clearResultsForServerChange();
+            }
+        });
+
         setResultConverter(button -> {
             // openType, not ButtonType.OK: those are different objects, and the pane was
             // never given the predefined OK type. Comparing against OK made this answer
             // null for every press of "Open in viewer", so a picked resource was
             // discarded and the window never received anything to show.
             IBaseResource resource = openType.equals(button) ? selectedResource() : null;
-            return resource == null ? null : pickedFor(resource, serverBox.getValue());
+            com.spiraleyes.fhirviewer.server.FhirServerConfiguration sourceServer =
+                    resultsServer != null ? resultsServer : serverBox.getValue();
+            return resource == null ? null : pickedFor(resource, sourceServer);
         });
 
         restoreLastSearch();
@@ -272,6 +288,21 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
      * <p>A remembered server that is no longer configured is skipped rather than forced —
      * a renamed or deleted server should leave the rest of the form usable.</p>
      */
+    /** Drops results and paging state that belonged to the server just left behind. */
+    private void clearResultsForServerChange() {
+        results.getItems().clear();
+        results.getSelectionModel().clearSelection();
+        lastRequest = null;
+        lastPageToken = null;
+        lastLinks = SearchPageLinks.none();
+        resultsServer = null;
+        pageInfo.setText(" ");
+        updatePageButtons(false);
+        if (openButton != null) {
+            openButton.setDisable(true);
+        }
+    }
+
     private void restoreLastSearch() {
         SearchMemory.Search last = memory.last();
         if (last == null) {
@@ -449,6 +480,9 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
         setBusy(true, "Reading capabilities of " + server.baseUrl() + " ...");
         run(() -> new Attempt<>(serverService.capabilities(server), null), attempt -> {
             setBusy(false, null);
+            if (serverBox.getValue() != server) {
+                return;
+            }
             if (!attempt.succeeded()) {
                 reportFailure(attempt.failure());
                 return;
@@ -480,8 +514,12 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
      * otherwise it fetches the page the token names.
      */
     private void search(String pageToken) {
-        com.spiraleyes.fhirviewer.server.FhirServerConfiguration server = serverBox.getValue();
+        com.spiraleyes.fhirviewer.server.FhirServerConfiguration server = pageToken == null
+                ? serverBox.getValue() : resultsServer;
         if (server == null) {
+            if (pageToken != null) {
+                reportFailure("Search for something first.");
+            }
             return;
         }
         String resourceType = typeBox.getValue();
@@ -509,15 +547,22 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
                 : "Fetching another page ...";
         setBusy(true, busy);
         boolean fetchingPage = pageToken != null;
+        com.spiraleyes.fhirviewer.server.FhirServerConfiguration requestServer = server;
         run(() -> fetchingPage
                 ? new Attempt<>(serverService.pageAt(server, pageToken), null)
                 : new Attempt<>(serverService.search(server, lastRequest), null), attempt -> {
             setBusy(false, null);
+            if (serverBox.getValue() != requestServer) {
+                // The selector moved while this request was in flight: the answer belongs to
+                // the server the dialog no longer shows.
+                return;
+            }
             if (!attempt.succeeded()) {
                 reportFailure(attempt.failure());
                 return;
             }
             SearchResultPage page = attempt.value();
+            resultsServer = requestServer;
             results.getItems().setAll(page.resources());
             results.getSelectionModel().clearSelection();
             // Every relation the server sent is kept. Each button follows the URL the
@@ -637,6 +682,21 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
     /** The status line, for tests. */
     String statusText() {
         return statusLabel.getText();
+    }
+
+    /** The results list, for tests. */
+    ListView<IBaseResource> resultsForTest() {
+        return results;
+    }
+
+    /** The Next page button, for tests. */
+    Button nextButton() {
+        return nextButton;
+    }
+
+    /** The server selector, for tests. */
+    ComboBox<com.spiraleyes.fhirviewer.server.FhirServerConfiguration> serverBox() {
+        return serverBox;
     }
 
     /** The chosen server's name, for tests. */
