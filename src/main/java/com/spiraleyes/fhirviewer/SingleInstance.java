@@ -30,6 +30,9 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
 
 /**
@@ -52,6 +55,8 @@ import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
  * in an error message.</p>
  */
 public final class SingleInstance implements AutoCloseable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(SingleInstance.class);
 
     /** What a second process asks the running window to do. */
     public enum RequestKind {
@@ -377,10 +382,17 @@ public final class SingleInstance implements AutoCloseable {
                         try {
                             onRequest.accept(request);
                             accepted = true;
+                            LOG.info("Accepted a forwarded {} request", request.kind());
                         } catch (RuntimeException refused) {
                             accepted = false;
+                            LOG.warn("Refused a forwarded {} request: {}",
+                                    request.kind(), refused.getMessage());
                         }
+                    } else {
+                        LOG.warn("Refused a forwarded request with a bad payload");
                     }
+                } else {
+                    LOG.warn("Refused a forwarded request with a wrong token or shape");
                 }
             }
             OutputStream out = socket.getOutputStream();

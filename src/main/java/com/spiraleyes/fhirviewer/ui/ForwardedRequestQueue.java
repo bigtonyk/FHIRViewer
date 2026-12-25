@@ -22,7 +22,9 @@ final class ForwardedRequestQueue {
         /** No dialog was open, so the request was opened immediately. */
         OPENED,
         /** A dialog was open, so the request waits for it to close. */
-        QUEUED
+        QUEUED,
+        /** A dialog was open and an older waiting request was replaced by this one. */
+        REPLACED
     }
 
     private final BooleanSupplier dialogOpen;
@@ -42,8 +44,9 @@ final class ForwardedRequestQueue {
     Outcome offer(SingleInstance.Request request) {
         Objects.requireNonNull(request, "request");
         if (dialogOpen.getAsBoolean()) {
+            boolean replaced = pending != null;
             pending = request;
-            return Outcome.QUEUED;
+            return replaced ? Outcome.REPLACED : Outcome.QUEUED;
         }
         pending = null;
         opener.accept(request);

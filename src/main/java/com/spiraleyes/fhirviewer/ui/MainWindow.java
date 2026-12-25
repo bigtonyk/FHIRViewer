@@ -768,26 +768,45 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
      */
     public void openForwarded(SingleInstance.Request request) {
         switch (request.kind()) {
-            case FOCUS -> setStatus("FHIRViewer is already open. Its window is in front.");
+            case FOCUS -> {
+                setStatus("FHIRViewer is already open. Its window is in front.");
+                logger.info("Forwarded start: brought the window to the front");
+            }
             case LAUNCH -> {
                 try {
                     SmartLaunchLink.parse(request.value());
                 } catch (IllegalArgumentException invalid) {
                     setStatus("The launch link was refused: " + invalid.getMessage());
+                    logger.info("Forwarded launch link refused: {}", invalid.getMessage());
                     return;
                 }
                 offerForwarded(request,
-                        "A new launch link arrived. It will open after the current dialog closes.");
+                        "A new launch link arrived. It will open after the current dialog closes.",
+                        "A newer launch link arrived. It replaced the waiting request and will"
+                                + " open after the current dialog closes.");
             }
             case FILE -> offerForwarded(request,
-                    "A file open request arrived. It will open after the current dialog closes.");
+                    "A file open request arrived. It will open after the current dialog closes.",
+                    "A newer file open request arrived. It replaced the waiting request and"
+                            + " will open after the current dialog closes.");
         }
     }
 
-    private void offerForwarded(SingleInstance.Request request, String queuedMessage) {
-        if (forwardedRequests.offer(request) == ForwardedRequestQueue.Outcome.QUEUED) {
-            setStatus(queuedMessage);
-            watchForDialogClose();
+    private void offerForwarded(SingleInstance.Request request, String queuedMessage,
+            String replacedMessage) {
+        ForwardedRequestQueue.Outcome outcome = forwardedRequests.offer(request);
+        switch (outcome) {
+            case QUEUED -> {
+                setStatus(queuedMessage);
+                logger.info("Forwarded {} request queued behind a dialog", request.kind());
+                watchForDialogClose();
+            }
+            case REPLACED -> {
+                setStatus(replacedMessage);
+                logger.info("Forwarded {} request replaced the waiting request", request.kind());
+                watchForDialogClose();
+            }
+            case OPENED -> logger.info("Forwarded {} request opened", request.kind());
         }
     }
 

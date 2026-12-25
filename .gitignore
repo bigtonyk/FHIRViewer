@@ -43,3 +43,6 @@ Thumbs.db
 /test-output.txt
 /workspace-tree.txt
 /spike/
+
+# Local scripting plan notes: the plan lives in git history, so a working copy here is not tracked
+docs/plans/scripting/

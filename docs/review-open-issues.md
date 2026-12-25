@@ -14,19 +14,27 @@ The open cleanup items are listed once under "Low / cleanup".
     are always seen together, and `showForwarded` runs on the JavaFX thread through
     `Platform.runLater`. A queue keeps all early requests, so two quick starts do not
     drop the first.
-  - Manual check (not run yet): start the app, then during the first window build start a
-    second process with a file and a third with a launch link. Confirm one window opens
-    and both requests are handled in order. Then repeat with "Allow multiple windows" on
-    and confirm a new window opens without forwarding. Check that a forwarded request
-    waits while a modal dialog is showing and opens after the dialog closes.
+  - Manual check (done 2026-12-25, Windows): started the app, then started a second
+    process with `samples/patient-example.json` and a third with a valid
+    `fhirviewer://` link during startup. One window opened and showed Patient/sample-patient,
+    then the SMART Launch Workbench opened for the link; the second and third processes
+    exited with code 0. With "Allow multiple windows" on, a new process opened a second
+    window (new process id) with its file and did not forward. With the workbench dialog
+    open, a forwarded file opened only after the dialog closed and the status bar said it
+    was waiting. The preference was turned off again afterwards.
+  - Repeatable check: `scripts/manual-startup-forwarding-check.sh` runs the startup race
+    against a temporary home directory. It waits for the listener, forwards a file and a
+    launch link during the window build, and checks the app log for acceptance order and
+    for both requests opening after the window is ready. It passed on 2026-12-25.
   - Test notes: `SingleInstanceTest` covers the file lock, wait and forward paths and
     the "Allow multiple windows" bypass. `ForwardedRequestQueueTest` covers the waiting
-    queue, dialog blocking, and newest-request-wins behavior. `ForwardedLaunchQueueUiTest`
-    covers dialog detection on a real JavaFX toolkit and is skipped when no display is
-    available. No automated test yet starts the real JavaFX `Main` listener before the
-    window is built; run these three tests and keep the manual check above as the guard
-    for that startup window.
-    Command: `./mvnw -q -Dtest=SingleInstanceTest,ForwardedRequestQueueTest,ForwardedLaunchQueueUiTest test`.
+    queue, replacement reporting, dialog blocking, and newest-request-wins behavior.
+    `ForwardedLaunchQueueUiTest` covers dialog detection on a real JavaFX toolkit and is
+    skipped when no display is available. `StartupForwardingTest` drives the real listener
+    before the window is ready and checks that early requests wait in order and later ones
+    pass through. The manual check above and its script remain the guard for the real
+    JavaFX window build.
+    Command: `./mvnw -q -Dtest=SingleInstanceTest,ForwardedRequestQueueTest,ForwardedLaunchQueueUiTest,StartupForwardingTest test`.
 - [x] Workspace recovery snapshots: fixed. A new service finds the newest snapshot on
   disk, restore sets workspace metadata, start-up offers it, and Save keeps its path.
 - [x] Scripting write outcome: fixed. A timeout or a connection error that may happen
@@ -88,8 +96,29 @@ These findings are fixed in commit `520f542` and the follow-up hardening commit 
   `SmartLaunchLinkTest`, `SmartConfigurationTest`, `SmartLaunchConfigTest`,
   `SmartDiscoveryServiceTest`, `SmartAuthorizationRequestTest`, `SmartTokenExchangeTest`,
   `SmartSessionRefreshTest`, `SmartFhirAccessTest`, `SmartAuthorizationFlowTest`.
-- [ ] Still open: the manual startup forwarding check above and a live SMART end-to-end
-  check against a public test server.
+- [ ] Still open: a live SMART end-to-end check against a public test server. It needs
+  a browser login and cannot be automated without an account, so it stays a manual step.
+
+## Follow-up from the manual check
+
+Done on 2026-12-25:
+
+- [x] Forwarding records each outcome in the log without request values or launch tokens:
+  accepted, refused, queued, replaced, opened, and brought to front. Tests:
+  `StartupForwardingTest`, `SingleInstanceTest`, `ForwardedRequestQueueTest`.
+- [x] A request that replaces a waiting request now says so in the status bar. The queue
+  returns a `REPLACED` outcome instead of a plain `QUEUED`. Test:
+  `ForwardedRequestQueueTest`.
+- [x] Startup timing is logged when the window becomes ready. On Windows this machine
+  measured about 6.5 s to build the window (about 11 s on the first cold run), with about
+  150 ms for listener start. No startup optimization was applied yet; this log is the
+  measurement to guide one.
+- [x] The restore confirmation and status now say that restoring removes the snapshot and
+  older copies of the same workspace.
+- [x] `docs/plans/scripting/` is in `.gitignore`: the full plan lives in git history, so
+  the leftover local README stays untracked without showing as a change.
+- [x] CI already runs the full suite on Windows and on Ubuntu under Xvfb (`ci.yml`), so
+  the UI tests do not silently skip on the Linux leg.
 
 ## Low / cleanup
 
@@ -117,7 +146,7 @@ These findings are fixed in commit `520f542` and the follow-up hardening commit 
 ## Verification
 
 - `test-compile` passes.
-- Full test suite passes: `./mvnw test` ran 1,381 tests with 0 failures, 0 errors,
+- Full test suite passes: `./mvnw test` ran 1,384 tests with 0 failures, 0 errors,
   0 skipped, and `BUILD SUCCESS`.
 - Targeted tests pass for workspace recovery, workspace wiring, ZIP round trip,
   FHIRPath, resource tree, server history, scripting, single-instance forwarding queue,
@@ -126,4 +155,7 @@ These findings are fixed in commit `520f542` and the follow-up hardening commit 
   - `./mvnw -q -Dtest=WorkspaceRecoveryServiceTest,WorkspaceWiringTest,ServerSearchResultTest,ServerUiSmokeTest test`
   - `./mvnw -q -Dtest=JdkHttpRestClientTest,JdkHttpRestClientAuthTest,PackageRegistryServiceTest,PackageInstallerTest,NpmPackageReaderTest,IgPackageManagerLoadAllTest,IgPackageManagerTest,PluginJarScannerTest,PluginLoaderTest,SmartUrlsTest,SmartLaunchLinkTest,SmartConfigurationTest,SmartDiscoveryServiceTest,SmartAuthorizationRequestTest,SmartFhirAccessTest test`
   - `./mvnw -q -Dtest=SmartUrlsTest,SmartLaunchLinkTest,SmartConfigurationTest,SmartDiscoveryServiceTest,SmartAuthorizationRequestTest,SmartLaunchConfigTest,SmartTokenExchangeTest,SmartSessionRefreshTest,SmartFhirAccessTest,SmartAuthorizationFlowTest test`
-- Not run yet: the manual startup forwarding check.
+- Manual startup forwarding check run on 2026-12-25 on Windows: passed by hand and by
+  `scripts/manual-startup-forwarding-check.sh`.
+- Follow-up tests: `./mvnw -q -Dtest=StartupForwardingTest,ForwardedRequestQueueTest,ForwardedLaunchQueueUiTest,SingleInstanceTest,WorkspaceRecoveryServiceTest,WorkspaceWiringTest test`
+  passed.

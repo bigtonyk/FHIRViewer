@@ -124,7 +124,8 @@ final class WorkspaceActions {
         // saved workspace is open, so the restore applies on top and Save keeps its target.
         if (recovery.hasRecoverySnapshot() && restoreConfirmation.test(RECOVERY_PROMPT)) {
             if (recovery.restoreFromLastSnapshot()) {
-                status.accept("Restored unsaved changes from the recovery snapshot.");
+                status.accept("Restored unsaved changes from the recovery snapshot."
+                        + " Older copies of this workspace were removed.");
             } else {
                 status.accept("Could not restore the recovery snapshot.");
             }
@@ -298,7 +299,9 @@ final class WorkspaceActions {
         alert.setTitle(APPLICATION_TITLE);
         if (RECOVERY_PROMPT.equals(name)) {
             alert.setHeaderText("Restore unsaved changes?");
-            alert.setContentText("The previous session closed before its workspace changes were saved.");
+            alert.setContentText("The previous session closed before its workspace changes were"
+                    + " saved. Restoring removes this recovery snapshot and older copies of"
+                    + " the same workspace.");
         } else {
             alert.setHeaderText("Reopen the last workspace?");
             alert.setContentText("The previous session had \"" + name + "\" open.");

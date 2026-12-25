@@ -70,8 +70,9 @@ class ForwardedRequestQueueTest {
         List<Request> opened = new ArrayList<>();
         ForwardedRequestQueue queue = new ForwardedRequestQueue(dialogOpen::get, opened::add);
 
-        queue.offer(FIRST_LINK);
-        queue.offer(SECOND_LINK);
+        assertEquals(ForwardedRequestQueue.Outcome.QUEUED, queue.offer(FIRST_LINK));
+        assertEquals(ForwardedRequestQueue.Outcome.REPLACED, queue.offer(SECOND_LINK),
+                "a new request while one waits must report that it replaced it");
         dialogOpen.set(false);
         queue.drainIfIdle();
 
@@ -87,7 +88,7 @@ class ForwardedRequestQueueTest {
         ForwardedRequestQueue queue = new ForwardedRequestQueue(dialogOpen::get, opened::add);
 
         assertEquals(ForwardedRequestQueue.Outcome.QUEUED, queue.offer(FILE));
-        assertEquals(ForwardedRequestQueue.Outcome.QUEUED, queue.offer(SECOND_LINK));
+        assertEquals(ForwardedRequestQueue.Outcome.REPLACED, queue.offer(SECOND_LINK));
         dialogOpen.set(false);
         queue.drainIfIdle();
 
@@ -101,7 +102,7 @@ class ForwardedRequestQueueTest {
         List<Request> opened = new ArrayList<>();
         ForwardedRequestQueue queue = new ForwardedRequestQueue(dialogOpen::get, opened::add);
 
-        queue.offer(FIRST_LINK);
+        assertEquals(ForwardedRequestQueue.Outcome.QUEUED, queue.offer(FIRST_LINK));
         dialogOpen.set(false);
         assertEquals(ForwardedRequestQueue.Outcome.OPENED, queue.offer(SECOND_LINK));
 

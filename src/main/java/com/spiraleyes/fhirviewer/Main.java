@@ -1,7 +1,6 @@
 package com.spiraleyes.fhirviewer;
 
 import java.io.IOException;
-import java.util.ArrayDeque;
 import java.util.List;
 
 import org.slf4j.Logger;
@@ -39,21 +38,27 @@ public class Main extends Application {
     private SingleInstance singleInstance;
 
     /** Requests that arrived before the window was ready, kept in arrival order. */
-    private final Object forwardLock = new Object();
-    private final ArrayDeque<SingleInstance.Request> pendingForwards = new ArrayDeque<>();
-    private boolean forwardReady;
-    private MainWindow readyWindow;
-    private Stage readyStage;
+    private final StartupForwarding startupForwarding = new StartupForwarding();
+    private volatile MainWindow readyWindow;
+    private volatile Stage readyStage;
+
+    /** When this application object was created, for the startup timing log. */
+    private final long processStartNanos = System.nanoTime();
+    private long initStartNanos;
+    private long initEndNanos;
 
     @Override
     public void init() {
         // Take the listener before the window is built. A second start during the (slow)
         // window build then queues its request here instead of timing out and opening a
         // second window while this process still owns the lock.
+        initStartNanos = System.nanoTime();
         try {
             SingleInstance.start(this::onForwarded).ifPresent(listener -> singleInstance = listener);
         } catch (IOException | RuntimeException unavailable) {
             LOGGER.warn("New starts will open a new window: {}", unavailable.getMessage());
+        } finally {
+            initEndNanos = System.nanoTime();
         }
     }
 
@@ -73,38 +78,30 @@ public class Main extends Application {
         stage.setMinHeight(MINIMUM_HEIGHT);
         stage.show();
 
-        List<SingleInstance.Request> waiting;
-        synchronized (forwardLock) {
-            readyWindow = mainWindow;
-            readyStage = stage;
-            forwardReady = true;
-            waiting = List.copyOf(pendingForwards);
-            pendingForwards.clear();
-        }
+        readyWindow = mainWindow;
+        readyStage = stage;
+        List<SingleInstance.Request> waiting = startupForwarding.markReady();
         openRequestedResource(mainWindow);
         for (SingleInstance.Request request : waiting) {
             Platform.runLater(() -> showForwarded(request));
         }
+        LOGGER.info("Window ready in {} ms (listener init {} ms, build {} ms)",
+                (System.nanoTime() - processStartNanos) / 1_000_000L,
+                (initEndNanos - initStartNanos) / 1_000_000L,
+                (System.nanoTime() - initEndNanos) / 1_000_000L);
     }
 
     /** Called on the listener thread; hands the request to the window once it exists. */
     private void onForwarded(SingleInstance.Request request) {
-        synchronized (forwardLock) {
-            if (!forwardReady) {
-                pendingForwards.addLast(request);
-                return;
-            }
+        if (!startupForwarding.accept(request)) {
+            return;
         }
         Platform.runLater(() -> showForwarded(request));
     }
 
     private void showForwarded(SingleInstance.Request request) {
-        MainWindow window;
-        Stage stage;
-        synchronized (forwardLock) {
-            window = readyWindow;
-            stage = readyStage;
-        }
+        MainWindow window = readyWindow;
+        Stage stage = readyStage;
         if (window == null || stage == null) {
             return;
         }
