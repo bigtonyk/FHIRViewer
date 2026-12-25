@@ -8,7 +8,9 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
@@ -29,6 +31,22 @@ class PluginJarScannerTest {
         List<PluginJarScanner.ScannedJar> scanned = PluginJarScanner.scan(dir);
 
         assertEquals(PluginJarScanner.MAX_JARS, scanned.size());
+    }
+
+    @Test
+    @DisplayName("A folder scan stops reading entries at the jar cap before sorting")
+    void scanStopsReadingBeforeSorting(@TempDir Path dir) throws IOException {
+        List<Path> files = new ArrayList<>();
+        for (int i = 0; i < PluginJarScanner.MAX_JARS + 20; i++) {
+            files.add(Files.writeString(dir.resolve("plugin-" + i + ".jar"), "not a jar"));
+        }
+        AtomicInteger read = new AtomicInteger();
+        List<PluginJarScanner.ScannedJar> scanned = PluginJarScanner.scanEntries(
+                files.stream().peek(path -> read.incrementAndGet()));
+
+        assertEquals(PluginJarScanner.MAX_JARS, scanned.size());
+        assertEquals(PluginJarScanner.MAX_JARS, read.get(),
+                "scan must stop reading directory entries before sorting all jars");
     }
 
     @Test

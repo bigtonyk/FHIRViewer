@@ -59,11 +59,15 @@ class SmartLaunchWorkbenchUiTest {
             return;
         }
         try {
-            Platform.startup(STARTED::countDown);
+            Platform.startup(() -> {
+                Platform.setImplicitExit(false);
+                STARTED.countDown();
+            });
             STARTED.await(30, TimeUnit.SECONDS);
         } catch (IllegalStateException alreadyStarted) {
             // Another test class - ServerUiSmokeTest - already started the toolkit in this
             // JVM. Usable, not a failure.
+            Platform.runLater(() -> Platform.setImplicitExit(false));
             STARTED.countDown();
         } catch (Throwable toolkitProblem) {
             // Recorded rather than thrown: an unavailable toolkit must skip the test, not
@@ -555,6 +559,48 @@ class SmartLaunchWorkbenchUiTest {
                 dialog.form().scopesField().setText("launch/patient");
                 assertFalse(dialog.hasVisibleScopeWarnings(),
                         "the area hides when no warning applies: " + dialog.scopeWarningsText());
+                dialog.close();
+            });
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("Discovery with credentials in its issuer leaves Authorize disabled")
+    void issuerCredentialsLeaveAuthorizeDisabled() throws Exception {
+        StubServer server = new StubServer();
+        server.start();
+        try {
+            String base = server.baseUrl();
+            server.answerWith(200, "application/json", """
+                    {
+                      "issuer": "https://user:secret@example.org/fhir",
+                      "authorization_endpoint": "__BASE__/authorize",
+                      "token_endpoint": "__BASE__/token",
+                      "capabilities": ["launch-standalone", "client-public"],
+                      "grant_types_supported": ["authorization_code"],
+                      "code_challenge_methods_supported": ["S256"]
+                    }
+                    """.replace("__BASE__", base));
+
+            AtomicReference<SmartLaunchDialog> shown = new AtomicReference<>();
+            runOnFxThread(() -> {
+                SmartLaunchDialog dialog = new SmartLaunchDialog(store);
+                dialog.form().issuerField().setText(base);
+                dialog.discoverButton().fire();
+                shown.set(dialog);
+            });
+
+            String status = waitForDiscovery(shown.get());
+            assertTrue(status.contains("issuer") && status.contains("user name or password"),
+                    "the status must name the issuer credential problem: " + status);
+            runOnFxThread(() -> {
+                SmartLaunchDialog dialog = shown.get();
+                assertTrue(dialog.authorizeButton().isDisabled(),
+                        "Authorize must use the usability check that rejects issuer credentials");
+                assertTrue(dialog.form().chooseScopesButton().isDisabled(),
+                        "scope choices also need a usable discovery document");
                 dialog.close();
             });
         } finally {

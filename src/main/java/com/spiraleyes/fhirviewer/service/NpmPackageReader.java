@@ -40,6 +40,11 @@ public final class NpmPackageReader {
     /** Total uncompressed bytes accepted while scanning the archive. */
     private static final long MAX_UNCOMPRESSED_BYTES = 512L * 1024 * 1024;
 
+    /** Largest PAX extended header accepted while scanning. */
+    private static final long MAX_PAX_HEADER_BYTES = 1024L * 1024;
+
+    private static final int TAR_BLOCK_BYTES = 512;
+
     private NpmPackageReader() {
     }
 
@@ -102,30 +107,155 @@ public final class NpmPackageReader {
     /** Scans the gzip/tar entry headers before the archive is handed to FHIR parsing. */
     private static void validateArchive(byte[] archive) throws IOException {
         try (GZIPInputStream gzip = new GZIPInputStream(new ByteArrayInputStream(archive))) {
-            byte[] header = new byte[512];
+            byte[] header = new byte[TAR_BLOCK_BYTES];
             int entries = 0;
             long totalUncompressed = 0;
+            Long pendingSize = null;
+            Long globalSize = null;
             while (true) {
                 int read = readHeader(gzip, header);
-                if (read == 0 || isZeroBlock(header)) {
+                if (read == 0) {
                     return;
                 }
                 if (read < header.length) {
                     throw new IOException("Package archive has an incomplete tar header");
+                }
+                if (isZeroBlock(header)) {
+                    checkTrailingData(gzip, totalUncompressed);
+                    return;
                 }
                 entries++;
                 if (entries > MAX_ARCHIVE_ENTRIES) {
                     throw new IOException("Package archive exceeds entry limit of "
                             + MAX_ARCHIVE_ENTRIES);
                 }
-                long size = tarSize(header);
-                totalUncompressed += size;
-                if (totalUncompressed > MAX_UNCOMPRESSED_BYTES) {
+                long headerSize = tarSize(header);
+                char type = (char) header[156];
+                boolean paxHeader = type == 'x' || type == 'g';
+                boolean metadata = paxHeader || type == 'L' || type == 'K';
+                long size = metadata ? headerSize
+                        : pendingSize != null ? pendingSize
+                        : globalSize != null ? globalSize : headerSize;
+                if (size > MAX_UNCOMPRESSED_BYTES - totalUncompressed) {
                     throw new IOException("Package archive expands beyond the accepted size");
                 }
-                skipFully(gzip, size + ((512 - (size % 512)) % 512));
+                totalUncompressed += size;
+                if (paxHeader) {
+                    if (size > MAX_PAX_HEADER_BYTES) {
+                        throw new IOException("Package archive has an oversized extended header");
+                    }
+                    byte[] payload = readFully(gzip, (int) size);
+                    Long override = paxSize(payload);
+                    skipFully(gzip, padding(size));
+                    if (override != null) {
+                        if (type == 'g') {
+                            globalSize = override;
+                        } else {
+                            pendingSize = override;
+                        }
+                    }
+                } else {
+                    if (!metadata) {
+                        pendingSize = null;
+                    }
+                    skipFully(gzip, size + padding(size));
+                }
             }
         }
+    }
+
+    /** Rejects hidden entries or payload after the tar end marker. */
+    private static void checkTrailingData(InputStream in, long usedBytes) throws IOException {
+        byte[] buffer = new byte[8192];
+        long trailing = 0;
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            for (int i = 0; i < read; i++) {
+                if (buffer[i] != 0) {
+                    throw new IOException("Package archive has data after its end marker");
+                }
+            }
+            trailing += read;
+            if (trailing > MAX_UNCOMPRESSED_BYTES - usedBytes) {
+                throw new IOException("Package archive expands beyond the accepted size");
+            }
+        }
+    }
+
+    private static long padding(long size) {
+        return (TAR_BLOCK_BYTES - (size % TAR_BLOCK_BYTES)) % TAR_BLOCK_BYTES;
+    }
+
+    private static byte[] readFully(InputStream in, int bytes) throws IOException {
+        byte[] data = new byte[bytes];
+        int offset = 0;
+        while (offset < bytes) {
+            int read = in.read(data, offset, bytes - offset);
+            if (read < 0) {
+                throw new IOException("Package archive ended before its extended header did");
+            }
+            offset += read;
+        }
+        return data;
+    }
+
+    /** Reads a PAX size override from one extended header's payload. */
+    private static Long paxSize(byte[] payload) throws IOException {
+        Long override = null;
+        int position = 0;
+        while (position < payload.length) {
+            int space = position;
+            while (space < payload.length && payload[space] != ' ') {
+                space++;
+            }
+            if (space == position || space >= payload.length) {
+                throw invalidPaxHeader();
+            }
+            int length;
+            try {
+                length = Integer.parseInt(new String(payload, position, space - position,
+                        StandardCharsets.US_ASCII));
+            } catch (NumberFormatException e) {
+                throw invalidPaxHeader();
+            }
+            if (length <= 0 || length > payload.length - position) {
+                throw invalidPaxHeader();
+            }
+            int end = position + length;
+            if (payload[end - 1] != '\n') {
+                throw invalidPaxHeader();
+            }
+            int separator = space + 1;
+            while (separator < end - 1 && payload[separator] != '=') {
+                separator++;
+            }
+            if (separator == space + 1 || separator >= end - 1) {
+                throw invalidPaxHeader();
+            }
+            String key = new String(payload, space + 1, separator - space - 1,
+                    StandardCharsets.UTF_8);
+            if ("size".equals(key)) {
+                if (override != null) {
+                    throw invalidPaxHeader();
+                }
+                String value = new String(payload, separator + 1,
+                        end - 1 - separator - 1, StandardCharsets.UTF_8);
+                try {
+                    override = Long.parseLong(value);
+                } catch (NumberFormatException e) {
+                    throw invalidPaxHeader();
+                }
+                if (override < 0) {
+                    throw invalidPaxHeader();
+                }
+            }
+            position = end;
+        }
+        return override;
+    }
+
+    private static IOException invalidPaxHeader() {
+        return new IOException("Package archive has an invalid extended header");
     }
 
     private static int readHeader(InputStream in, byte[] header) throws IOException {
@@ -161,7 +291,11 @@ public final class NpmPackageReader {
             return 0;
         }
         try {
-            return Long.parseLong(digits, 8);
+            long size = Long.parseLong(digits, 8);
+            if (size < 0) {
+                throw new IOException("Package archive has an invalid entry size");
+            }
+            return size;
         } catch (NumberFormatException e) {
             throw new IOException("Package archive has an invalid entry size", e);
         }
@@ -218,12 +352,13 @@ public final class NpmPackageReader {
         }
         List<String> keys = new ArrayList<>();
         for (JsonProperty property : packageJson.getJsonObject("dependencies").getProperties()) {
+            String name = property.getName();
             String version = property.getValue() == null
                     ? null
                     : property.getValue().asString();
-            keys.add(version == null || version.isBlank()
-                    ? property.getName()
-                    : property.getName() + "#" + version.trim());
+            keys.add(name.contains("#") || version == null || version.isBlank()
+                    ? name
+                    : name + "#" + version.trim());
         }
         return keys;
     }

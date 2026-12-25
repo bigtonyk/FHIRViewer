@@ -53,38 +53,43 @@ The open cleanup items are listed once under "Low / cleanup".
 
 ## Latest code review follow-up
 
-These findings are fixed in the working tree but are still open until they are committed
-and re-verified. Targeted tests for each area passed in the working tree.
+These findings are fixed in commit `520f542` and the follow-up hardening commit on
+`develop`. Targeted tests for each area and the full test suite passed.
 
-- [ ] SMART script bypass: fixed in working tree. `SmartApi` is now scoped to a write
-  policy, session state is shared through `SmartSessionSource`, and undo is kept in
-  `SmartSessionUndo`; a SMART session can no longer use read or write paths outside its
-  policy. Tests: `SmartApiTest`, `SmartApiWriteTest`, `ScriptingConsoleSmokeTest`.
-- [ ] Cross-origin paging and search/history logging: fixed in working tree. Paging and
+- [x] SMART script bypass: fixed in `520f542`. Each binding set gets its own `SmartApi`
+  with its own `WritePolicy`, sharing only live session state through
+  `SmartSessionSource`. Reads stay available for any active SMART session and are not
+  restricted by `WritePolicy`; that policy controls only writes (write opt-in,
+  operation/resource scope, budget, journal, and destructive confirmation). Undo lives
+  in `SmartSessionUndo` and is not bound to scripts. Tests: `SmartApiTest`,
+  `SmartApiWriteTest`, `ScriptingConsoleSmokeTest`.
+- [x] Cross-origin paging and search/history logging: fixed in `520f542`. Paging and
   history links must stay on the same HTTP(S) origin with no embedded credentials.
   Search and history logs hide criteria values and query strings. Tests: `RestUrlsTest`,
   `StandardFhirOperationsTest`, `StandardFhirRestPluginTest`, `ServerHistoryTest`,
   `RawSearchTest`, `JdkHttpRestClientTest`, `RestRequestTest`, `FirelyPluginTest`.
-- [ ] Data-loss paths: fixed in working tree. `ServerManagerDialog` reports edits on X
+- [x] Data-loss paths: fixed in `520f542`. `ServerManagerDialog` reports edits on X
   and Esc; search dialogs clear results and paging on server change and keep the
   producing server; Save Workspace clears the recovery snapshot; snapshots sort by
-  timestamp and `forgetSnapshot()` deletes all owned snapshots. Tests:
+  timestamp. Saving and restoring remove only the snapshots owned by that window,
+  plus the restored snapshot and older copies of the same workspace. Tests:
   `WorkspaceRecoveryServiceTest`, `WorkspaceWiringTest`, `ServerSearchResultTest`,
   `ServerUiSmokeTest`.
-- [ ] Resource limits: fixed in working tree. `JdkHttpRestClient` caps streamed responses
+- [x] Resource limits: fixed in `520f542`. `JdkHttpRestClient` caps streamed responses
   at 32 MB; `PackageRegistryService` caps metadata at 8 MB and downloads at 128 MB; IG
   archives are capped at 128 MB, 10,000 entries and 512 MB expanded, with dependency
-  paths kept inside the package directory; plugin jar scans cap jars, jar size, entries,
-  service file size and declared classes; SMART URLs reject embedded credentials. Tests:
+  paths kept inside the package directory; PAX size overrides and data after the tar end
+  marker are checked; plugin jar scans cap jars, jar size, entries, service file size and
+  declared classes and stop reading folder entries at the jar cap; SMART URLs and the
+  discovery issuer reject embedded credentials. Tests:
   `JdkHttpRestClientTest`, `JdkHttpRestClientAuthTest`, `PackageRegistryServiceTest`,
   `NpmPackageReaderTest`, `PackageInstallerTest`, `IgPackageManagerLoadAllTest`,
   `IgPackageManagerTest`, `PluginJarScannerTest`, `PluginLoaderTest`, `SmartUrlsTest`,
   `SmartLaunchLinkTest`, `SmartConfigurationTest`, `SmartLaunchConfigTest`,
   `SmartDiscoveryServiceTest`, `SmartAuthorizationRequestTest`, `SmartTokenExchangeTest`,
   `SmartSessionRefreshTest`, `SmartFhirAccessTest`, `SmartAuthorizationFlowTest`.
-- [ ] Still open after these fixes: commit the working tree, run the full test suite, and
-  complete the manual startup forwarding check above. A live SMART end-to-end check
-  against a public test server is also still pending.
+- [ ] Still open: the manual startup forwarding check above and a live SMART end-to-end
+  check against a public test server.
 
 ## Low / cleanup
 
@@ -112,13 +117,13 @@ and re-verified. Targeted tests for each area passed in the working tree.
 ## Verification
 
 - `test-compile` passes.
-- Targeted tests pass in the working tree for workspace recovery, workspace wiring,
-  ZIP round trip, FHIRPath, resource tree, server history, scripting, single-instance
-  forwarding queue, HTTP and package limits, plugin jar scanning, and SMART URLs.
+- Full test suite passes: `./mvnw test` ran 1,381 tests with 0 failures, 0 errors,
+  0 skipped, and `BUILD SUCCESS`.
+- Targeted tests pass for workspace recovery, workspace wiring, ZIP round trip,
+  FHIRPath, resource tree, server history, scripting, single-instance forwarding queue,
+  HTTP and package limits, plugin jar scanning, and SMART URLs.
 - Latest review follow-up test commands:
   - `./mvnw -q -Dtest=WorkspaceRecoveryServiceTest,WorkspaceWiringTest,ServerSearchResultTest,ServerUiSmokeTest test`
   - `./mvnw -q -Dtest=JdkHttpRestClientTest,JdkHttpRestClientAuthTest,PackageRegistryServiceTest,PackageInstallerTest,NpmPackageReaderTest,IgPackageManagerLoadAllTest,IgPackageManagerTest,PluginJarScannerTest,PluginLoaderTest,SmartUrlsTest,SmartLaunchLinkTest,SmartConfigurationTest,SmartDiscoveryServiceTest,SmartAuthorizationRequestTest,SmartFhirAccessTest test`
   - `./mvnw -q -Dtest=SmartUrlsTest,SmartLaunchLinkTest,SmartConfigurationTest,SmartDiscoveryServiceTest,SmartAuthorizationRequestTest,SmartLaunchConfigTest,SmartTokenExchangeTest,SmartSessionRefreshTest,SmartFhirAccessTest,SmartAuthorizationFlowTest test`
-- Not run yet: the full test suite and the manual startup forwarding check.
-- Uncommitted: latest review fixes are in the working tree only; do not treat them as
-  landed until they are committed.
+- Not run yet: the manual startup forwarding check.

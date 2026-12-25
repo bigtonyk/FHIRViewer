@@ -134,7 +134,7 @@ public final class SmartAuthorizationFlow {
             throw new SmartAuthorizationException(
                     SmartAuthorizationException.Kind.INVALID_REQUEST,
                     "This server cannot be launched against: its discovery document "
-                            + "is missing a usable authorization or token endpoint.");
+                            + "is not usable for authorization.");
         }
         List<String> problems = config.problems();
         if (!problems.isEmpty()) {

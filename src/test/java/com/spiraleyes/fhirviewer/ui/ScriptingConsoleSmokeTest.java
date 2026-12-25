@@ -102,9 +102,13 @@ class ScriptingConsoleSmokeTest {
             return;
         }
         try {
-            Platform.startup(STARTED::countDown);
+            Platform.startup(() -> {
+                Platform.setImplicitExit(false);
+                STARTED.countDown();
+            });
         } catch (IllegalStateException alreadyStarted) {
             // Another UI test class started the toolkit first; that is the state wanted.
+            Platform.runLater(() -> Platform.setImplicitExit(false));
             STARTED.countDown();
         } catch (Throwable toolkitProblem) {
             TOOLKIT_FAILURE.set(toolkitProblem);
@@ -112,11 +116,7 @@ class ScriptingConsoleSmokeTest {
         }
         if (!STARTED.await(30, TimeUnit.SECONDS)) {
             TOOLKIT_FAILURE.set(new IllegalStateException("The JavaFX toolkit did not start."));
-            return;
         }
-        // The trust prompt is the only window this class shows. Without this, closing it
-        // would trigger the toolkit's default implicit exit before the suite result arrives.
-        Platform.runLater(() -> Platform.setImplicitExit(false));
     }
 
     /**

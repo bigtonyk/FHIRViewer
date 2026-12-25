@@ -7,7 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
@@ -172,6 +174,9 @@ class WorkspaceRecoveryServiceTest {
         assertEquals("Crashed Session", secondRun.getCurrent().name(),
                 "restoring a snapshot must set the workspace metadata");
         assertTrue(secondRun.isDirty());
+        assertFalse(second.hasRecoverySnapshot(),
+                "a restored snapshot must not be offered again");
+        assertEquals(List.of(), snapshotFiles(), "a restored snapshot must be deleted");
         second.close();
     }
 
@@ -201,27 +206,138 @@ class WorkspaceRecoveryServiceTest {
     }
 
     @Test
-    @DisplayName("Forgetting a snapshot removes every snapshot this service wrote")
-    void forgetSnapshotDeletesAllOwnedSnapshots() throws Exception {
+    @DisplayName("Restoring the newest snapshot removes older snapshots of the same workspace")
+    void restoreConsumesOlderSnapshotsOfSameWorkspace() throws Exception {
         Path recoveryDir = dir.resolve(".fhirviewer-recovery");
         Files.createDirectories(recoveryDir);
         UUID id = UUID.randomUUID();
-        for (String stamp : List.of("2026-01-01T00-00-00Z", "2026-01-02T00-00-00Z",
-                "2026-01-03T00-00-00Z")) {
+        for (String stamp : List.of("2026-01-01T00-00-00Z", "2026-01-02T00-00-00Z")) {
             WorkspaceArchiveWriter.write(
                     recoveryDir.resolve("workspace-" + id + "-" + stamp + ".snap"),
-                    new WorkspaceMetadata(WorkspaceMetadata.CURRENT_SCHEMA_VERSION, id, "State"));
+                    new WorkspaceMetadata(WorkspaceMetadata.CURRENT_SCHEMA_VERSION, id,
+                            "State " + stamp));
         }
-        Files.writeString(recoveryDir.resolve("unrelated.txt"), "keep");
 
         WorkspaceRecoveryService recovery = recovery(new WorkspaceService(),
                 WorkspaceRecoveryService.CloseDecision.PROCEED, new AtomicBoolean());
+        assertTrue(recovery.restoreFromLastSnapshot());
+        assertFalse(recovery.hasRecoverySnapshot());
+        assertEquals(List.of(), snapshotFiles(),
+                "older copies of the restored workspace must not be offered again");
+        recovery.close();
+    }
+
+    @Test
+    @DisplayName("Forgetting a snapshot removes only snapshots this service wrote")
+    void forgetSnapshotDeletesOnlyOwnedSnapshots() throws Exception {
+        WorkspaceService workspace = new WorkspaceService();
+        workspace.newWorkspace("Owned");
+        WorkspaceRecoveryService recovery = recovery(workspace,
+                WorkspaceRecoveryService.CloseDecision.PROCEED, new AtomicBoolean());
+        recovery.takeSnapshotNow();
+        awaitCompletedSnapshot(recovery);
+
+        Path recoveryDir = dir.resolve(".fhirviewer-recovery");
+        UUID otherId = UUID.randomUUID();
+        Path other = recoveryDir.resolve(
+                "workspace-" + otherId + "-2026-01-01T00-00-00Z.snap");
+        WorkspaceArchiveWriter.write(other,
+                new WorkspaceMetadata(WorkspaceMetadata.CURRENT_SCHEMA_VERSION, otherId, "Other"));
+        Files.writeString(recoveryDir.resolve("unrelated.txt"), "keep");
+
         recovery.forgetSnapshot();
         recovery.close();
 
-        assertEquals(1, snapshotFiles().size(),
-                "forgetSnapshot must delete every owned snapshot and leave other files alone");
-        assertEquals("unrelated.txt", snapshotFiles().get(0).toString());
+        assertFalse(recovery.hasRecoverySnapshot());
+        assertTrue(Files.isRegularFile(other), "another service's snapshot must survive");
+        assertTrue(Files.isRegularFile(recoveryDir.resolve("unrelated.txt")));
+        assertEquals(2, snapshotFiles().size());
+    }
+
+    @Test
+    @DisplayName("Saving in one window keeps another window's snapshot")
+    void saveInOneWindowKeepsAnotherWindowsSnapshot() throws Exception {
+        WorkspaceService first = new WorkspaceService();
+        first.newWorkspace("First");
+        first.saveAs(dir.resolve("first.fhirworkspace"));
+        first.markDirty();
+        WorkspaceService second = new WorkspaceService();
+        second.newWorkspace("Second");
+        second.saveAs(dir.resolve("second.fhirworkspace"));
+        second.markDirty();
+
+        WorkspaceRecoveryService firstRecovery = recovery(first,
+                WorkspaceRecoveryService.CloseDecision.PROCEED, new AtomicBoolean());
+        WorkspaceRecoveryService secondRecovery = recovery(second,
+                WorkspaceRecoveryService.CloseDecision.PROCEED, new AtomicBoolean());
+        try {
+            firstRecovery.takeSnapshotNow();
+            secondRecovery.takeSnapshotNow();
+            awaitCompletedSnapshot(firstRecovery);
+            awaitCompletedSnapshot(secondRecovery);
+            assertEquals(2, snapshotFiles().size());
+
+            firstRecovery.saveCurrentArchive();
+
+            assertFalse(firstRecovery.hasRecoverySnapshot());
+            assertTrue(secondRecovery.hasRecoverySnapshot(),
+                    "saving in one window must not remove another window's snapshot");
+            assertEquals(1, snapshotFiles().size());
+            assertTrue(secondRecovery.restoreFromLastSnapshot());
+            assertEquals("Second", second.getCurrent().name());
+            assertEquals(List.of(), snapshotFiles());
+        } finally {
+            firstRecovery.close();
+            secondRecovery.close();
+        }
+    }
+
+    @Test
+    @DisplayName("A snapshot queued during a reset survives after the in-flight snapshot is discarded")
+    void snapshotQueuedDuringForgetSurvives() throws Exception {
+        CountDownLatch captureStarted = new CountDownLatch(1);
+        CountDownLatch releaseCapture = new CountDownLatch(1);
+        WorkspaceStateProvider blocking = new WorkspaceStateProvider() {
+            @Override
+            public String providerId() {
+                return "connections";
+            }
+
+            @Override
+            public Object capture() {
+                captureStarted.countDown();
+                try {
+                    releaseCapture.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return Map.of();
+            }
+
+            @Override
+            public void restore(Object snapshot) {
+            }
+        };
+        WorkspaceService workspace = new WorkspaceService(List.of(blocking));
+        workspace.newWorkspace("Race");
+        WorkspaceRecoveryService recovery = recovery(workspace,
+                WorkspaceRecoveryService.CloseDecision.PROCEED, new AtomicBoolean());
+        try {
+            recovery.takeSnapshotNow();
+            assertTrue(captureStarted.await(5, TimeUnit.SECONDS),
+                    "the first snapshot should reach the blocking capture");
+            recovery.forgetSnapshot();
+            recovery.takeSnapshotNow();
+            releaseCapture.countDown();
+            recovery.close();
+
+            assertTrue(recovery.hasRecoverySnapshot(),
+                    "the snapshot queued after forget must survive");
+            assertEquals(1, snapshotFiles().size());
+        } finally {
+            releaseCapture.countDown();
+            recovery.close();
+        }
     }
 
     /** Waits until the queued snapshot has been written and registered. */

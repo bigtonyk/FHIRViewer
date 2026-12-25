@@ -216,7 +216,8 @@ class ResourceHistoryDialogUiTest {
         paged = true;
         ResourceHistoryDialog dialog = showDialog();
         try {
-            awaitFx(() -> dialog.versionList().getItems().size() == 2);
+            awaitFx(() -> dialog.versionList().getItems().size() == 2
+                    && dialog.diffTable().getItems().size() >= 2);
             runOnFxThread(() -> {
                 assertFalse(dialog.loadMoreButton().isDisabled(),
                         "a next link must make Load more available");

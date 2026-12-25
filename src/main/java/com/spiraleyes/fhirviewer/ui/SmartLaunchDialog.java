@@ -873,7 +873,7 @@ public final class SmartLaunchDialog extends Dialog<SmartLaunchDialog.Result> {
             return;
         }
         if (discovered == null || !discovered.isUsable()) {
-            setStatus("Choose Discover first: authorization needs the endpoints discovery learns.");
+            setStatus("Choose Discover first: authorization needs a usable discovery document.");
             return;
         }
         cancelAuthorization();

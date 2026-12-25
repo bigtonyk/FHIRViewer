@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.jar.JarEntry;
+import java.util.stream.Stream;
 import java.util.jar.JarFile;
 
 /**
@@ -67,21 +68,26 @@ public final class PluginJarScanner {
      * result. Files that are not jars are ignored entirely.</p>
      */
     public static List<ScannedJar> scan(Path folder) {
-        List<ScannedJar> results = new ArrayList<>();
         if (folder == null || !Files.isDirectory(folder)) {
-            return results;
+            return List.of();
         }
         try (var entries = Files.list(folder)) {
-            for (Path file : entries.filter(PluginJarScanner::looksLikeJar)
-                    .sorted()
-                    .limit(MAX_JARS)
-                    .toList()) {
-                results.add(inspect(file));
-            }
+            return scanEntries(entries);
         } catch (IOException e) {
             throw new UncheckedIOException("Could not read the plugin folder " + folder, e);
         }
-        return results;
+    }
+
+    /**
+     * Stops reading directory entries at the jar cap before sorting the small set it keeps.
+     * Sorting first would read and hold every jar in a large folder before the cap applies.
+     */
+    static List<ScannedJar> scanEntries(Stream<Path> entries) {
+        return entries.filter(PluginJarScanner::looksLikeJar)
+                .limit(MAX_JARS)
+                .sorted()
+                .map(PluginJarScanner::inspect)
+                .toList();
     }
 
     /**

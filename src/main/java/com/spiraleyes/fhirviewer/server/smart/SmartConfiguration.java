@@ -9,6 +9,8 @@ import java.util.Map;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import com.spiraleyes.fhirviewer.server.TransportSecurity;
+
 /**
  * What a server's {@code /.well-known/smart-configuration} document said, typed.
  *
@@ -141,10 +143,13 @@ public final class SmartConfiguration {
         return unknownFields;
     }
 
-    /** True when the two endpoints a launch needs are present and pass URL validation. */
+    /** True when the launch endpoints are usable and the issuer has no embedded credentials. */
     public boolean isUsable() {
-        return usableEndpoint(authorizationEndpoint) && usableEndpoint(tokenEndpoint);
+        return !TransportSecurity.hasEmbeddedCredentials(issuer)
+                && usableEndpoint(authorizationEndpoint)
+                && usableEndpoint(tokenEndpoint);
     }
+
     /**
      * What is missing, malformed, or unsafe in this document, in a form a user can read.
      *
@@ -159,8 +164,7 @@ public final class SmartConfiguration {
         List<String> found = new ArrayList<>();
         if (issuer == null || issuer.isBlank()) {
             found.add("The document does not declare an issuer.");
-        } else if (com.spiraleyes.fhirviewer.server.TransportSecurity
-                .hasEmbeddedCredentials(issuer)) {
+        } else if (TransportSecurity.hasEmbeddedCredentials(issuer)) {
             found.add("The issuer must not contain a user name or password.");
         }
         checkEndpoint(found, "authorization_endpoint", authorizationEndpoint, true);
@@ -220,7 +224,7 @@ public final class SmartConfiguration {
             }
             return;
         }
-        if (com.spiraleyes.fhirviewer.server.TransportSecurity.hasEmbeddedCredentials(value)) {
+        if (TransportSecurity.hasEmbeddedCredentials(value)) {
             found.add("The " + field + " must not contain a user name or password.");
             return;
         }
