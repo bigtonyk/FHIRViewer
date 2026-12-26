@@ -111,12 +111,16 @@ public class MainWindow {
     private final FhirService fhirService = new FhirService();
 
     private final ResourceTreeView treeView = new ResourceTreeView();
-    private final DetailsView detailsView = new DetailsView();
-    private final JsonView jsonView = new JsonView();
-    private final XmlView xmlView = new XmlView();
     private final StatusView statusView = new StatusView();
-    private final BundleView bundleView = new BundleView();
-    private final FhirPathView fhirPathView = new FhirPathView();
+    /**
+     * Views of tabs the user is not looking at yet: each is created the first time its tab
+     * is selected or its content is needed, so startup skips controls it does not show.
+     */
+    private DetailsView detailsView;
+    private JsonView jsonView;
+    private XmlView xmlView;
+    private BundleView bundleView;
+    private FhirPathView fhirPathView;
 
     /** Applies edits to the live FHIR model; the UI never touches HAPI FHIR directly. */
     private final ResourceEditorService editorService = new ResourceEditorService();
@@ -339,17 +343,17 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
             @Override
             public DetailsView details() {
-                return detailsView;
+                return MainWindow.this.detailsView();
             }
 
             @Override
             public JsonView json() {
-                return jsonView;
+                return MainWindow.this.jsonView();
             }
 
             @Override
             public XmlView xml() {
-                return xmlView;
+                return MainWindow.this.xmlView();
             }
 
             @Override
@@ -364,12 +368,12 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
             @Override
             public BundleView bundle() {
-                return bundleView;
+                return MainWindow.this.bundleView();
             }
 
             @Override
             public FhirPathView fhirPath() {
-                return fhirPathView;
+                return MainWindow.this.fhirPathView();
             }
 
             @Override
@@ -539,26 +543,29 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     private void buildLayout() {
         treeTab.setContent(treeView);
         treeTab.setClosable(false);
-        bundleTab.setContent(bundleView);
+
         bundleTab.setClosable(false);
         structureTabs.getTabs().addAll(treeTab, bundleTab);
 
         prettyTab.setContent(prettyView);
         prettyTab.setClosable(false);
-        detailsTab.setContent(detailsScrollPane());
+
         detailsTab.setClosable(false);
-        jsonTab.setContent(jsonView);
+
         jsonTab.setClosable(false);
-        xmlTab.setContent(xmlView);
+
         xmlTab.setClosable(false);
-        fhirPathTab.setContent(fhirPathView);
+
         fhirPathTab.setClosable(false);
         documentTabs.getTabs().addAll(prettyTab, detailsTab, jsonTab, xmlTab, fhirPathTab);
         documentTabs.getSelectionModel().select(prettyTab);
         // Hidden tabs are not laid out, so a scroll performed while a tab is hidden
         // would be lost; sync the views again whenever a tab is selected.
         documentTabs.getSelectionModel().selectedItemProperty().addListener(
-                (observable, previous, selected) -> resyncDocumentViews());
+                (observable, previous, selected) -> {
+                    ensureTabContent(selected);
+                    resyncDocumentViews();
+                });
 
         SplitPane splitPane = new SplitPane(structureTabs, documentTabs);
         splitPane.setDividerPositions(0.38);
@@ -571,6 +578,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                 (observable, previous, selected) -> {
                     if (selected == treeTab && documentSession.showingEntry()) {
                         documentSession.displayBundleEntry(null);
+                    } else if (selected == bundleTab) {
+                        ensureTabContent(bundleTab);
                     }
                 });
 
@@ -582,12 +591,30 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         root.setBottom(statusView);
     }
 
+    /** Gives a tab its content the first time it is selected. */
+    private void ensureTabContent(Tab tab) {
+        if (tab == null || tab.getContent() != null) {
+            return;
+        }
+        if (tab == bundleTab) {
+            tab.setContent(bundleView());
+        } else if (tab == detailsTab) {
+            tab.setContent(detailsScrollPane());
+        } else if (tab == jsonTab) {
+            tab.setContent(jsonView());
+        } else if (tab == xmlTab) {
+            tab.setContent(xmlView());
+        } else if (tab == fhirPathTab) {
+            tab.setContent(fhirPathView());
+        }
+    }
+
     /**
      * The Details tab content: the details card in a scroll pane that stretches the
      * card to the width of the tab (values wrap, long ones are still scrollable).
      */
     private ScrollPane detailsScrollPane() {
-        ScrollPane scrollPane = new ScrollPane(detailsView);
+        ScrollPane scrollPane = new ScrollPane(detailsView());
         scrollPane.setFitToWidth(true);
         scrollPane.setVbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
         scrollPane.setHbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
@@ -681,21 +708,61 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     }
 
     private void wireInteractions() {
-        detailsView.setOnValueEdited(documentSession::applyValueEdit);
-        detailsView.setOnElementAdded(documentSession::addElementToSelection);
-        detailsView.setOnChildAddRequested(documentSession::addChildToSelection);
-        detailsView.setOnElementDeleted(node -> documentSession.deleteNode(node, true));
-        jsonView.setOnApplyRequested(documentSession::applyJsonSource);
-        xmlView.setOnApplyRequested(documentSession::applyXmlSource);
-        fhirPathView.setExpressionEvaluator(
-                expression -> fhirService.evaluateFHIRPath(documentSession.currentTarget(), expression));
         treeView.setOnNodeSelected(documentSession::select);
         treeView.setOnReferenceActivated(documentSession::navigateToReference);
-        bundleView.setOnEntrySelected(documentSession::displayBundleEntry);
         // Selecting a validation message highlights the element it refers to.
         statusView.setOnIssueSelected(this::locateIssueInTree);
         // Selecting a server refusal issue highlights the element it names.
         statusView.setOnWriteIssueSelected(documentSession::locateWriteIssue);
+    }
+
+    /**
+     * The hidden tab views, created on first use and wired to the document once. Their
+     * controls are not needed to show the first screen, so building them at startup only
+     * delayed the window without changing what the user sees.
+     */
+    private DetailsView detailsView() {
+        if (detailsView == null) {
+            detailsView = new DetailsView();
+            detailsView.setOnValueEdited(documentSession::applyValueEdit);
+            detailsView.setOnElementAdded(documentSession::addElementToSelection);
+            detailsView.setOnChildAddRequested(documentSession::addChildToSelection);
+            detailsView.setOnElementDeleted(node -> documentSession.deleteNode(node, true));
+        }
+        return detailsView;
+    }
+
+    private JsonView jsonView() {
+        if (jsonView == null) {
+            jsonView = new JsonView();
+            jsonView.setOnApplyRequested(documentSession::applyJsonSource);
+        }
+        return jsonView;
+    }
+
+    private XmlView xmlView() {
+        if (xmlView == null) {
+            xmlView = new XmlView();
+            xmlView.setOnApplyRequested(documentSession::applyXmlSource);
+        }
+        return xmlView;
+    }
+
+    private BundleView bundleView() {
+        if (bundleView == null) {
+            bundleView = new BundleView();
+            bundleView.setOnEntrySelected(documentSession::displayBundleEntry);
+        }
+        return bundleView;
+    }
+
+    private FhirPathView fhirPathView() {
+        if (fhirPathView == null) {
+            fhirPathView = new FhirPathView();
+            fhirPathView.setExpressionEvaluator(
+                    expression -> fhirService.evaluateFHIRPath(documentSession.currentTarget(), expression));
+        }
+        return fhirPathView;
     }
 
     /**
@@ -708,8 +775,12 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
             return;
         }
         prettyView.scrollToElement(documentSession.selected());
-        jsonView.scrollToElement(documentSession.selected());
-        xmlView.scrollToElement(documentSession.selected());
+        if (jsonView != null) {
+            jsonView.scrollToElement(documentSession.selected());
+        }
+        if (xmlView != null) {
+            xmlView.scrollToElement(documentSession.selected());
+        }
     }
 
     /** Builds one menu item per available theme. */
@@ -1152,12 +1223,12 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
     /** The expressions the FHIRPath tab holds, for a workspace to record. */
     private List<String> captureFhirPath() {
-        return fhirPathView.expressions();
+        return fhirPathView().expressions();
     }
 
     /** Puts a workspace's expressions back into the FHIRPath tab. */
     private void applyFhirPath(List<String> expressions, String contextRef) {
-        fhirPathView.restoreExpressions(expressions);
+        fhirPathView().restoreExpressions(expressions);
     }
 
     /** The title of the selected tab, or {@code null} when the pane has none. */
