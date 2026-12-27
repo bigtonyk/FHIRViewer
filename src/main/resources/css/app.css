@@ -140,6 +140,11 @@
     -fx-padding: 2 10 2 10;
 }
 
+/* Match counter of the find bar in the Pretty, JSON and XML views. */
+.find-count {
+    -fx-text-fill: -text-muted;
+}
+
 /* "Apply Changes" in a code toolbar: emphasised, but compact enough for a toolbar. */
 .code-toolbar > .button-primary {
     -fx-padding: 4 12 4 12;

@@ -83,6 +83,9 @@ them. They are conveniences for running a tree that has already been built:
   - extensions labelled with their canonical URL
   - references rendered as `Patient/123` (with the display name when present)
   - contained resources and Bundle entry resources as nested resources
+- **Find in the document views:** the Pretty, JSON and XML tabs each have a find bar
+  (`Ctrl+F`). It shows the match count (for example `2 of 5`), steps through matches with
+  *Next* and *Previous*, and selects the matching node in the resource tree.
 - **Details panel** for the selected element: element name, full path, datatype,
   cardinality (for example `0..*`), kind, value and the specification definition.
   The value row doubles as the editor: type a new value and press *Apply* (or `Enter`).
@@ -324,8 +327,7 @@ Nothing outside `docs/` is required to build, test or run the application.
 
 ## Roadmap (from the plan's future enhancements)
 
-Search within a resource, StructureDefinition browsing, terminology lookup and
-multiple FHIR versions.
+StructureDefinition browsing, terminology lookup and multiple FHIR versions.
 
 ## License
 

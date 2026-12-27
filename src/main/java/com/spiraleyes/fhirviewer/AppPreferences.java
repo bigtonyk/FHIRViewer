@@ -16,6 +16,7 @@ public final class AppPreferences {
     public static final String PREFERENCES_NODE = "com/spiraleyes/fhirviewer/app";
 
     private static final String KEY_ALLOW_MULTIPLE_WINDOWS = "allowMultipleWindows";
+    private static final String KEY_THEME = "theme";
 
     private final Preferences prefs;
 
@@ -44,6 +45,28 @@ public final class AppPreferences {
     /** Sets whether new starts open a new window. */
     public void setAllowMultipleWindows(boolean allow) {
         prefs.putBoolean(KEY_ALLOW_MULTIPLE_WINDOWS, allow);
+        flushQuietly();
+    }
+
+    /**
+     * The theme chosen last time, as its {@code ThemeManager.Theme} constant name, or
+     * {@code null} when no theme was saved. An unreadable store means {@code null}.
+     */
+    public String theme() {
+        try {
+            return prefs.get(KEY_THEME, null);
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    /** Saves the chosen theme constant name, for example {@code DRACULA}. */
+    public void setTheme(String themeName) {
+        prefs.put(KEY_THEME, themeName);
+        flushQuietly();
+    }
+
+    private void flushQuietly() {
         try {
             prefs.flush();
         } catch (BackingStoreException ignored) {

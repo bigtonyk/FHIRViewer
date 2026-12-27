@@ -1,5 +1,6 @@
 package com.spiraleyes.fhirviewer.ui;
 
+import java.util.List;
 import java.util.function.Consumer;
 
 import javafx.application.Platform;
@@ -33,6 +34,25 @@ public class XmlView extends VBox implements ElementNavigationTarget {
     private final Label editMark = new Label("Unapplied edits");
     private final ScrollPane scrollPane = new ScrollPane();
     private final BooleanProperty edited = new SimpleBooleanProperty(false);
+    private final FindBar findBar = new FindBar(new FindBar.Listener() {
+        @Override
+        public void queryChanged(String query) {
+            find(query);
+        }
+
+        @Override
+        public void next() {
+            nextMatch();
+        }
+
+        @Override
+        public void previous() {
+            previousMatch();
+        }
+    });
+    private final TextMatcher matcher = new TextMatcher();
+    /** Called with candidate tree paths for the current match. */
+    private Consumer<List<String>> onSelectPath = paths -> { };
 
     /** The text last shown from the resource; the editor differs from it while editing. */
     private String shownText = "";
@@ -65,7 +85,10 @@ public class XmlView extends VBox implements ElementNavigationTarget {
         editMark.setTooltip(new Tooltip(
                 "The text differs from the resource. Apply Changes to keep it, or discard it."));
         showEditMark(false);
-        area.textProperty().addListener((observable, previous, text) -> updateEditedState());
+        area.textProperty().addListener((observable, previous, text) -> {
+            updateEditedState();
+            refreshFind();
+        });
 
         applyButton.getStyleClass().add("button-primary");
         applyButton.setTooltip(new Tooltip(
@@ -77,10 +100,13 @@ public class XmlView extends VBox implements ElementNavigationTarget {
             if (event.isShortcutDown() && event.getCode() == KeyCode.ENTER) {
                 applyHandler.accept(area.getText());
                 event.consume();
+            } else if (event.isShortcutDown() && event.getCode() == KeyCode.F) {
+                findBar.focusQuery();
+                event.consume();
             }
         });
 
-        HBox toolbar = new HBox(editMark, applyButton);
+        HBox toolbar = new HBox(editMark, applyButton, findBar);
         toolbar.getStyleClass().add("code-toolbar");
 
         getChildren().addAll(toolbar, scrollPane);
@@ -126,6 +152,72 @@ public class XmlView extends VBox implements ElementNavigationTarget {
     /** Installs the handler that applies the edited text to the current resource. */
     public void setOnApplyRequested(Consumer<String> handler) {
         this.applyHandler = handler == null ? text -> { } : handler;
+    }
+
+    /** Installs the handler that selects the tree node for the current find match. */
+    public void setOnSelectPath(Consumer<List<String>> handler) {
+        this.onSelectPath = handler == null ? paths -> { } : handler;
+    }
+
+    /** The find controls of this view. */
+    FindBar findBar() {
+        return findBar;
+    }
+
+    /** Runs a find over the editor text and shows the first match. */
+    void find(String query) {
+        int count = matcher.update(area.getText(), query);
+        if (count == 0) {
+            findBar.showCount(0, 0);
+            return;
+        }
+        showCurrentMatch();
+    }
+
+    /** Moves to the next match, wrapping around at the end. */
+    void nextMatch() {
+        if (matcher.next()) {
+            showCurrentMatch();
+        }
+    }
+
+    /** Moves to the previous match, wrapping around at the start. */
+    void previousMatch() {
+        if (matcher.previous()) {
+            showCurrentMatch();
+        }
+    }
+
+    /** Re-runs the current query after the editor text changed. */
+    private void refreshFind() {
+        String query = findBar.queryField().getText();
+        if (query != null && !query.isEmpty()) {
+            find(query);
+        }
+    }
+
+    /** Selects the current match in the text and selects its tree node. */
+    private void showCurrentMatch() {
+        findBar.showCount(matcher.current(), matcher.count());
+        String text = area.getText();
+        int start = matcher.currentOffset();
+        int end = Math.min(start + matcher.query().length(), text.length());
+        area.selectRange(start, end);
+        Platform.runLater(() -> {
+            area.setScrollTop(area.getScrollTop() + 1);
+            area.setScrollTop(area.getScrollTop() - 1);
+        });
+        onSelectPath.accept(TextPathIndex.xmlCandidatesAt(text, start));
+    }
+
+    /** Start of the current text selection; used by tests. */
+    int selectionStart() {
+        return area.getSelection().getStart();
+    }
+
+    /** End of the current text selection; used by tests. */
+    int selectionEnd() {
+        return area.getSelection().getEnd();
     }
 
     /** Clears the view. */

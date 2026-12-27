@@ -292,7 +292,7 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
     private final TextField treeSearchField = new TextField();
     private final MenuButton themeMenu = new MenuButton("Theme");
-    private final ThemeManager themeManager = new ThemeManager();
+    private final ThemeManager themeManager;
 
     private final Button saveButton = new Button("Save");
     private final Button undoButton = new Button("Undo");
@@ -356,6 +356,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
     public MainWindow(Stage stage, HostServices hostServices) {
         this.stage = stage;
+        this.themeManager = new ThemeManager(
+                ThemeManager.Theme.fromName(appPreferences.theme()));
         this.aboutDialog = new AboutDialog(stage, hostServices, themeManager,
                 fhirService.fhirVersion(), this::setStatus);
         this.coordinator = new ServerResourceCoordinator(serverService, fhirService::validate);
@@ -465,6 +467,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                 sourceEditorService, themeManager, documentViews, this::setStatus,
                 this::showFailure, this::updateWindowTitle, this::updateEditActions,
                 this::refreshProfileChoices, this::setBusy, this::rememberRecentFile);
+        // A find match selects its tree node without re-rendering the view it was found in.
+        prettyView.setOnSelectElement(documentSession::selectElementFromFind);
         this.serverResourceActions = new ServerResourceActions(stage, coordinator, serverService,
                 serverManager, themeManager, this::setStatus, documentSession);
         this.compareActions = new CompareActions(stage, fhirService, serverService, serverManager,
@@ -590,7 +594,11 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         bundleTab.setClosable(false);
         structureTabs.getTabs().addAll(treeTab, bundleTab);
 
-        prettyTab.setContent(prettyView);
+        HBox prettyFindBar = new HBox(prettyView.findBar());
+        prettyFindBar.getStyleClass().add("code-toolbar");
+        VBox prettyTabContent = new VBox(prettyFindBar, prettyView);
+        VBox.setVgrow(prettyView, Priority.ALWAYS);
+        prettyTab.setContent(prettyTabContent);
         prettyTab.setClosable(false);
 
         detailsTab.setClosable(false);
@@ -718,6 +726,7 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         themeMenu.getStyleClass().add("button-ghost");
         themeMenu.setTooltip(new Tooltip("Pick one of the available application themes."));
         themeMenu.setMinWidth(Region.USE_PREF_SIZE);
+        themeMenu.setText("Theme: " + themeManager.current().getDisplayName());
         themeMenu.getItems().setAll(themeMenuItems());
 
         HBox header = new HBox(14, logo, appTitle, leftActions, profileChoice, treeSearchField, themeMenu);
@@ -789,6 +798,7 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         if (jsonView == null) {
             jsonView = new JsonView();
             jsonView.setOnApplyRequested(documentSession::applyJsonSource);
+            jsonView.setOnSelectPath(documentSession::selectPathFromFind);
             jsonView.editedProperty().addListener((observable, wasEdited, edited) ->
                     jsonTab.setText(edited ? "JSON *" : "JSON"));
         }
@@ -799,6 +809,7 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         if (xmlView == null) {
             xmlView = new XmlView();
             xmlView.setOnApplyRequested(documentSession::applyXmlSource);
+            xmlView.setOnSelectPath(documentSession::selectPathFromFind);
             xmlView.editedProperty().addListener((observable, wasEdited, edited) ->
                     xmlTab.setText(edited ? "XML *" : "XML"));
         }
@@ -851,12 +862,23 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         return items;
     }
 
+    /**
+     * Applies the saved theme to the window scene. Main calls this once at startup,
+     * before the first frame of the built window is laid out.
+     */
+    public void applyStartupTheme() {
+        if (stage.getScene() != null) {
+            themeManager.apply(stage.getScene(), themeManager.current());
+        }
+    }
+
     /** Applies the given theme and reports the change in the status bar. */
     private void applyTheme(ThemeManager.Theme theme) {
         if (stage.getScene() == null) {
             return;
         }
         themeManager.apply(stage.getScene(), theme);
+        appPreferences.setTheme(theme.name());
         themeMenu.setText("Theme: " + theme.getDisplayName());
         setStatus("Theme switched to " + theme.getDisplayName() + ".");
     }

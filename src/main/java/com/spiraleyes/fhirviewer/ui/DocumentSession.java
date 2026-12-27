@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
@@ -443,17 +444,113 @@ final class DocumentSession implements DocumentPort {
         return all;
     }
 
+    /**
+     * True while find selects a tree node. The tree selection and the Details panel follow
+     * the match, but the Pretty, JSON and XML views stay where they are, so the match
+     * highlight is not replaced by the usual tree-selection jump.
+     */
+    private boolean selectingFromFind;
+
     /** Records the element selected in the tree and renders its detail. */
     void select(ResourceNode node) {
         selected = node;
         views.details().show(node);
         editActions.run();
+        if (selectingFromFind) {
+            return;
+        }
         if (node != null && displayed != null) {
             views.pretty().show(fhirService.buildPrettyView(displayed, node));
             views.pretty().scrollToElement(node);
         }
         views.json().scrollToElement(node);
         views.xml().scrollToElement(node);
+    }
+
+    /**
+     * Selects the tree node for a find match in JSON or XML.
+     *
+     * <p>The first candidate path that exists in the tree wins. When the match is in a
+     * field the tree does not show (for example {@code resourceType}), the closest parent
+     * element is selected instead.</p>
+     */
+    boolean selectPathFromFind(java.util.List<String> candidates) {
+        if (candidates == null) {
+            return false;
+        }
+        // Try every candidate exactly first, so an indexed XML candidate that is not in
+        // the tree cannot win by falling back to a parent before the plain candidate is tried.
+        for (String candidate : candidates) {
+            if (selectPathQuietly(candidate)) {
+                return true;
+            }
+        }
+        for (String candidate : candidates) {
+            String path = parentPath(candidate);
+            while (path != null) {
+                if (selectPathQuietly(path)) {
+                    return true;
+                }
+                path = parentPath(path);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Selects the tree node for a Pretty View match: the occurrence-th node whose element
+     * name matches, in tree order. Repeating elements map to their indexed nodes.
+     */
+    boolean selectElementFromFind(String elementName, int occurrence) {
+        if (elementName == null || elementName.isBlank()) {
+            return false;
+        }
+        List<String> indexed = new ArrayList<>();
+        List<String> plain = new ArrayList<>();
+        for (String path : views.tree().paths()) {
+            String last = lastSegment(path);
+            int bracket = last.indexOf('[');
+            String base = bracket >= 0 ? last.substring(0, bracket) : last;
+            if (!base.equals(elementName)) {
+                continue;
+            }
+            if (bracket >= 0) {
+                indexed.add(path);
+            } else {
+                plain.add(path);
+            }
+        }
+        List<String> pool = indexed.isEmpty() ? plain : indexed;
+        if (pool.isEmpty()) {
+            return false;
+        }
+        int index = Math.max(0, Math.min(occurrence, pool.size() - 1));
+        return selectPathQuietly(pool.get(index));
+    }
+
+    private boolean selectPathQuietly(String path) {
+        if (path == null || path.isBlank()) {
+            return false;
+        }
+        selectingFromFind = true;
+        try {
+            return views.tree().selectPath(path);
+        } finally {
+            selectingFromFind = false;
+        }
+    }
+
+    private static String parentPath(String path) {
+        if (path == null) {
+            return null;
+        }
+        int dot = path.lastIndexOf('.');
+        return dot < 0 ? null : path.substring(0, dot);
+    }
+
+    private static String lastSegment(String path) {
+        int dot = path.lastIndexOf('.');
+        return dot < 0 ? path : path.substring(dot + 1);
     }
 
     // ------------------------------------------------------------------

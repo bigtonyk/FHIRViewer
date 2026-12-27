@@ -71,7 +71,8 @@ public class Main extends Application {
     public void start(Stage stage) {
         // Show the window at once with a small loading view. The real content needs several
         // seconds to build and style, so build it after the first frame has been drawn.
-        Scene scene = new Scene(loadingRoot(), INITIAL_WIDTH, INITIAL_HEIGHT);
+        ThemeManager.Theme startupTheme = ThemeManager.Theme.fromName(new AppPreferences().theme());
+        Scene scene = new Scene(loadingRoot(startupTheme), INITIAL_WIDTH, INITIAL_HEIGHT);
         stage.setTitle("FHIR Resource Viewer");
         applyWindowIcon(stage);
         stage.setScene(scene);
@@ -101,15 +102,20 @@ public class Main extends Application {
         firstFrame.start();
     }
 
-    /** A cheap view that can be shown before the main window content exists. */
-    private static Parent loadingRoot() {
+    /**
+     * A cheap view that can be shown before the main window content exists. It uses the
+     * colours of the saved theme inline, so the loading window already matches the theme
+     * and a dark theme does not flash light at startup.
+     */
+    static Parent loadingRoot(ThemeManager.Theme theme) {
         Label title = new Label("FHIR Viewer");
-        title.setStyle("-fx-font-size: 22px; -fx-font-weight: bold; -fx-text-fill: #1f2328;");
+        title.setStyle("-fx-font-size: 22px; -fx-font-weight: bold; -fx-text-fill: "
+                + theme.getTextColor() + ";");
         Label loading = new Label("Loading...");
-        loading.setStyle("-fx-font-size: 14px; -fx-text-fill: #57606a;");
+        loading.setStyle("-fx-font-size: 14px; -fx-text-fill: " + theme.getMutedTextColor() + ";");
         VBox root = new VBox(10, title, loading);
         root.setAlignment(Pos.CENTER);
-        root.setStyle("-fx-background-color: #f6f8fa;");
+        root.setStyle("-fx-background-color: " + theme.getBackgroundColor() + ";");
         return root;
     }
 
@@ -123,7 +129,7 @@ public class Main extends Application {
 
         scene.setRoot(mainWindow.getRoot());
         long stylingStart = System.nanoTime();
-        new ThemeManager().apply(scene, ThemeManager.Theme.PRIMER_LIGHT);
+        mainWindow.applyStartupTheme();
         scene.getRoot().applyCss();
         long stylingMillis = millisSince(stylingStart);
         long layoutStart = System.nanoTime();

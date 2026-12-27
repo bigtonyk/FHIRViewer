@@ -1,7 +1,10 @@
 package com.spiraleyes.fhirviewer.ui;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.BiConsumer;
 
 import javafx.application.Platform;
 import javafx.geometry.Bounds;
@@ -10,6 +13,8 @@ import javafx.scene.Parent;
 import javafx.scene.control.Label;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.layout.ColumnConstraints;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
@@ -39,8 +44,36 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
 
     /** Node property key under which a label remembers the element it was built from. */
     private static final Object ELEMENT_NAME_KEY = new Object();
+    /** Node property key holding the label's occurrence among labels of the same element. */
+    private static final Object ELEMENT_OCCURRENCE_KEY = new Object();
 
     private final VBox content = new VBox(12);
+    private final FindBar findBar = new FindBar(new FindBar.Listener() {
+        @Override
+        public void queryChanged(String query) {
+            find(query);
+        }
+
+        @Override
+        public void next() {
+            nextMatch();
+        }
+
+        @Override
+        public void previous() {
+            previousMatch();
+        }
+    });
+    /** Labels of the document in the order they were rendered, by element occurrence. */
+    private final Map<String, Integer> elementOccurrences = new HashMap<>();
+    private final List<LabelMatch> matches = new ArrayList<>();
+    private int matchIndex = -1;
+    private String lastQuery = "";
+    private BiConsumer<String, Integer> elementSelection = (elementName, occurrence) -> { };
+
+    /** One occurrence of the query in a rendered label. */
+    private record LabelMatch(Label label, int start) {
+    }
 
     /** The label highlighted by the last tree selection, if any. */
     private Label highlighted;
@@ -61,6 +94,12 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
         setHbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
         setMaxSize(Double.MAX_VALUE, Double.MAX_VALUE);  // Allow the ScrollPane to grow
         getStyleClass().add("pretty-view");
+        addEventFilter(KeyEvent.KEY_PRESSED, event -> {
+            if (event.isShortcutDown() && event.getCode() == KeyCode.F) {
+                findBar.focusQuery();
+                event.consume();
+            }
+        });
         showNothing();
     }
 
@@ -68,6 +107,8 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
     public void show(PrettyDocument document) {
         // The previous highlight belongs to the document that was replaced.
         clearHighlight();
+        elementOccurrences.clear();
+        resetFind();
         long generation = ++renderGeneration;
         rendering = false;
         renderedSections = 0;
@@ -135,7 +176,9 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
         renderGeneration++;
         rendering = false;
         renderedSections = 0;
+        elementOccurrences.clear();
         clearHighlight();
+        resetFind();
         Label empty = new Label(EMPTY_MESSAGE);
         empty.getStyleClass().add("pretty-empty");
         content.getChildren().setAll(empty);
@@ -155,7 +198,7 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
                         ? ""
                         : " — " + document.resourceId()));
         title.getStyleClass().add("pretty-header-title");
-        tagWithElement(title, document.resourceType());
+        tagWithElement(title, document.resourceType(), nextOccurrence(document.resourceType()));
         header.getChildren().add(title);
 
         if (!document.headerRows().isEmpty()) {
@@ -171,7 +214,7 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
         if (!block.title().isEmpty()) {
             Label heading = new Label(block.title());
             heading.getStyleClass().add("pretty-section-title");
-            tagWithElement(heading, block.elementName());
+            tagWithElement(heading, block.elementName(), nextOccurrence(block.elementName()));
             section.getChildren().add(heading);
         }
         if (!block.rows().isEmpty()) {
@@ -199,15 +242,15 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
         for (PrettyRow entry : rows) {
             if (entry.label().isEmpty()) {
                 Label value = valueLabel(entry.value());
-                tagWithElement(value, entry.elementName());
+                tagRow(null, value, entry.elementName());
                 grid.add(value, 0, row, 2, 1);
             } else {
                 Label label = new Label(entry.label());
                 label.getStyleClass().add("pretty-row-label");
-                tagWithElement(label, entry.elementName());
-                grid.add(label, 0, row);
                 Label value = valueLabel(entry.value());
-                tagWithElement(value, entry.elementName());
+                // Both labels of a row carry the same occurrence: the row is one element.
+                tagRow(label, value, entry.elementName());
+                grid.add(label, 0, row);
                 grid.add(value, 1, row);
             }
             row++;
@@ -223,10 +266,29 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
     }
 
     /** Remembers which FHIR element a rendered label belongs to. */
-    private static void tagWithElement(Label label, String elementName) {
-        if (elementName != null && !elementName.isBlank()) {
+    private static void tagWithElement(Label label, String elementName, int occurrence) {
+        if (label != null && elementName != null && !elementName.isBlank()) {
             label.getProperties().put(ELEMENT_NAME_KEY, elementName);
+            label.getProperties().put(ELEMENT_OCCURRENCE_KEY, occurrence);
         }
+    }
+
+    /** Tags the label and value of one row with the same element occurrence. */
+    private void tagRow(Label label, Label value, String elementName) {
+        if (elementName == null || elementName.isBlank()) {
+            return;
+        }
+        int occurrence = nextOccurrence(elementName);
+        tagWithElement(label, elementName, occurrence);
+        tagWithElement(value, elementName, occurrence);
+    }
+
+    /** The next occurrence number of an element name in document order, from zero. */
+    private int nextOccurrence(String elementName) {
+        if (elementName == null || elementName.isBlank()) {
+            return 0;
+        }
+        return elementOccurrences.merge(elementName, 1, Integer::sum) - 1;
     }
 
     @Override
@@ -361,6 +423,111 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
         }
         double offset = Math.max(0, bounds.getMinY() - 8);
         setVvalue(Math.min(1, offset / scrollable));
+    }
+
+    // ------------------------------------------------------------------
+    // Find in Pretty
+    // ------------------------------------------------------------------
+
+    /** The find controls of this view. */
+    FindBar findBar() {
+        return findBar;
+    }
+
+    /** Installs the handler that selects the tree node for the current match. */
+    void setOnSelectElement(BiConsumer<String, Integer> handler) {
+        this.elementSelection = handler == null ? (elementName, occurrence) -> { } : handler;
+    }
+
+    /** The text of the label highlighted by the current match, or {@code null}. */
+    String highlightedText() {
+        return highlighted == null ? null : highlighted.getText();
+    }
+
+    /** Runs a find over the rendered labels and highlights the first match. */
+    void find(String query) {
+        lastQuery = query == null ? "" : query;
+        matches.clear();
+        matchIndex = -1;
+        if (!lastQuery.isEmpty()) {
+            for (Label label : labels()) {
+                String text = label.getText();
+                if (text == null || text.isEmpty()) {
+                    continue;
+                }
+                int from = 0;
+                while (from <= text.length() - lastQuery.length()) {
+                    int found = indexOfIgnoreCase(text, lastQuery, from);
+                    if (found < 0) {
+                        break;
+                    }
+                    matches.add(new LabelMatch(label, found));
+                    from = found + lastQuery.length();
+                }
+            }
+        }
+        if (matches.isEmpty()) {
+            findBar.showCount(0, 0);
+            clearHighlight();
+            return;
+        }
+        matchIndex = 0;
+        showMatch();
+    }
+
+    /** Moves to the next match, wrapping around at the end. */
+    void nextMatch() {
+        if (matches.isEmpty()) {
+            return;
+        }
+        matchIndex = (matchIndex + 1) % matches.size();
+        showMatch();
+    }
+
+    /** Moves to the previous match, wrapping around at the start. */
+    void previousMatch() {
+        if (matches.isEmpty()) {
+            return;
+        }
+        matchIndex = (matchIndex - 1 + matches.size()) % matches.size();
+        showMatch();
+    }
+
+    /** Highlights the current match, scrolls to it and selects its tree node. */
+    private void showMatch() {
+        findBar.showCount(matchIndex + 1, matches.size());
+        Label label = matches.get(matchIndex).label();
+        highlight(label);
+        if (isVisible() && getWidth() > 0) {
+            scrollToShow(label);
+        }
+        String elementName = (String) label.getProperties().get(ELEMENT_NAME_KEY);
+        Object occurrence = label.getProperties().get(ELEMENT_OCCURRENCE_KEY);
+        if (elementName != null && occurrence instanceof Integer index) {
+            elementSelection.accept(elementName, index);
+        }
+    }
+
+    /** Clears the matches and the query, for a new document or an empty view. */
+    private void resetFind() {
+        matches.clear();
+        matchIndex = -1;
+        lastQuery = "";
+        if (!findBar.queryField().getText().isEmpty()) {
+            // Clearing the field runs find("") through the listener and clears the count.
+            findBar.queryField().clear();
+        } else {
+            findBar.showCount(0, 0);
+        }
+    }
+
+    private static int indexOfIgnoreCase(String text, String query, int from) {
+        for (int position = from; position + query.length() <= text.length(); position++) {
+            if (text.regionMatches(true, position, query, 0, query.length())) {
+                return position;
+            }
+        }
+        return -1;
     }
 
     /** The element a label was rendered from, or its text in model spelling. */

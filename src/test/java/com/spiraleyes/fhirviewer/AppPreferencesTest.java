@@ -1,6 +1,8 @@
 package com.spiraleyes.fhirviewer;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.UUID;
@@ -40,5 +42,18 @@ class AppPreferencesTest {
 
         preferences.setAllowMultipleWindows(false);
         assertFalse(new AppPreferences(node).allowMultipleWindows());
+    }
+
+    @Test
+    void themeIsUnsetByDefault() {
+        assertNull(new AppPreferences(node).theme(),
+                "no saved theme must fall back to the default theme");
+    }
+
+    @Test
+    void themePersistsAcrossReads() {
+        new AppPreferences(node).setTheme("DRACULA");
+        assertEquals("DRACULA", new AppPreferences(node).theme(),
+                "the next start must see the saved theme");
     }
 }
