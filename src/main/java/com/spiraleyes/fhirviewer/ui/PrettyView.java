@@ -34,6 +34,9 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
     /** Style class of the label the resource tree selection jumped to. */
     private static final String HIGHLIGHT_CLASS = "pretty-highlight";
 
+    /** Above this many top-level sections the document is added in batches. */
+    private static final int SECTION_BATCH = 20;
+
     /** Node property key under which a label remembers the element it was built from. */
     private static final Object ELEMENT_NAME_KEY = new Object();
 
@@ -41,6 +44,12 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
 
     /** The label highlighted by the last tree selection, if any. */
     private Label highlighted;
+    /** Incremented for each show so a pending batch of an old document stops. */
+    private long renderGeneration;
+    /** True while a large document is still adding sections in batches. */
+    private boolean rendering;
+    /** How many top-level sections are already in the content. */
+    private int renderedSections;
 
     public PrettyView() {
         content.getStyleClass().add("pretty-content");
@@ -55,33 +64,77 @@ public class PrettyView extends ScrollPane implements ElementNavigationTarget {
         showNothing();
     }
 
-    /** Renders the supplied document. */
+    /** Renders the supplied document. Large documents are added in batches. */
     public void show(PrettyDocument document) {
         // The previous highlight belongs to the document that was replaced.
         clearHighlight();
+        long generation = ++renderGeneration;
+        rendering = false;
+        renderedSections = 0;
         if (document == null) {
             showNothing();
             return;
         }
-        List<Node> children = new ArrayList<>();
-        children.add(headerNode(document));
+        List<Node> initial = new ArrayList<>();
+        initial.add(headerNode(document));
         if (!document.rows().isEmpty()) {
             // Document level rows: the top level primitive elements of the resource.
             VBox summary = new VBox(4);
             summary.getStyleClass().add("pretty-section");
             summary.getChildren().add(rowGrid(document.rows()));
-            children.add(summary);
+            initial.add(summary);
         }
-        for (PrettyBlock section : document.sections()) {
-            children.add(sectionNode(section, 0));
+        if (document.sections().size() <= SECTION_BATCH) {
+            for (PrettyBlock section : document.sections()) {
+                initial.add(sectionNode(section, 0));
+            }
+            renderedSections = document.sections().size();
+            content.getChildren().setAll(initial);
+            // The old offset belonged to content that is gone; a new document starts at the top.
+            setVvalue(0);
+            return;
         }
-        content.getChildren().setAll(children);
-        // The old offset belonged to content that is gone; a new document starts at the top.
+        content.getChildren().setAll(initial);
         setVvalue(0);
+        rendering = true;
+        renderSections(initial, document, 0, generation);
+    }
+
+    /** Adds a batch of sections per JavaFX pulse, so the window stays responsive. */
+    private void renderSections(List<Node> initial, PrettyDocument document, int from,
+            long generation) {
+        if (generation != renderGeneration) {
+            return;
+        }
+        int end = Math.min(from + SECTION_BATCH, document.sections().size());
+        List<Node> batch = new ArrayList<>(end - from);
+        for (int index = from; index < end; index++) {
+            batch.add(sectionNode(document.sections().get(index), 0));
+        }
+        content.getChildren().addAll(batch);
+        renderedSections += end - from;
+        if (end < document.sections().size()) {
+            Platform.runLater(() -> renderSections(initial, document, end, generation));
+        } else {
+            rendering = false;
+        }
+    }
+
+    /** True when a large document has finished adding its sections. */
+    boolean isRenderingComplete() {
+        return !rendering;
+    }
+
+    /** How many top-level sections are currently rendered; used by tests. */
+    int renderedTopLevelSections() {
+        return renderedSections;
     }
 
     /** Resets the view to its empty state. */
     public void showNothing() {
+        renderGeneration++;
+        rendering = false;
+        renderedSections = 0;
         clearHighlight();
         Label empty = new Label(EMPTY_MESSAGE);
         empty.getStyleClass().add("pretty-empty");

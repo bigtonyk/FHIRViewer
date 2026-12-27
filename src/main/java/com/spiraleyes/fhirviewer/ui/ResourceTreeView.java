@@ -1,9 +1,13 @@
 package com.spiraleyes.fhirviewer.ui;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
 
+import javafx.application.Platform;
 import javafx.scene.control.TreeCell;
 import javafx.scene.control.TreeItem;
 import javafx.scene.control.TreeView;
@@ -19,6 +23,11 @@ import com.spiraleyes.fhirviewer.model.ResourceNode;
  */
 public class ResourceTreeView extends TreeView<ResourceNode> {
 
+    /** Trees up to this many nodes are built in one step; larger ones in batches. */
+    private static final int EAGER_NODE_LIMIT = 1000;
+    /** Tree items added per JavaFX pulse for a large tree. */
+    private static final int NODE_BATCH = 200;
+
     private Consumer<ResourceNode> selectionHandler = node -> { };
     private Consumer<ResourceNode> referenceHandler = node -> { };
     /** The full tree currently loaded, kept so the search filter can rebuild from it. */
@@ -27,6 +36,10 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
     private String filterQuery = "";
     /** The element path marked as the failing element, or {@code null}. */
     private String highlightedPath;
+    /** Incremented for each show so a pending batch of an old tree stops. */
+    private long renderGeneration;
+    /** True while a large tree is still adding items in batches. */
+    private boolean rendering;
 
     public ResourceTreeView() {
         setShowRoot(true);
@@ -68,17 +81,82 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
     public void show(ResourceNode root) {
         rootNode = root;
         highlightedPath = null;
+        long generation = ++renderGeneration;
+        rendering = false;
         if (root == null) {
             setRoot(null);
             return;
         }
         // The search filter is kept: an edit rebuilds the tree and the user should keep
         // looking at the same subset of the resource.
+        if (filterQuery.isEmpty() && countNodes(root) > EAGER_NODE_LIMIT) {
+            TreeItem<ResourceNode> rootItem = new TreeItem<>(root);
+            setRoot(rootItem);
+            rootItem.setExpanded(true);
+            Deque<PendingChildren> queue = new ArrayDeque<>();
+            queue.add(new PendingChildren(rootItem, root.getChildren(), 0));
+            rendering = true;
+            fillInParts(queue, generation);
+            return;
+        }
         TreeItem<ResourceNode> rootItem = toTreeItem(root, filterQuery.isEmpty() ? null : filterQuery);
         setRoot(rootItem);
         rootItem.setExpanded(true);
         if (!filterQuery.isEmpty()) {
             expandMatching(rootItem);
+        }
+    }
+
+    /** Adds tree items in batches per JavaFX pulse, so a large tree does not freeze the window. */
+    private void fillInParts(Deque<PendingChildren> queue, long generation) {
+        if (generation != renderGeneration) {
+            return;
+        }
+        int budget = NODE_BATCH;
+        while (!queue.isEmpty() && budget > 0) {
+            PendingChildren pending = queue.peek();
+            if (pending.next >= pending.children.size()) {
+                queue.poll();
+                continue;
+            }
+            ResourceNode child = pending.children.get(pending.next++);
+            TreeItem<ResourceNode> childItem = new TreeItem<>(child);
+            pending.parent.getChildren().add(childItem);
+            if (!child.getChildren().isEmpty()) {
+                queue.push(new PendingChildren(childItem, child.getChildren(), 0));
+            }
+            budget--;
+        }
+        if (!queue.isEmpty()) {
+            Platform.runLater(() -> fillInParts(queue, generation));
+        } else {
+            rendering = false;
+        }
+    }
+
+    /** True when a large tree has finished adding its items. */
+    boolean isRenderingComplete() {
+        return !rendering;
+    }
+
+    private static int countNodes(ResourceNode node) {
+        int count = 1;
+        for (ResourceNode child : node.getChildren()) {
+            count += countNodes(child);
+        }
+        return count;
+    }
+
+    /** One parent whose children are added batch by batch. */
+    private static final class PendingChildren {
+        private final TreeItem<ResourceNode> parent;
+        private final List<ResourceNode> children;
+        private int next;
+
+        PendingChildren(TreeItem<ResourceNode> parent, List<ResourceNode> children, int next) {
+            this.parent = parent;
+            this.children = children;
+            this.next = next;
         }
     }
 
@@ -92,12 +170,16 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
         if (rootNode == null) {
             return;
         }
-        TreeItem<ResourceNode> rootItem = toTreeItem(rootNode, filterQuery.isEmpty() ? null : filterQuery);
+        renderGeneration++;
+        rendering = false;
+        if (filterQuery.isEmpty()) {
+            show(rootNode);
+            return;
+        }
+        TreeItem<ResourceNode> rootItem = toTreeItem(rootNode, filterQuery);
         setRoot(rootItem);
         rootItem.setExpanded(true);
-        if (!filterQuery.isEmpty()) {
-            expandMatching(rootItem);
-        }
+        expandMatching(rootItem);
     }
 
     /**

@@ -82,6 +82,7 @@ import javafx.scene.input.KeyCombination;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
@@ -108,9 +109,36 @@ public class MainWindow {
      */
     private final AboutDialog aboutDialog;
     private final BorderPane root = new BorderPane();
-    private final FhirService fhirService = new FhirService();
+    /** Startup phase timings, logged once by {@code Main.start}. */
+    private long engineMillis;
+    private long treeMillis;
+    private final FhirService fhirService = timedEngine();
 
-    private final ResourceTreeView treeView = new ResourceTreeView();
+    private final ResourceTreeView treeView = timedTree();
+
+    private FhirService timedEngine() {
+        long start = System.nanoTime();
+        FhirService service = new FhirService();
+        engineMillis = (System.nanoTime() - start) / 1_000_000L;
+        return service;
+    }
+
+    private ResourceTreeView timedTree() {
+        long start = System.nanoTime();
+        ResourceTreeView view = new ResourceTreeView();
+        treeMillis = (System.nanoTime() - start) / 1_000_000L;
+        return view;
+    }
+
+    /** Milliseconds spent creating the FHIR engine at startup. */
+    public long startupEngineMillis() {
+        return engineMillis;
+    }
+
+    /** Milliseconds spent creating the resource tree view at startup. */
+    public long startupTreeMillis() {
+        return treeMillis;
+    }
     private final StatusView statusView = new StatusView();
     /**
      * Views of tabs the user is not looking at yet: each is created the first time its tab
@@ -563,6 +591,11 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         // would be lost; sync the views again whenever a tab is selected.
         documentTabs.getSelectionModel().selectedItemProperty().addListener(
                 (observable, previous, selected) -> {
+                    if (previous != null && selected != previous
+                            && !documentSession.confirmTabSwitch(previous)) {
+                        Platform.runLater(() -> documentTabs.getSelectionModel().select(previous));
+                        return;
+                    }
                     ensureTabContent(selected);
                     resyncDocumentViews();
                 });
@@ -631,6 +664,7 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
         Label appTitle = new Label("FHIR Viewer");
         appTitle.getStyleClass().add("app-title");
+        appTitle.setMinWidth(Region.USE_PREF_SIZE);
 
         treeSearchField.setPromptText("Search resource tree...");
         treeSearchField.getStyleClass().add("search-field");
@@ -654,6 +688,9 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
         HBox leftActions = new HBox(8, openButton, saveButton, undoButton, validateButton);
         leftActions.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+        // Keep the buttons and the title readable: when the header is tight, the search
+        // field gives up width first instead of truncating labels.
+        leftActions.setMinWidth(Region.USE_PREF_SIZE);
 
         profileChoice.getStyleClass().add("button-ghost");
         profileChoice.setTooltip(new Tooltip("Choose the profile to validate against. "
@@ -665,6 +702,7 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
         themeMenu.getStyleClass().add("button-ghost");
         themeMenu.setTooltip(new Tooltip("Pick one of the available application themes."));
+        themeMenu.setMinWidth(Region.USE_PREF_SIZE);
         themeMenu.getItems().setAll(themeMenuItems());
 
         HBox header = new HBox(14, logo, appTitle, leftActions, profileChoice, treeSearchField, themeMenu);
@@ -736,6 +774,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         if (jsonView == null) {
             jsonView = new JsonView();
             jsonView.setOnApplyRequested(documentSession::applyJsonSource);
+            jsonView.editedProperty().addListener((observable, wasEdited, edited) ->
+                    jsonTab.setText(edited ? "JSON *" : "JSON"));
         }
         return jsonView;
     }
@@ -744,6 +784,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         if (xmlView == null) {
             xmlView = new XmlView();
             xmlView.setOnApplyRequested(documentSession::applyXmlSource);
+            xmlView.editedProperty().addListener((observable, wasEdited, edited) ->
+                    xmlTab.setText(edited ? "XML *" : "XML"));
         }
         return xmlView;
     }

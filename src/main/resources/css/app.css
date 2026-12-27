@@ -131,6 +131,15 @@
     -fx-background-color: transparent;
 }
 
+/* Mark in the JSON/XML toolbar when the text differs from the resource. */
+.edit-mark {
+    -fx-text-fill: -warning;
+    -fx-font-weight: bold;
+    -fx-background-color: derive(-warning, 85%);
+    -fx-background-radius: 999;
+    -fx-padding: 2 10 2 10;
+}
+
 /* "Apply Changes" in a code toolbar: emphasised, but compact enough for a toolbar. */
 .code-toolbar > .button-primary {
     -fx-padding: 4 12 4 12;

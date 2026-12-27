@@ -10,10 +10,15 @@ import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
 import com.spiraleyes.fhirviewer.ui.MainWindow;
 import com.spiraleyes.fhirviewer.ui.ThemeManager;
 
+import javafx.animation.AnimationTimer;
 import javafx.application.Application;
 import javafx.application.Platform;
+import javafx.geometry.Pos;
+import javafx.scene.Parent;
 import javafx.scene.Scene;
+import javafx.scene.control.Label;
 import javafx.scene.image.Image;
+import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
 
 /**
@@ -64,19 +69,66 @@ public class Main extends Application {
 
     @Override
     public void start(Stage stage) {
-        // The window opens the previous session's workspace itself: it owns the workspace,
-        // and the service once created here was discarded before the window was built, so
-        // nothing it restored was ever visible.
-        MainWindow mainWindow = new MainWindow(stage, getHostServices());
-
-        Scene scene = new Scene(mainWindow.getRoot(), INITIAL_WIDTH, INITIAL_HEIGHT);
-        new ThemeManager().apply(scene, ThemeManager.Theme.PRIMER_LIGHT);
+        // Show the window at once with a small loading view. The real content needs several
+        // seconds to build and style, so build it after the first frame has been drawn.
+        Scene scene = new Scene(loadingRoot(), INITIAL_WIDTH, INITIAL_HEIGHT);
         stage.setTitle("FHIR Resource Viewer");
         applyWindowIcon(stage);
         stage.setScene(scene);
         stage.setMinWidth(MINIMUM_WIDTH);
         stage.setMinHeight(MINIMUM_HEIGHT);
+        long showStart = System.nanoTime();
         stage.show();
+        long showMillis = millisSince(showStart);
+        LOGGER.info("Window shown in {} ms", millisSince(processStartNanos));
+
+        // Wait for two pulses so the loading window paints before the build blocks the FX thread.
+        AnimationTimer firstFrame = new AnimationTimer() {
+            private int frames;
+
+            @Override
+            public void handle(long now) {
+                if (frames++ == 0) {
+                    LOGGER.info("Window first frame in {} ms", millisSince(processStartNanos));
+                }
+                if (frames < 2) {
+                    return;
+                }
+                stop();
+                Platform.runLater(() -> buildMainWindow(stage, scene, showMillis));
+            }
+        };
+        firstFrame.start();
+    }
+
+    /** A cheap view that can be shown before the main window content exists. */
+    private static Parent loadingRoot() {
+        Label title = new Label("FHIR Viewer");
+        title.setStyle("-fx-font-size: 22px; -fx-font-weight: bold; -fx-text-fill: #1f2328;");
+        Label loading = new Label("Loading...");
+        loading.setStyle("-fx-font-size: 14px; -fx-text-fill: #57606a;");
+        VBox root = new VBox(10, title, loading);
+        root.setAlignment(Pos.CENTER);
+        root.setStyle("-fx-background-color: #f6f8fa;");
+        return root;
+    }
+
+    private void buildMainWindow(Stage stage, Scene scene, long showMillis) {
+        // The window opens the previous session's workspace itself: it owns the workspace,
+        // and the service once created here was discarded before the window was built, so
+        // nothing it restored was ever visible.
+        long buildStart = System.nanoTime();
+        MainWindow mainWindow = new MainWindow(stage, getHostServices());
+        long buildMillis = millisSince(buildStart);
+
+        scene.setRoot(mainWindow.getRoot());
+        long stylingStart = System.nanoTime();
+        new ThemeManager().apply(scene, ThemeManager.Theme.PRIMER_LIGHT);
+        scene.getRoot().applyCss();
+        long stylingMillis = millisSince(stylingStart);
+        long layoutStart = System.nanoTime();
+        scene.getRoot().layout();
+        long layoutMillis = millisSince(layoutStart);
 
         readyWindow = mainWindow;
         readyStage = stage;
@@ -86,9 +138,16 @@ public class Main extends Application {
             Platform.runLater(() -> showForwarded(request));
         }
         LOGGER.info("Window ready in {} ms (listener init {} ms, build {} ms)",
-                (System.nanoTime() - processStartNanos) / 1_000_000L,
+                millisSince(processStartNanos),
                 (initEndNanos - initStartNanos) / 1_000_000L,
-                (System.nanoTime() - initEndNanos) / 1_000_000L);
+                buildMillis + stylingMillis + layoutMillis + showMillis);
+        LOGGER.info("Startup phases: engine {} ms, tree {} ms, styling {} ms, layout {} ms, first show {} ms",
+                mainWindow.startupEngineMillis(), mainWindow.startupTreeMillis(),
+                stylingMillis, layoutMillis, showMillis);
+    }
+
+    private static long millisSince(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000L;
     }
 
     /** Called on the listener thread; hands the request to the window once it exists. */

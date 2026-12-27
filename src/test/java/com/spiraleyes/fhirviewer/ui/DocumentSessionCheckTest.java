@@ -212,6 +212,79 @@ class DocumentSessionCheckTest {
         assertEquals("ok", outcome.get());
     }
 
+    @Test
+    @DisplayName("Unapplied JSON and XML edits show a mark and are kept unless discard is confirmed")
+    void unappliedSourceEditsAreMarkedAndProtected() throws Exception {
+        AtomicReference<String> outcome = new AtomicReference<>();
+
+        runOnFxThread(() -> {
+            Harness harness = new Harness(new AtomicInteger());
+            harness.session.show(harness.fhirService.openSample(FhirService.SAMPLE_PATIENT), null);
+
+            String jsonText = harness.json.getText();
+            assertFalse(jsonText.isBlank(), "the JSON tab must show the sample");
+            assertFalse(harness.json.hasUnappliedEdits(), "fresh text must not be marked");
+            assertFalse(harness.json.isEditMarkShown(), "no mark before an edit");
+            assertFalse(harness.xml.hasUnappliedEdits(), "fresh XML must not be marked");
+
+            harness.json.setEditorText(jsonText + "\n");
+            assertTrue(harness.json.hasUnappliedEdits(), "edited JSON must be marked");
+            assertTrue(harness.json.isEditMarkShown(), "the toolbar must show the unapplied mark");
+            assertFalse(harness.session.isDirty(), "unapplied text is not an applied edit yet");
+
+            String[] asked = new String[1];
+            boolean[] answer = new boolean[1];
+            harness.session.setSourceEditConfirmation(action -> {
+                asked[0] = action;
+                return answer[0];
+            });
+
+            // A cancelled prompt on tab switch keeps the text and the tab.
+            assertFalse(harness.session.confirmTabSwitch(harness.jsonTab));
+            assertEquals("switching tabs", asked[0]);
+            assertTrue(harness.json.hasUnappliedEdits(), "a cancelled prompt must keep the text");
+
+            // A cancelled open keeps the resource and the text.
+            harness.session.openSample(FhirService.SAMPLE_BUNDLE);
+            assertEquals("opening a sample", asked[0]);
+            assertEquals("Patient", harness.session.resource().fhirType(),
+                    "a cancelled open must not replace the resource");
+            assertTrue(harness.json.hasUnappliedEdits(), "a cancelled open must keep the text");
+
+            // A cancelled close keeps the document and the text.
+            harness.session.close();
+            assertTrue(harness.session.loaded() != null, "a cancelled close must keep the document");
+            assertTrue(harness.json.hasUnappliedEdits(), "a cancelled close must keep the text");
+
+            // A confirmed discard on tab switch restores the resource text and drops the mark.
+            answer[0] = true;
+            assertTrue(harness.session.confirmTabSwitch(harness.jsonTab));
+            assertEquals(jsonText, harness.json.getText(),
+                    "discarding must restore the resource text");
+            assertFalse(harness.json.hasUnappliedEdits());
+            assertFalse(harness.json.isEditMarkShown(), "the mark must go when the text matches again");
+
+            // The XML editor gets the same mark and the same protection.
+            String xmlText = harness.xml.getText();
+            harness.xml.setEditorText(xmlText + "\n");
+            assertTrue(harness.xml.hasUnappliedEdits());
+            assertTrue(harness.xml.isEditMarkShown());
+            answer[0] = false;
+            assertFalse(harness.session.confirmTabSwitch(harness.xmlTab));
+            assertTrue(harness.xml.hasUnappliedEdits(), "a cancelled switch must keep the XML text");
+
+            // A confirmed discard on close drops the text and closes the document.
+            answer[0] = true;
+            harness.session.close();
+            assertTrue(harness.session.loaded() == null, "close must finish after the discard");
+            assertFalse(harness.xml.hasUnappliedEdits());
+            assertFalse(harness.xml.isEditMarkShown());
+            outcome.set("ok");
+        });
+
+        assertEquals("ok", outcome.get());
+    }
+
     /** A session over real views and a real sample, with the window's callbacks recorded. */
     private static final class Harness {
 

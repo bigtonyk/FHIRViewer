@@ -24,9 +24,13 @@ public class StatusView extends VBox {
     private final Label statusLabel = new Label(READY_MESSAGE);
     private final ListView<ValidationIssue> issueList = new ListView<>();
     private final TitledPane issuesPane = new TitledPane("Validation messages", issueList);
-    private final ListView<ServerWriteIssue> writeIssueList = new ListView<>();
-    private final TitledPane refusalPane =
-            new TitledPane("Write refused by server", writeIssueList);
+    /**
+     * The server-refusal panel is hidden until a write is refused. It is created on first
+     * use so its ListView and title pane are not skinned and styled during startup.
+     */
+    private ListView<ServerWriteIssue> writeIssueList;
+    private TitledPane refusalPane;
+    private Consumer<ServerWriteIssue> writeIssueHandler = issue -> { };
 
     public StatusView() {
         getStyleClass().add("status-bar");
@@ -40,15 +44,30 @@ public class StatusView extends VBox {
         issuesPane.setExpanded(false);
         issuesPane.setCollapsible(true);
 
+        getChildren().addAll(statusLabel, issuesPane);
+    }
+
+    /** Creates the hidden refusal panel the first time both a write issue and the view need it. */
+    private void ensureRefusalPane() {
+        if (refusalPane != null) {
+            return;
+        }
+        writeIssueList = new ListView<>();
         writeIssueList.setCellFactory(view -> new WriteIssueCell());
         writeIssueList.setPrefHeight(120);
         VBox.setVgrow(writeIssueList, Priority.ALWAYS);
+        writeIssueList.getSelectionModel().selectedItemProperty().addListener(
+                (observable, previous, issue) -> {
+                    if (issue != null) {
+                        writeIssueHandler.accept(issue);
+                    }
+                });
+        refusalPane = new TitledPane("Write refused by server", writeIssueList);
         refusalPane.setExpanded(true);
         refusalPane.setCollapsible(true);
         refusalPane.setVisible(false);
         refusalPane.setManaged(false);
-
-        getChildren().addAll(statusLabel, issuesPane, refusalPane);
+        getChildren().add(refusalPane);
     }
 
     /** Sets the status message shown in the status bar. */
@@ -93,6 +112,7 @@ public class StatusView extends VBox {
             clearWriteIssues();
             return;
         }
+        ensureRefusalPane();
         writeIssueList.getItems().setAll(issues);
         refusalPane.setText("Write refused by server (" + issues.size() + ")");
         refusalPane.setVisible(true);
@@ -102,6 +122,9 @@ public class StatusView extends VBox {
 
     /** Hides the refusal panel and clears its issues. */
     public void clearWriteIssues() {
+        if (writeIssueList == null) {
+            return;
+        }
         writeIssueList.getItems().clear();
         refusalPane.setText("Write refused by server");
         refusalPane.setVisible(false);
@@ -110,19 +133,16 @@ public class StatusView extends VBox {
 
     /** Registers the handler called when the user picks a refusal issue. */
     public void setOnWriteIssueSelected(Consumer<ServerWriteIssue> handler) {
-        writeIssueList.getSelectionModel().selectedItemProperty().addListener(
-                (observable, previous, issue) -> {
-                    if (issue != null && handler != null) {
-                        handler.accept(issue);
-                    }
-                });
+        writeIssueHandler = handler == null ? issue -> { } : handler;
     }
 
     ListView<ServerWriteIssue> writeIssueList() {
+        ensureRefusalPane();
         return writeIssueList;
     }
 
     TitledPane refusalPane() {
+        ensureRefusalPane();
         return refusalPane;
     }
 

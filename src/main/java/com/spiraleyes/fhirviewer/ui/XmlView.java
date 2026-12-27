@@ -3,7 +3,11 @@ package com.spiraleyes.fhirviewer.ui;
 import java.util.function.Consumer;
 
 import javafx.application.Platform;
+import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.ReadOnlyBooleanProperty;
+import javafx.beans.property.SimpleBooleanProperty;
 import javafx.scene.control.Button;
+import javafx.scene.control.Label;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.Tooltip;
@@ -26,7 +30,12 @@ public class XmlView extends VBox implements ElementNavigationTarget {
 
     private final TextArea area = new TextArea();
     private final Button applyButton = new Button("Apply Changes");
+    private final Label editMark = new Label("Unapplied edits");
     private final ScrollPane scrollPane = new ScrollPane();
+    private final BooleanProperty edited = new SimpleBooleanProperty(false);
+
+    /** The text last shown from the resource; the editor differs from it while editing. */
+    private String shownText = "";
 
     /** Called with the edited text when the user applies the changes. */
     private Consumer<String> applyHandler = text -> { };
@@ -52,6 +61,12 @@ public class XmlView extends VBox implements ElementNavigationTarget {
         VBox.setVgrow(scrollPane, Priority.ALWAYS);
         scrollPane.setMaxSize(Double.MAX_VALUE, Double.MAX_VALUE);  // Allow ScrollPane to grow
         
+        editMark.getStyleClass().add("edit-mark");
+        editMark.setTooltip(new Tooltip(
+                "The text differs from the resource. Apply Changes to keep it, or discard it."));
+        showEditMark(false);
+        area.textProperty().addListener((observable, previous, text) -> updateEditedState());
+
         applyButton.getStyleClass().add("button-primary");
         applyButton.setTooltip(new Tooltip(
                 "Parse and validate the edited XML, then replace the current resource with it."));
@@ -65,13 +80,13 @@ public class XmlView extends VBox implements ElementNavigationTarget {
             }
         });
 
-        HBox toolbar = new HBox(applyButton);
+        HBox toolbar = new HBox(editMark, applyButton);
         toolbar.getStyleClass().add("code-toolbar");
 
         getChildren().addAll(toolbar, scrollPane);
     }
 
-    /** Displays the supplied XML text. */
+    /** Displays the supplied XML text as the new unedited baseline. */
     public void show(String xml) {
         setText(xml == null ? "" : xml);
         area.positionCaret(0);
@@ -80,6 +95,32 @@ public class XmlView extends VBox implements ElementNavigationTarget {
     /** The text currently in the editor, including any unapplied edits. */
     public String getText() {
         return area.getText();
+    }
+
+    /** Whether the editor text differs from the resource text last shown. */
+    public boolean hasUnappliedEdits() {
+        return edited.get();
+    }
+
+    /** True while the editor text differs from the resource; the tab title can bind to it. */
+    public ReadOnlyBooleanProperty editedProperty() {
+        return edited;
+    }
+
+    /** Whether the "Unapplied edits" mark is shown in the toolbar. */
+    boolean isEditMarkShown() {
+        return editMark.isVisible() && editMark.isManaged();
+    }
+
+    /** Puts the resource text back into the editor, dropping unapplied edits. */
+    public void discardEdits() {
+        setText(shownText);
+        area.positionCaret(0);
+    }
+
+    /** Replaces the editor text as typing would; used by tests. */
+    void setEditorText(String text) {
+        area.setText(text);
     }
 
     /** Installs the handler that applies the edited text to the current resource. */
@@ -93,7 +134,20 @@ public class XmlView extends VBox implements ElementNavigationTarget {
     }
 
     private void setText(String text) {
+        shownText = text;
         area.setText(text);
+        updateEditedState();
+    }
+
+    private void updateEditedState() {
+        boolean differs = !area.getText().equals(shownText);
+        edited.set(differs);
+        showEditMark(differs);
+    }
+
+    private void showEditMark(boolean visible) {
+        editMark.setVisible(visible);
+        editMark.setManaged(visible);
     }
 
     @Override
