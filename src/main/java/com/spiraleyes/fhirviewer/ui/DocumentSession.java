@@ -78,6 +78,8 @@ final class DocumentSession implements DocumentPort {
     private final Runnable editActions;
     private final Runnable profileChoices;
     private final Consumer<Boolean> busy;
+    /** Called with the source path after a file from disk has loaded. */
+    private final Consumer<Path> recentFile;
 
     /** The resource loaded from a file or sample. */
     private LoadedResource loaded;
@@ -114,7 +116,8 @@ final class DocumentSession implements DocumentPort {
     DocumentSession(Stage owner, FhirService fhirService, ResourceEditorService editorService,
             SourceEditorService sourceEditorService, ThemeManager themeManager, DocumentViews views,
             Consumer<String> status, BiConsumer<String, Throwable> failure, Runnable refreshTitle,
-            Runnable editActions, Runnable profileChoices, Consumer<Boolean> busy) {
+            Runnable editActions, Runnable profileChoices, Consumer<Boolean> busy,
+            Consumer<Path> recentFile) {
         this.owner = owner;
         this.fhirService = fhirService;
         this.editorService = editorService;
@@ -127,6 +130,7 @@ final class DocumentSession implements DocumentPort {
         this.editActions = editActions;
         this.profileChoices = profileChoices;
         this.busy = busy;
+        this.recentFile = recentFile;
     }
 
     // ------------------------------------------------------------------
@@ -291,6 +295,10 @@ final class DocumentSession implements DocumentPort {
                 + ", " + prepared.nodeCount() + " elements shown)");
         profileChoices.run();
         refreshTitle.run();
+        Path source = resource.getSourcePath();
+        if (source != null) {
+            recentFile.accept(source);
+        }
     }
 
     /** Rebuilds the tree for the currently displayed resource (the View menu toggle). */

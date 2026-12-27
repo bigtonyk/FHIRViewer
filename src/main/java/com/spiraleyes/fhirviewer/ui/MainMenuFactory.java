@@ -53,13 +53,14 @@ final class MainMenuFactory {
             MenuItem history, MenuItem patchOnServer, MenuItem deleteFromServer) {
     }
 
-    /** The built bar and the handles to its state-dependent items. */
-    record Result(MenuBar bar, Items items) {
+    /** The built bar, the handles to its state-dependent items and the recent-files menu. */
+    record Result(MenuBar bar, Items items, RecentFilesMenu recentFilesMenu) {
     }
 
     private final DocumentSession documentSession;
     private final ServerScreens serverScreens;
     private final ServerResourceActions serverResourceActions;
+    private final CompareActions compareActions;
     private final IgPackageActions igPackageActions;
     private final WorkspaceActions workspaceActions;
     private final AboutDialog aboutDialog;
@@ -68,15 +69,18 @@ final class MainMenuFactory {
     private final CheckMenuItem allowMultipleWindows;
     private final Supplier<List<MenuItem>> themeItems;
     private final WindowActions window;
+    private final RecentFilesMenu recentFilesMenu = new RecentFilesMenu();
 
     MainMenuFactory(DocumentSession documentSession, ServerScreens serverScreens,
-            ServerResourceActions serverResourceActions, IgPackageActions igPackageActions,
+            ServerResourceActions serverResourceActions, CompareActions compareActions,
+            IgPackageActions igPackageActions,
             WorkspaceActions workspaceActions, AboutDialog aboutDialog, DocumentViews views,
             CheckMenuItem showUnpopulated, CheckMenuItem allowMultipleWindows,
             Supplier<List<MenuItem>> themeItems, WindowActions window) {
         this.documentSession = documentSession;
         this.serverScreens = serverScreens;
         this.serverResourceActions = serverResourceActions;
+        this.compareActions = compareActions;
         this.igPackageActions = igPackageActions;
         this.workspaceActions = workspaceActions;
         this.aboutDialog = aboutDialog;
@@ -115,7 +119,7 @@ final class MainMenuFactory {
                 buildHelpMenu(),
                 igPackageActions.menu(),
                 buildWorkspaceMenu());
-        return new Result(bar, items);
+        return new Result(bar, items, recentFilesMenu);
     }
 
     private Menu buildFileMenu(Items items) {
@@ -160,6 +164,7 @@ final class MainMenuFactory {
         fileMenu.getItems().addAll(
                 newItem,
                 open,
+                recentFilesMenu.menu(),
                 items.openFromServer(),
                 new SeparatorMenuItem(),
                 items.save(),
@@ -246,6 +251,11 @@ final class MainMenuFactory {
         MenuItem checkReferences = new MenuItem("Check References...");
         checkReferences.setOnAction(event -> window.checkReferences());
 
+        // Read-only: compares the resource in the window with another local file or
+        // with its copy on a configured server, field by field.
+        MenuItem compare = new MenuItem("Compare...");
+        compare.setOnAction(event -> compareActions.compare());
+
         MenuItem searchServer = new MenuItem("Search FHIR Server...");
         searchServer.setAccelerator(KeyCombination.keyCombination("Shortcut+K"));
         searchServer.setOnAction(event -> serverScreens.search());
@@ -296,7 +306,7 @@ final class MainMenuFactory {
         // displayed resource, which is what the File menu is for. What remains here is
         // the server administration, plus the actions on a resource already read from
         // one.
-        return new Menu("Tools", null, validate, checkReferences, new SeparatorMenuItem(), searchServer,
+        return new Menu("Tools", null, validate, checkReferences, compare, new SeparatorMenuItem(), searchServer,
                 items.refreshFromServer(), items.history(), items.patchOnServer(),
                 items.deleteFromServer(), new SeparatorMenuItem(), manageServers, managePlugins,
                 new SeparatorMenuItem(), serverStatus, runOperation,

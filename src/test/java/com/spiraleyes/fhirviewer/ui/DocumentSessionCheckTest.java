@@ -407,7 +407,7 @@ class DocumentSessionCheckTest {
                     (message, problem) -> {
                         throw new AssertionError(message, problem);
                     },
-                    () -> { }, editCallbacks::incrementAndGet, () -> { }, busy -> { });
+                    () -> { }, editCallbacks::incrementAndGet, () -> { }, busy -> { }, path -> { });
         }
 
         /** The family-name node of the sample, found by path in a fresh tree. */

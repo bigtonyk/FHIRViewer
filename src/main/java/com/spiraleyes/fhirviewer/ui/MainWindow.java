@@ -18,6 +18,7 @@ import org.hl7.fhir.instance.model.api.IBaseResource;
 
 import com.spiraleyes.fhirviewer.model.LoadedResource;
 import com.spiraleyes.fhirviewer.AppPreferences;
+import com.spiraleyes.fhirviewer.RecentFiles;
 import com.spiraleyes.fhirviewer.SingleInstance;
 import com.spiraleyes.fhirviewer.model.ResourceFormat;
 import com.spiraleyes.fhirviewer.model.ResourceNode;
@@ -206,6 +207,9 @@ public class MainWindow {
      */
     private final ServerResourceActions serverResourceActions;
 
+    /** Compares the displayed resource with a local file or its server copy. */
+    private final CompareActions compareActions;
+
     /**
      * The server screens — manager, plugins, search, open, SMART workbench, status, operation,
      * REST and scripting consoles. Extracted as the fourth step of the M1 split.
@@ -330,6 +334,9 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
     /** Application-wide choices a second process also reads before starting. */
     private final AppPreferences appPreferences = new AppPreferences();
+
+    /** Paths of the files opened most recently, stored across restarts. */
+    private final RecentFiles recentFiles = new RecentFiles();
 
     /** Turns on one-window-per-start when unchecked; new starts open a new window. */
     private final CheckMenuItem allowMultipleWindows = new CheckMenuItem("Allow multiple windows");
@@ -457,9 +464,11 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         this.documentSession = new DocumentSession(stage, fhirService, editorService,
                 sourceEditorService, themeManager, documentViews, this::setStatus,
                 this::showFailure, this::updateWindowTitle, this::updateEditActions,
-                this::refreshProfileChoices, this::setBusy);
+                this::refreshProfileChoices, this::setBusy, this::rememberRecentFile);
         this.serverResourceActions = new ServerResourceActions(stage, coordinator, serverService,
                 serverManager, themeManager, this::setStatus, documentSession);
+        this.compareActions = new CompareActions(stage, fhirService, serverService, serverManager,
+                serverResourceActions, themeManager, documentSession, this::setStatus);
         this.serverScreens = new ServerScreens(stage, serverService, serverManager, fhirService,
                 themeManager, searchMemory, capabilitiesCache, serverPassphrase, this::setStatus,
                 this::persistServers, this::updateEditActions, serverResourceActions::serverFor,
@@ -472,7 +481,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                     : "New starts will reuse this window.");
         });
         this.menus = new MainMenuFactory(documentSession, serverScreens, serverResourceActions,
-                igPackageActions, workspaceActions, aboutDialog, documentViews, showUnpopulated,
+                compareActions, igPackageActions, workspaceActions, aboutDialog, documentViews,
+                showUnpopulated,
                 allowMultipleWindows, this::themeMenuItems, new MainMenuFactory.WindowActions() {
                     @Override
                     public void newResource() {
@@ -509,8 +519,13 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                         MainWindow.this.showPhase6Guide();
                     }
                 }).build();
+        menus.recentFilesMenu().refresh(recentFiles.list(), documentSession::openPath);
         loadSavedServers();
         buildLayout();
+        // A file dropped anywhere on the window opens through the same guarded path as
+        // File > Open, so unsaved changes are still asked about and the load stays off
+        // the JavaFX thread.
+        FileDropTarget.install(root, documentSession::openPath, this::setStatus);
         // The workspace the previous session had open. Without this the window held a
         // service that had never opened anything: Save could only fail with "No workspace
         // open", and the close prompt had no changes of its own to ask about.
@@ -1296,6 +1311,12 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         if (stage.getScene() != null) {
             stage.getScene().setCursor(busy ? Cursor.WAIT : Cursor.DEFAULT);
         }
+    }
+
+    /** Records a file that loaded from disk and rebuilds File > Open Recent. */
+    private void rememberRecentFile(Path path) {
+        recentFiles.add(path);
+        menus.recentFilesMenu().refresh(recentFiles.list(), documentSession::openPath);
     }
 
     private void setStatus(String message) {

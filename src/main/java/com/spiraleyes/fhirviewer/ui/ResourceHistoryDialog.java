@@ -19,7 +19,6 @@ import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.service.FhirFieldDiff;
 import com.spiraleyes.fhirviewer.service.FhirFieldDiff.FieldChange;
 
-import javafx.beans.property.ReadOnlyStringWrapper;
 import javafx.collections.FXCollections;
 import javafx.geometry.Insets;
 import javafx.geometry.Orientation;
@@ -31,7 +30,6 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.SplitPane;
-import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextArea;
 import javafx.scene.layout.Priority;
@@ -154,29 +152,7 @@ final class ResourceHistoryDialog extends Dialog<Void> {
     }
 
     private void configureDiffTable() {
-        TableColumn<FieldChange, String> kindColumn = new TableColumn<>("Change");
-        kindColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(
-                cell.getValue().kind().name()));
-        kindColumn.setPrefWidth(95);
-
-        TableColumn<FieldChange, String> pathColumn = new TableColumn<>("Field");
-        pathColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(
-                cell.getValue().path()));
-        pathColumn.setPrefWidth(300);
-
-        TableColumn<FieldChange, String> oldColumn = new TableColumn<>("Old value");
-        oldColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(
-                cell.getValue().oldValue()));
-        oldColumn.setPrefWidth(220);
-
-        TableColumn<FieldChange, String> newColumn = new TableColumn<>("New value");
-        newColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(
-                cell.getValue().newValue()));
-        newColumn.setPrefWidth(220);
-
-        diffTable.getColumns().setAll(List.of(kindColumn, pathColumn, oldColumn, newColumn));
-        diffTable.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
-        diffTable.setPlaceholder(new Label("Select two versions and press Compare."));
+        ResourceDiffTable.configure(diffTable, "Select two versions and press Compare.");
         diffTable.setPrefHeight(220);
     }
 

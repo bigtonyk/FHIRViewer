@@ -72,7 +72,9 @@ them. They are conveniences for running a tree that has already been built:
 
 - **Opens FHIR JSON and XML files.** The format is detected from the content first and
   from the file extension second, so a `.json` file that actually contains XML still
-  opens.
+  opens. You can also drag a file from the file manager and drop it onto the window.
+- **Recent files:** *File > Open Recent* lists the last 10 files opened from disk.
+  Only the file paths are stored, not the file content.
 - **Detects the resource type automatically** through HAPI FHIR (no type picker).
 - **Shows a resource tree** generated from the FHIR model:
   - nested complex datatypes, expanding to the full element path
@@ -103,6 +105,9 @@ them. They are conveniences for running a tree that has already been built:
 - **Bundle navigator**: inspect the Bundle itself or jump into any entry.
 - **Validation** (Tools > Validate, `Ctrl+T`) reports errors and warnings with their
   FHIRPath location; the status bar shows a summary.
+- **Compare** (*Tools > Compare...*): compare the displayed resource field by field
+  with another local file or with its copy on a configured FHIR server. The result uses
+  the same change table as version history: added, removed and changed fields.
 - **Export** the currently displayed resource as JSON or XML (File menu).
 - **Sample resources** under *File > Open Sample*.
 
@@ -319,8 +324,8 @@ Nothing outside `docs/` is required to build, test or run the application.
 
 ## Roadmap (from the plan's future enhancements)
 
-Drag and drop, resource comparison, search within a resource, StructureDefinition
-browsing, terminology lookup, multiple FHIR versions and recent files.
+Search within a resource, StructureDefinition browsing, terminology lookup and
+multiple FHIR versions.
 
 ## License
 

@@ -242,7 +242,7 @@ class WriteFailureUiTest {
                     (message, problem) -> {
                         throw new AssertionError(message, problem);
                     },
-                    () -> { }, () -> { }, () -> { }, busy -> { });
+                    () -> { }, () -> { }, () -> { }, busy -> { }, path -> { });
             status.setOnWriteIssueSelected(session::locateWriteIssue);
         }
     }
