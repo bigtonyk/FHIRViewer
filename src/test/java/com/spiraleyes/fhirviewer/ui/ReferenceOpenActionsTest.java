@@ -108,6 +108,34 @@ class ReferenceOpenActionsTest {
     }
 
     @Test
+    @DisplayName("Rows of a displayed Bundle entry open sibling entries and contained nodes")
+    void displayedEntryRowsOpenBundleTargets() {
+        LoadedResource loaded = fhirService.openText(BUNDLE, "bundle.json");
+        IBaseResource patient = entryResource(loaded, "Patient");
+        Map<String, Entry> rows = fhirService
+                .checkReferences(loaded.getResource(), patient, null).entries().stream()
+                .collect(Collectors.toMap(Entry::path, Function.identity()));
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService, patient, document,
+                (srv, type, id) -> { throw new AssertionError("no server read expected"); },
+                null, statuses::add);
+
+        Entry link = rows.get("Patient.link[0].other");
+        ReferenceOpenActions.Result opened = actions.open(link,
+                fhirService.openTarget(loaded.getResource(), patient, link));
+        assertEquals(ReferenceOpenActions.Kind.OPENED, opened.kind());
+        assertEquals("Observation/o1", document.shownEntry.displayName(),
+                "the sibling Bundle entry must be the one shown");
+
+        Entry contained = rows.get("Patient.managingOrganization");
+        ReferenceOpenActions.Result selected = actions.open(contained,
+                fhirService.openTarget(loaded.getResource(), patient, contained));
+        assertEquals(ReferenceOpenActions.Kind.OPENED, selected.kind());
+        assertEquals("Patient.contained[0]", document.selectedPath,
+                "the contained node path is relative to the displayed entry");
+        assertEquals("Opened contained resource #org1 in the resource tree.", selected.message());
+    }
+
+    @Test
     @DisplayName("A server target read and shown carries the origin of the right server")
     void serverTargetSetsTheOrigin() {
         String practitioner = "{ \"resourceType\": \"Practitioner\", \"id\": \"found\","
@@ -259,6 +287,13 @@ class ReferenceOpenActionsTest {
     private Map<String, Entry> byPath(LoadedResource loaded) {
         return fhirService.checkReferences(loaded.getResource(), null).entries().stream()
                 .collect(Collectors.toMap(Entry::path, Function.identity()));
+    }
+
+    private IBaseResource entryResource(LoadedResource loaded, String type) {
+        return fhirService.bundleEntries(loaded.getResource()).stream()
+                .map(BundleEntryInfo::resource)
+                .filter(resource -> type.equals(resource.fhirType()))
+                .findFirst().orElseThrow();
     }
 
     /** A small document that keeps the place and the shown entry for trail tests. */

@@ -7,11 +7,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import org.hl7.fhir.instance.model.api.IBaseResource;
 import org.junit.jupiter.api.Test;
 
+import com.spiraleyes.fhirviewer.model.BundleEntryInfo;
 import com.spiraleyes.fhirviewer.model.LoadedResource;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Entry;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Report;
@@ -196,6 +199,29 @@ class ReferenceIntegrityCheckerTest {
         assertTrue(report.entries().isEmpty());
         assertFalse(report.hasProblems());
         assertEquals("No references found in the open resource.", report.summary());
+    }
+
+    @Test
+    void checkingADisplayedEntryListsOnlyItsReferencesAndResolvesBundleTargets() {
+        LoadedResource loaded = fhirService.openText(BUNDLE, "test.json");
+        IBaseResource observation = fhirService.bundleEntries(loaded.getResource()).stream()
+                .map(BundleEntryInfo::resource)
+                .filter(resource -> "Observation".equals(resource.fhirType()))
+                .findFirst().orElseThrow();
+        Report report = fhirService.checkReferences(loaded.getResource(), observation,
+                "http://example.org/fhir");
+        Map<String, Entry> byPath = byPath(report);
+
+        assertEquals(Set.of("Observation.subject", "Observation.performer[0]",
+                "Observation.basedOn[0]", "Observation.encounter"), byPath.keySet(),
+                "only the references of the displayed entry are listed, with entry paths");
+        assertEquals(Status.RESOLVED, byPath.get("Observation.subject").status(),
+                "a reference to another Bundle entry resolves in the loaded Bundle");
+        assertEquals(Status.RESOLVED, byPath.get("Observation.performer[0]").status(),
+                "a fullUrl reference resolves in the loaded Bundle");
+        assertEquals(Status.RESOLVED, byPath.get("Observation.basedOn[0]").status(),
+                "an absolute reference on the same server base resolves in the loaded Bundle");
+        assertEquals(Status.EXTERNAL, byPath.get("Observation.encounter").status());
     }
 
     @Test

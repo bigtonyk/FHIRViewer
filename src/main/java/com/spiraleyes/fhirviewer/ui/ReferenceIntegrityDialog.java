@@ -45,6 +45,9 @@ import javafx.scene.layout.VBox;
  */
 final class ReferenceIntegrityDialog extends Dialog<Void> {
 
+    /** Wide enough for both reference tables without cutting their columns. */
+    static final double DIALOG_WIDTH = 1040;
+
     private final FhirServerService serverService;
     private final FhirServerConfiguration server;
     private final Consumer<String> locate;
@@ -110,7 +113,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                 inboundTable, statusLabel);
         content.setPadding(new Insets(8));
         VBox.setVgrow(table, Priority.ALWAYS);
-        content.setPrefWidth(920);
+        content.setPrefWidth(980);
         content.setPrefHeight(640);
         getDialogPane().setContent(content);
         getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
@@ -159,11 +162,11 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                 }
             }
         });
-        statusColumn.setPrefWidth(105);
+        statusColumn.setPrefWidth(160);
 
         TableColumn<Entry, String> pathColumn = new TableColumn<>("Element");
         pathColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(cell.getValue().path()));
-        pathColumn.setPrefWidth(270);
+        pathColumn.setPrefWidth(190);
 
         TableColumn<Entry, String> targetColumn = new TableColumn<>("Reference");
         targetColumn.setCellValueFactory(cell ->
@@ -173,7 +176,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         openColumn = new TableColumn<>("Open");
         openColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(
                 openHint(cell.getValue(), openTargets.apply(cell.getValue()))));
-        openColumn.setPrefWidth(110);
+        openColumn.setPrefWidth(95);
 
         TableColumn<Entry, String> detailColumn = new TableColumn<>("Detail");
         detailColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(cell.getValue().detail()));
@@ -214,24 +217,19 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         TableColumn<Inbound, String> sourceColumn = new TableColumn<>("Resource");
         sourceColumn.setCellValueFactory(cell ->
                 new ReadOnlyStringWrapper(cell.getValue().sourceName()));
-        sourceColumn.setPrefWidth(180);
+        sourceColumn.setPrefWidth(320);
 
         TableColumn<Inbound, String> pathColumn = new TableColumn<>("Element");
         pathColumn.setCellValueFactory(cell ->
                 new ReadOnlyStringWrapper(cell.getValue().path()));
-        pathColumn.setPrefWidth(270);
+        pathColumn.setPrefWidth(200);
 
         TableColumn<Inbound, String> targetColumn = new TableColumn<>("Reference");
         targetColumn.setCellValueFactory(cell ->
                 new ReadOnlyStringWrapper(cell.getValue().target()));
-        targetColumn.setPrefWidth(230);
+        targetColumn.setPrefWidth(240);
 
-        TableColumn<Inbound, String> detailColumn = new TableColumn<>("Detail");
-        detailColumn.setCellValueFactory(cell ->
-                new ReadOnlyStringWrapper(cell.getValue().detail()));
-
-        inboundTable.getColumns().setAll(List.of(sourceColumn, pathColumn, targetColumn,
-                detailColumn));
+        inboundTable.getColumns().setAll(List.of(sourceColumn, pathColumn, targetColumn));
         inboundTable.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
         inboundTable.setPlaceholder(new Label(
                 "No other resource in the loaded data points to this resource."));

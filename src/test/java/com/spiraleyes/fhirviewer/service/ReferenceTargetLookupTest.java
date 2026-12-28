@@ -10,6 +10,7 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import org.hl7.fhir.instance.model.api.IBaseResource;
 import org.junit.jupiter.api.Test;
 
 import com.spiraleyes.fhirviewer.model.BundleEntryInfo;
@@ -197,6 +198,49 @@ class ReferenceTargetLookupTest {
     }
 
     @Test
+    void openTargetWalksPathsFromTheDisplayedEntryAndLooksUpTargetsInTheBundle() {
+        LoadedResource loaded = fhirService.openText(BUNDLE, "bundle.json");
+        IBaseResource bundle = loaded.getResource();
+        IBaseResource patient = entryResource(bundle, "Patient");
+        IBaseResource observation = entryResource(bundle, "Observation");
+        Map<String, Entry> patientRows = byPath(fhirService.checkReferences(bundle, patient, null));
+        Map<String, Entry> observationRows =
+                byPath(fhirService.checkReferences(bundle, observation, null));
+
+        OpenTarget contained = fhirService.openTarget(bundle, patient,
+                patientRows.get("Patient.managingOrganization"));
+        assertEquals(Status.CONTAINED,
+                patientRows.get("Patient.managingOrganization").status());
+        assertEquals(OpenKind.CONTAINED, contained.kind());
+        assertEquals("org1", contained.containedId());
+        assertEquals("Patient.contained[0]", fhirService.containedTreePath(patient,
+                patientRows.get("Patient.managingOrganization")),
+                "the contained node path is relative to the displayed entry");
+
+        OpenTarget self = fhirService.openTarget(bundle, patient,
+                patientRows.get("Patient.generalPractitioner[0]"));
+        assertEquals(OpenKind.UNAVAILABLE, self.kind(),
+                "a reference of the displayed entry to itself cannot open");
+        assertTrue(self.reason().contains("itself"), self.reason());
+
+        OpenTarget sibling = fhirService.openTarget(bundle, patient,
+                patientRows.get("Patient.link[0].other"));
+        assertEquals(OpenKind.LOADED_BUNDLE_ENTRY, sibling.kind());
+        assertEquals("Observation/o1", sibling.bundleEntry().displayName());
+
+        OpenTarget byFullUrl = fhirService.openTarget(bundle, observation,
+                observationRows.get("Observation.subject"));
+        assertEquals(OpenKind.LOADED_BUNDLE_ENTRY, byFullUrl.kind(),
+                "a fullUrl reference resolves against the Bundle, not the entry");
+        assertEquals("Patient/p1", byFullUrl.bundleEntry().displayName());
+
+        OpenTarget byTypeId = fhirService.openTarget(bundle, observation,
+                observationRows.get("Observation.basedOn[0]"));
+        assertEquals(OpenKind.LOADED_BUNDLE_ENTRY, byTypeId.kind());
+        assertEquals("Patient/p1", byTypeId.bundleEntry().displayName());
+    }
+
+    @Test
     void sharedLookupFindsNestedBundleEntriesByTypeIdAndFullUrl() {
         LoadedResource loaded = fhirService.openText(NESTED_BUNDLE, "nested.json");
         Report report = fhirService.checkReferences(loaded.getResource(), null);
@@ -228,6 +272,13 @@ class ReferenceTargetLookupTest {
 
     private OpenTarget open(LoadedResource loaded, Entry entry) {
         return fhirService.openTarget(loaded.getResource(), entry);
+    }
+
+    private IBaseResource entryResource(IBaseResource bundle, String type) {
+        return fhirService.bundleEntries(bundle).stream()
+                .map(BundleEntryInfo::resource)
+                .filter(resource -> type.equals(resource.fhirType()))
+                .findFirst().orElseThrow();
     }
 
     private static Map<String, Entry> byPath(Report report) {

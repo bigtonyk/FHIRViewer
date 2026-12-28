@@ -2,7 +2,9 @@ package com.spiraleyes.fhirviewer.ui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -316,6 +318,39 @@ class DocumentSessionCheckTest {
             assertEquals("amended",
                     harness.nodeOnDisplayed("Observation.status").getValueText(),
                     "the edited entry is still the edited entry after Back and Forward");
+        });
+    }
+
+    @Test
+    @DisplayName("The Bundle navigator marks the entry on screen after an entry switch or restore")
+    void bundleNavigatorFollowsShownEntry() throws Exception {
+        runOnFxThread(() -> {
+            Harness harness = new Harness(new AtomicInteger());
+            harness.session.show(harness.fhirService.openSample(FhirService.SAMPLE_BUNDLE), null);
+            assertNull(harness.bundle.selectedEntry(),
+                    "the whole Bundle is on screen at first");
+            ReferenceTrail.Place whole = harness.session.place();
+            BundleEntryInfo observation = harness.fhirService
+                    .bundleEntries(harness.session.loaded().getResource()).stream()
+                    .filter(entry -> "Observation".equals(entry.resourceType()))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("the sample has no Observation entry"));
+
+            harness.session.displayBundleEntry(observation);
+            assertNotNull(harness.bundle.selectedEntry(),
+                    "the navigator must mark the entry the viewer shows");
+            assertEquals("Observation/sample-observation",
+                    harness.bundle.selectedEntry().displayName());
+            ReferenceTrail.Place entryPlace = harness.session.place();
+
+            assertTrue(harness.session.restore(whole, "going back"));
+            assertNull(harness.bundle.selectedEntry(),
+                    "Back to the whole Bundle clears the entry mark");
+            assertTrue(harness.session.restore(entryPlace, "going forward"));
+            assertNotNull(harness.bundle.selectedEntry(),
+                    "Forward marks the entry again");
+            assertEquals("Observation/sample-observation",
+                    harness.bundle.selectedEntry().displayName());
         });
     }
 

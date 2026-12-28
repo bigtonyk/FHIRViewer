@@ -160,11 +160,27 @@ public final class ReferenceIntegrityChecker {
      * @return the report, never {@code null}
      */
     public Report check(IBaseResource resource, String serverBaseUrl) {
-        if (resource == null) {
+        return checkInContext(resource, resource, serverBaseUrl);
+    }
+
+    /**
+     * Finds every reference in one resource and resolves its targets against a larger
+     * loaded resource that holds them, for example the Bundle an entry belongs to. The
+     * reported paths stay relative to {@code resource}.
+     *
+     * @param context        the loaded data that holds the targets, for example the Bundle
+     * @param resource       the resource to check
+     * @param serverBaseUrl  the base URL of the server the resource came from, or {@code null}
+     *                       when it did not come from a server
+     * @return the report, never {@code null}
+     */
+    public Report checkInContext(IBaseResource context, IBaseResource resource,
+            String serverBaseUrl) {
+        if (context == null || resource == null) {
             throw new IllegalArgumentException("A resource is required to check references.");
         }
         Index index = new Index();
-        indexElement(resource, index);
+        indexElement(context, index);
         List<Entry> entries = new ArrayList<>();
         collect(resource, resource.fhirType(), new ArrayList<>(), index, entries,
                 normalizeBase(serverBaseUrl));

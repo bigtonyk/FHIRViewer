@@ -377,6 +377,7 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
             entry = null;
             displayed = loaded.getResource();
             label = loaded.getDisplayName();
+            views.bundle().selectEntry(null);
             views.tree().show(fhirService.buildTree(loaded, views.showUnpopulated()));
             updateDocumentViews();
             views.details().showNothingSelected();
@@ -393,6 +394,7 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
         entry = newEntry;
         displayed = newEntry.resource();
         label = newEntry.displayName();
+        views.bundle().selectEntry(newEntry);
         views.tree().show(fhirService.buildTree(newEntry, views.showUnpopulated()));
         updateDocumentViews();
         views.details().showNothingSelected();

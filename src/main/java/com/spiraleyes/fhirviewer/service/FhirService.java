@@ -215,6 +215,16 @@ public class FhirService {
         return referenceChecker.check(resource, serverBaseUrl);
     }
 
+    /**
+     * Checks the references of one resource of the loaded data, for example one entry of
+     * the displayed Bundle. Targets resolve against {@code context}; the reported paths
+     * stay relative to {@code resource}.
+     */
+    public ReferenceIntegrityChecker.Report checkReferences(IBaseResource context,
+            IBaseResource resource, String serverBaseUrl) {
+        return referenceChecker.checkInContext(context, resource, serverBaseUrl);
+    }
+
     /** Returns the entries of a Bundle, or an empty list for other resources. */
     public List<BundleEntryInfo> bundleEntries(IBaseResource resource) {
         return modelAdapter.entriesOf(resource);
@@ -224,6 +234,16 @@ public class FhirService {
     public ReferenceTargetLookup.OpenTarget openTarget(IBaseResource root,
             ReferenceIntegrityChecker.Entry entry) {
         return referenceTargetLookup.openTarget(root, entry);
+    }
+
+    /**
+     * Decides what a reference row can open when the rows belong to a resource displayed
+     * from inside the loaded data, for example one Bundle entry. Targets are looked up in
+     * {@code root}; paths are walked from {@code displayed}.
+     */
+    public ReferenceTargetLookup.OpenTarget openTarget(IBaseResource root,
+            IBaseResource displayed, ReferenceIntegrityChecker.Entry entry) {
+        return referenceTargetLookup.openTarget(root, displayed, entry);
     }
 
     /** The tree path of the contained resource a reference row points to, or null. */

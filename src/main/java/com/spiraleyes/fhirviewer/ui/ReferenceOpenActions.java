@@ -95,7 +95,7 @@ final class ReferenceOpenActions {
 
     /**
      * @param fhirService the service that finds contained resources in the tree
-     * @param root        the loaded resource the reference rows belong to
+     * @param root        the displayed resource the reference rows belong to
      * @param document    the document that shows the opened target
      * @param reader      reads a target from the server
      * @param trail       records followed references for Back and Forward, or {@code null}

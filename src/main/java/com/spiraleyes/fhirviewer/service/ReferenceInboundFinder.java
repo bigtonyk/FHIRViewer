@@ -27,10 +27,9 @@ public final class ReferenceInboundFinder {
      * @param sourceName  a readable name such as {@code Patient/p1}
      * @param path        tree path of the reference inside the source resource
      * @param target      the reference value as written
-     * @param detail      the checker's one line explanation
      */
     public record Inbound(IBaseResource source, BundleEntryInfo sourceEntry,
-            String sourceName, String path, String target, String detail) {
+            String sourceName, String path, String target) {
     }
 
     private record Candidate(IBaseResource resource, BundleEntryInfo entry, String name) {
@@ -73,7 +72,7 @@ public final class ReferenceInboundFinder {
             for (Entry entry : checker.check(candidate.resource(), serverBaseUrl).entries()) {
                 if (pointsTo(entry, targetType, targetId, targetFullUrl)) {
                     found.add(new Inbound(candidate.resource(), candidate.entry(),
-                            candidate.name(), entry.path(), entry.target(), entry.detail()));
+                            candidate.name(), entry.path(), entry.target()));
                 }
             }
         }

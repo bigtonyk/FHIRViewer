@@ -74,13 +74,27 @@ public final class ReferenceTargetLookup {
      * @return the open target, never {@code null}
      */
     public OpenTarget openTarget(IBaseResource root, Entry entry) {
+        return openTarget(root, root, entry);
+    }
+
+    /**
+     * Decides what a reference row can open when the rows belong to a resource displayed
+     * from inside the loaded data, for example one entry of a loaded Bundle. Entry paths
+     * are walked from {@code displayed}, and targets are looked up in {@code root}.
+     *
+     * @param root      the loaded data that holds the targets, for example the Bundle
+     * @param displayed the resource whose references were checked
+     * @param entry     a reference found by {@link ReferenceIntegrityChecker}
+     * @return the open target, never {@code null}
+     */
+    public OpenTarget openTarget(IBaseResource root, IBaseResource displayed, Entry entry) {
         if (entry == null) {
             return unavailable("No reference is selected.");
         }
         return switch (entry.status()) {
             case CONTAINED -> contained(entry.target());
             case FOUND_ON_SERVER -> onServer(entry);
-            case RESOLVED -> resolved(root, entry);
+            case RESOLVED -> resolved(root, displayed, entry);
             case MISSING -> unavailable("The target is not in the loaded data.");
             case EXTERNAL -> unavailable("The target is on another server.");
             case UNCHECKED -> unavailable("The server check failed for this target.");
@@ -92,7 +106,7 @@ public final class ReferenceTargetLookup {
      * example {@code Patient.contained[0]}. Returns {@code null} when the loaded data has
      * no matching contained resource.
      *
-     * @param root  the open resource, or the loaded Bundle
+     * @param root  the displayed resource that holds the entry paths
      * @param entry a reference found by {@link ReferenceIntegrityChecker}
      */
     public String containedTreePath(IBaseResource root, Entry entry) {
@@ -190,8 +204,8 @@ public final class ReferenceTargetLookup {
                 entry.targetId(), null);
     }
 
-    private OpenTarget resolved(IBaseResource root, Entry entry) {
-        IBaseResource owner = ownerOf(root, entry.path());
+    private OpenTarget resolved(IBaseResource root, IBaseResource displayed, Entry entry) {
+        IBaseResource owner = ownerOf(displayed, entry.path());
         String type = entry.targetType();
         String id = entry.targetId();
         if (isBlank(type) || isBlank(id)) {
@@ -202,11 +216,11 @@ public final class ReferenceTargetLookup {
             }
             return bundleTarget(byFullUrl);
         }
-        if (isSelf(owner, type, id) || isSelf(root, type, id)) {
+        if (isSelf(owner, type, id) || isSelf(displayed, type, id)) {
             return unavailable("The target is the open resource itself.");
         }
         if (containedTarget(owner, type, id) != null
-                || (owner != root && containedTarget(root, type, id) != null)) {
+                || (owner != displayed && containedTarget(displayed, type, id) != null)) {
             return new OpenTarget(OpenKind.CONTAINED, null, null, null, null, id);
         }
         BundleEntryInfo candidate = findBundleEntry(root, type, id, entry.target());

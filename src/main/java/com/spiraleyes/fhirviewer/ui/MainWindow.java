@@ -1341,8 +1341,10 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     }
 
     /**
-     * Opens the reference integrity checker for the loaded resource. When the resource
-     * came from a configured server, missing targets are also checked on that server.
+     * Opens the reference integrity checker for the displayed resource. When a Bundle
+     * entry is shown, only that entry is checked and its targets resolve against the
+     * whole Bundle. When the resource came from a configured server, missing targets are
+     * also checked on that server.
      */
     private void checkReferences() {
         LoadedResource loaded = documentSession.loaded();
@@ -1354,14 +1356,14 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         FhirServerConfiguration server = serverResourceActions.serverFor(origin);
         String baseUrl = server != null ? server.baseUrl()
                 : origin != null ? origin.baseUrl() : null;
-        ReferenceIntegrityChecker.Report report =
-                fhirService.checkReferences(loaded.getResource(), baseUrl);
         IBaseResource root = loaded.getResource();
         IBaseResource current = documentSession.resource() == null
                 ? root : documentSession.resource();
+        ReferenceIntegrityChecker.Report report =
+                fhirService.checkReferences(root, current, baseUrl);
         List<ReferenceInboundFinder.Inbound> inbound =
                 fhirService.inboundReferences(root, current, baseUrl);
-        ReferenceOpenActions openActions = new ReferenceOpenActions(fhirService, root,
+        ReferenceOpenActions openActions = new ReferenceOpenActions(fhirService, current,
                 documentSession, (target, type, id) -> serverService.read(target, type, id),
                 referenceTrail, this::setStatus);
         ReferenceIntegrityDialog dialog = new ReferenceIntegrityDialog(serverService, server,
@@ -1369,9 +1371,11 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                     if (documentSession.selectPath(path)) {
                         setStatus("Selected " + path + " in the resource tree.");
                     }
-                }, entry -> fhirService.openTarget(root, entry), openActions, inbound);
+                }, entry -> fhirService.openTarget(root, current, entry), openActions, inbound);
         dialog.initOwner(stage);
         DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        // DialogTheme applies the small-dialog width; this table needs room for both tables.
+        dialog.getDialogPane().setPrefWidth(ReferenceIntegrityDialog.DIALOG_WIDTH);
         dialog.showAndWait();
         updateReferenceTrailActions();
     }
