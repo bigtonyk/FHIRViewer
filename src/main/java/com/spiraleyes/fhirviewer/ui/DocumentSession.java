@@ -109,6 +109,12 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
      */
     private Predicate<String> sourceEditConfirmation = this::askDiscardSourceEdits;
 
+    /**
+     * Answers the unsaved-changes question for the resource itself instead of showing
+     * it. {@code null} in normal use; replaced in tests so no dialog blocks them.
+     */
+    private Predicate<String> resourceChangeConfirmation;
+
     /** Generation of the current background load; older results are ignored. */
     private long loadGeneration;
     /** The file or sample load in flight, if any. */
@@ -1245,6 +1251,72 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
         this.sourceEditConfirmation = confirmation == null ? this::askDiscardSourceEdits : confirmation;
     }
 
+    /** Test seam: answers the unsaved-changes prompt for the resource. */
+    void setResourceChangeConfirmation(Predicate<String> confirmation) {
+        this.resourceChangeConfirmation = confirmation;
+    }
+
+    /** The place the viewer is at now, for the reference trail. */
+    @Override
+    public ReferenceTrail.Place place() {
+        if (loaded == null) {
+            return null;
+        }
+        String path = selected == null ? null : selected.getPath();
+        return new ReferenceTrail.Place(loaded, origin,
+                entry == null ? -1 : entry.index(),
+                entry == null ? null : entry.displayName(),
+                path, label);
+    }
+
+    /**
+     * Shows a place from the reference trail again. A place in the same loaded resource
+     * only switches the Bundle entry, so edits are kept. A different resource is shown
+     * only after the unsaved-changes question allows it, the same rule as Open.
+     */
+    @Override
+    public boolean restore(ReferenceTrail.Place place, String action) {
+        if (place == null || place.loaded() == null) {
+            return false;
+        }
+        if (loaded == place.loaded()) {
+            if (!showTrailEntry(place)) {
+                return false;
+            }
+            selectTrailPath(place);
+            return true;
+        }
+        if (!confirmDiscard(action)) {
+            return false;
+        }
+        display(place.loaded(), place.origin());
+        showTrailEntry(place);
+        selectTrailPath(place);
+        return true;
+    }
+
+    /** Shows the Bundle entry a trail place was at; the whole resource when none. */
+    private boolean showTrailEntry(ReferenceTrail.Place place) {
+        if (place.entryIndex() < 0) {
+            return displayBundleEntry(null);
+        }
+        for (BundleEntryInfo candidate
+                : fhirService.flattenBundleEntries(place.loaded().getResource())) {
+            if (candidate.index() == place.entryIndex() && candidate.hasResource()
+                    && (place.entryName() == null
+                            || place.entryName().equals(candidate.displayName()))) {
+                return displayBundleEntry(candidate);
+            }
+        }
+        return true;
+    }
+
+    private void selectTrailPath(ReferenceTrail.Place place) {
+        if (place.path() != null) {
+            selectPath(place.path());
+        }
+    }
+
     private boolean askDiscardSourceEdits(String action) {
         Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
         alert.initOwner(owner);
@@ -1263,6 +1335,9 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
     }
 
     private boolean confirmResourceChanges(String action) {
+        if (resourceChangeConfirmation != null) {
+            return resourceChangeConfirmation.test(action);
+        }
         Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
         alert.initOwner(owner);
         alert.setTitle("FHIR Resource Viewer");

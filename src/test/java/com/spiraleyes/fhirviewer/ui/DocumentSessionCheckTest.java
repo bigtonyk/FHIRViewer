@@ -3,9 +3,12 @@ package com.spiraleyes.fhirviewer.ui;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.awt.GraphicsEnvironment;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -283,6 +286,72 @@ class DocumentSessionCheckTest {
         });
 
         assertEquals("ok", outcome.get());
+    }
+
+    @Test
+    @DisplayName("Restoring a place in the same Bundle switches entries and keeps edits")
+    void restoreInSameBundleKeepsEdits() throws Exception {
+        runOnFxThread(() -> {
+            Harness harness = new Harness(new AtomicInteger());
+            harness.session.show(harness.fhirService.openSample(FhirService.SAMPLE_BUNDLE), null);
+            ReferenceTrail.Place whole = harness.session.place();
+            BundleEntryInfo observation = harness.fhirService
+                    .bundleEntries(harness.session.loaded().getResource()).stream()
+                    .filter(entry -> "Observation".equals(entry.resourceType()))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("the sample has no Observation entry"));
+            harness.session.displayBundleEntry(observation);
+            ReferenceTrail.Place entryPlace = harness.session.place();
+            harness.session.applyValueEdit(harness.nodeOnDisplayed("Observation.status"),
+                    "amended");
+            assertTrue(harness.session.isDirty());
+
+            assertTrue(harness.session.restore(whole, "going back"));
+            assertFalse(harness.session.showingEntry());
+            assertTrue(harness.session.isDirty(),
+                    "switching the Bundle entry must keep the edits");
+
+            assertTrue(harness.session.restore(entryPlace, "going forward"));
+            assertTrue(harness.session.showingEntry());
+            assertEquals("amended",
+                    harness.nodeOnDisplayed("Observation.status").getValueText(),
+                    "the edited entry is still the edited entry after Back and Forward");
+        });
+    }
+
+    @Test
+    @DisplayName("Restoring another resource asks about unsaved edits and respects the answer")
+    void restoreOtherResourceAsksAboutUnsavedEdits() throws Exception {
+        runOnFxThread(() -> {
+            Harness harness = new Harness(new AtomicInteger());
+            LoadedResource patient = harness.fhirService.openSample(FhirService.SAMPLE_PATIENT);
+            harness.session.show(patient, null);
+            ReferenceTrail.Place patientPlace = harness.session.place();
+            LoadedResource other = harness.fhirService.openText(
+                    "{ \"resourceType\": \"Patient\", \"id\": \"p2\","
+                            + " \"name\": [ { \"family\": \"Other\" } ] }", "p2.json");
+            harness.session.show(other, null);
+            harness.session.applyValueEdit(harness.node(), "Changed");
+            assertTrue(harness.session.isDirty());
+            List<String> asked = new ArrayList<>();
+            boolean[] answer = {false};
+            harness.session.setResourceChangeConfirmation(action -> {
+                asked.add(action);
+                return answer[0];
+            });
+
+            assertFalse(harness.session.restore(patientPlace, "going back"));
+            assertEquals(List.of("going back"), asked,
+                    "the same unsaved-changes rule runs before another resource is shown");
+            assertSame(other, harness.session.loaded(), "a cancelled prompt keeps the resource");
+            assertTrue(harness.session.isDirty(), "a cancelled prompt keeps the edits");
+
+            answer[0] = true;
+            assertTrue(harness.session.restore(patientPlace, "going back"));
+            assertSame(patient, harness.session.loaded());
+            assertFalse(harness.session.isDirty(),
+                    "the earlier resource comes back as it was left");
+        });
     }
 
     @Test

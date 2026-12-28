@@ -26,6 +26,7 @@ import com.spiraleyes.fhirviewer.model.ValidationIssue;
 import com.spiraleyes.fhirviewer.model.ValidationReport;
 import com.spiraleyes.fhirviewer.model.ValidationRunContext;
 import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceInboundFinder;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
 import com.spiraleyes.fhirviewer.service.PackageStorage;
 import com.spiraleyes.fhirviewer.service.ResourceEditorService;
@@ -298,6 +299,11 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
     private final Button saveButton = new Button("Save");
     private final Button undoButton = new Button("Undo");
+    private final Button backButton = new Button("Back");
+    private final Button forwardButton = new Button("Forward");
+
+    /** Followed references in this window session, for Back and Forward. */
+    private final ReferenceTrail referenceTrail = new ReferenceTrail();
 
     /**
      * The menu bar, with the items whose enabled state depends on the document or the server
@@ -786,7 +792,50 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         collapseButton.getStyleClass().add("button-ghost");
         collapseButton.setOnAction(event -> treeView.collapseAll());
 
-        return new ToolBar(expandButton, collapseButton);
+        backButton.setDisable(true);
+        backButton.setOnAction(event -> goBack());
+        forwardButton.setDisable(true);
+        forwardButton.setOnAction(event -> goForward());
+
+        return new ToolBar(expandButton, collapseButton, new javafx.scene.control.Separator(),
+                backButton, forwardButton);
+    }
+
+    /** Goes back to the previous resource or Bundle entry in the reference trail. */
+    private void goBack() {
+        referenceTrail.sync(documentSession);
+        if (!referenceTrail.canGoBack()) {
+            setStatus("There is nothing to go back to.");
+            updateReferenceTrailActions();
+            return;
+        }
+        ReferenceTrail.Place place = referenceTrail.back(documentSession, "going back");
+        if (place != null) {
+            setStatus("Went back to " + documentSession.label() + ".");
+        }
+        updateReferenceTrailActions();
+    }
+
+    /** Goes forward to the next resource or Bundle entry in the reference trail. */
+    private void goForward() {
+        referenceTrail.sync(documentSession);
+        if (!referenceTrail.canGoForward()) {
+            setStatus("There is nothing to go forward to.");
+            updateReferenceTrailActions();
+            return;
+        }
+        ReferenceTrail.Place place = referenceTrail.forward(documentSession, "going forward");
+        if (place != null) {
+            setStatus("Went forward to " + documentSession.label() + ".");
+        }
+        updateReferenceTrailActions();
+    }
+
+    /** Enables Back and Forward, dropping a trail that no longer matches the viewer. */
+    private void updateReferenceTrailActions() {
+        referenceTrail.sync(documentSession);
+        backButton.setDisable(!referenceTrail.canGoBack());
+        forwardButton.setDisable(!referenceTrail.canGoForward());
     }
 
     private void wireInteractions() {
@@ -1308,18 +1357,23 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         ReferenceIntegrityChecker.Report report =
                 fhirService.checkReferences(loaded.getResource(), baseUrl);
         IBaseResource root = loaded.getResource();
+        IBaseResource current = documentSession.resource() == null
+                ? root : documentSession.resource();
+        List<ReferenceInboundFinder.Inbound> inbound =
+                fhirService.inboundReferences(root, current, baseUrl);
         ReferenceOpenActions openActions = new ReferenceOpenActions(fhirService, root,
                 documentSession, (target, type, id) -> serverService.read(target, type, id),
-                this::setStatus);
+                referenceTrail, this::setStatus);
         ReferenceIntegrityDialog dialog = new ReferenceIntegrityDialog(serverService, server,
                 report, path -> {
                     if (documentSession.selectPath(path)) {
                         setStatus("Selected " + path + " in the resource tree.");
                     }
-                }, entry -> fhirService.openTarget(root, entry), openActions);
+                }, entry -> fhirService.openTarget(root, entry), openActions, inbound);
         dialog.initOwner(stage);
         DialogTheme.apply(dialog.getDialogPane(), themeManager);
         dialog.showAndWait();
+        updateReferenceTrailActions();
     }
 
     /**

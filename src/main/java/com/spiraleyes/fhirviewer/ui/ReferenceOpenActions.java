@@ -11,6 +11,7 @@ import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceInboundFinder.Inbound;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Entry;
 import com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenTarget;
 
@@ -26,7 +27,7 @@ import com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenTarget;
 final class ReferenceOpenActions {
 
     /** What opening a reference target needs from the document. */
-    interface Document {
+    interface Document extends ReferenceTrail.Host {
 
         /** Asks before unsaved work is discarded; {@code false} stops the action. */
         boolean confirmDiscard(String action);
@@ -89,6 +90,7 @@ final class ReferenceOpenActions {
     private final IBaseResource root;
     private final Document document;
     private final ServerReader reader;
+    private final ReferenceTrail trail;
     private final Consumer<String> status;
 
     /**
@@ -96,14 +98,16 @@ final class ReferenceOpenActions {
      * @param root        the loaded resource the reference rows belong to
      * @param document    the document that shows the opened target
      * @param reader      reads a target from the server
+     * @param trail       records followed references for Back and Forward, or {@code null}
      * @param status      the status-bar callback
      */
     ReferenceOpenActions(FhirService fhirService, IBaseResource root, Document document,
-            ServerReader reader, Consumer<String> status) {
+            ServerReader reader, ReferenceTrail trail, Consumer<String> status) {
         this.fhirService = fhirService;
         this.root = root;
         this.document = document;
         this.reader = reader;
+        this.trail = trail;
         this.status = status;
     }
 
@@ -137,10 +141,40 @@ final class ReferenceOpenActions {
 
     private Result openLoaded(OpenTarget target) {
         BundleEntryInfo bundleEntry = target.bundleEntry();
-        if (bundleEntry == null || !document.displayBundleEntry(bundleEntry)) {
+        if (bundleEntry == null) {
             return Result.cancelled();
         }
+        ReferenceTrail.Place from = document.place();
+        if (!document.displayBundleEntry(bundleEntry)) {
+            return Result.cancelled();
+        }
+        if (trail != null) {
+            trail.followed(from, document.place());
+        }
         String message = "Opened " + bundleEntry.displayName() + " from the loaded Bundle.";
+        status.accept(message);
+        return Result.opened(message);
+    }
+
+    /**
+     * Opens the resource that holds an inbound reference and selects the reference
+     * element in it. Call on the JavaFX thread.
+     */
+    Result openInbound(Inbound inbound) {
+        if (inbound == null || inbound.sourceEntry() == null) {
+            return Result.cancelled();
+        }
+        ReferenceTrail.Place from = document.place();
+        if (!document.displayBundleEntry(inbound.sourceEntry())) {
+            return Result.cancelled();
+        }
+        boolean selected = document.selectPath(inbound.path());
+        if (trail != null) {
+            trail.followed(from, document.place());
+        }
+        String message = selected
+                ? "Opened " + inbound.sourceName() + " and selected " + inbound.path() + "."
+                : "Opened " + inbound.sourceName() + ".";
         status.accept(message);
         return Result.opened(message);
     }
@@ -185,10 +219,14 @@ final class ReferenceOpenActions {
      */
     Result showServerTarget(OpenTarget target, FhirServerConfiguration server,
             IBaseResource resource) {
+        ReferenceTrail.Place from = document.place();
         ServerOrigin origin = ServerOrigin.of(server.pluginId(), server.baseUrl(),
                 target.targetType(), target.targetId(), ServerResourceActions.versionOf(resource));
         String label = target.targetType() + "/" + target.targetId();
         document.show(new LoadedResource(resource, ResourceFormat.JSON, label, null), origin);
+        if (trail != null) {
+            trail.followed(from, document.place());
+        }
         String message = "Opened " + label + " from " + server.name() + ".";
         status.accept(message);
         return Result.opened(message);

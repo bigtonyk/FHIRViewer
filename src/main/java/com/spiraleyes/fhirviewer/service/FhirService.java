@@ -43,6 +43,7 @@ public class FhirService {
     private final FHIRPathService fhirPathService;
     private final ReferenceIntegrityChecker referenceChecker;
     private final ReferenceTargetLookup referenceTargetLookup;
+    private final ReferenceInboundFinder referenceInboundFinder;
 
     /** Creates a service for the default (R4) FHIR version. */
     public FhirService() {
@@ -63,6 +64,7 @@ public class FhirService {
         this.fhirPathService = new FHIRPathService(context);
         this.referenceChecker = new ReferenceIntegrityChecker(modelAdapter);
         this.referenceTargetLookup = new ReferenceTargetLookup(modelAdapter);
+        this.referenceInboundFinder = new ReferenceInboundFinder(modelAdapter);
     }
 
     /** Opens a resource file from disk. */
@@ -227,6 +229,12 @@ public class FhirService {
     /** The tree path of the contained resource a reference row points to, or null. */
     public String containedTreePath(IBaseResource root, ReferenceIntegrityChecker.Entry entry) {
         return referenceTargetLookup.containedTreePath(root, entry);
+    }
+
+    /** References in the loaded data that point to the target resource. */
+    public List<ReferenceInboundFinder.Inbound> inboundReferences(IBaseResource root,
+            IBaseResource target, String serverBaseUrl) {
+        return referenceInboundFinder.find(root, target, serverBaseUrl);
     }
 
     /**

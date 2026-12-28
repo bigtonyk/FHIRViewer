@@ -8,6 +8,7 @@ import java.util.function.Function;
 import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.server.FhirServerService;
 import com.spiraleyes.fhirviewer.server.ServerOperationException;
+import com.spiraleyes.fhirviewer.service.ReferenceInboundFinder.Inbound;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Entry;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Status;
@@ -38,7 +39,9 @@ import javafx.scene.layout.VBox;
  * resource came from a configured server, unresolved references are checked on that server
  * when the dialog opens and again through the button. Selecting a row asks the window to
  * select the matching element in the resource tree. Double-clicking a row, pressing Enter
- * on it, or pressing Open asks the window to open the row's target.</p>
+ * on it, or pressing Open asks the window to open the row's target. Below that list,
+ * the same screen lists the references in the loaded data that point to the open
+ * resource; clicking one opens the resource that holds it and selects the reference.</p>
  */
 final class ReferenceIntegrityDialog extends Dialog<Void> {
 
@@ -49,7 +52,10 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     private final ReferenceOpenActions openActions;
 
     private final List<Entry> entries = new ArrayList<>();
+    private final List<Inbound> inboundEntries = new ArrayList<>();
     private final TableView<Entry> table = new TableView<>();
+    private final TableView<Inbound> inboundTable = new TableView<>();
+    private final Label inboundNote = new Label();
     private TableColumn<Entry, String> openColumn;
     private final Label summaryLabel = new Label();
     private final Label statusLabel = new Label(" ");
@@ -63,18 +69,23 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
     ReferenceIntegrityDialog(FhirServerService serverService, FhirServerConfiguration server,
             ReferenceIntegrityChecker.Report report, Consumer<String> locate,
-            Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions) {
+            Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions,
+            List<Inbound> inbound) {
         this.serverService = serverService;
         this.server = server;
         this.locate = locate == null ? path -> { } : locate;
         this.openTargets = openTargets == null ? entry -> null : openTargets;
         this.openActions = openActions;
         entries.addAll(report.entries());
+        if (inbound != null) {
+            inboundEntries.addAll(inbound);
+        }
 
         setTitle("Reference Integrity");
         setHeaderText("References in the open resource");
 
         configureTable();
+        configureInboundTable();
         problemsOnly.setOnAction(event -> refreshTable());
         checkServerButton.setOnAction(event -> checkOnServer());
         openButton.setOnAction(event -> requestOpen());
@@ -82,11 +93,25 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         HBox controls = new HBox(12, problemsOnly, checkServerButton, openButton);
         controls.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
 
-        VBox content = new VBox(8, summaryLabel, controls, table, statusLabel);
+        if (server != null) {
+            inboundNote.setText("References to this resource from the server were not checked.");
+        } else {
+            inboundNote.setText("");
+            inboundNote.setVisible(false);
+            inboundNote.setManaged(false);
+        }
+
+        Label fromLabel = new Label("References from this resource");
+        Label toLabel = new Label("References to this resource");
+        fromLabel.setStyle("-fx-font-weight: bold;");
+        toLabel.setStyle("-fx-font-weight: bold;");
+
+        VBox content = new VBox(8, summaryLabel, controls, fromLabel, table, toLabel, inboundNote,
+                inboundTable, statusLabel);
         content.setPadding(new Insets(8));
         VBox.setVgrow(table, Priority.ALWAYS);
         content.setPrefWidth(920);
-        content.setPrefHeight(520);
+        content.setPrefHeight(640);
         getDialogPane().setContent(content);
         getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
 
@@ -182,6 +207,60 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                 event.consume();
             }
         });
+    }
+
+    /** Builds the table of references in the loaded data that point to this resource. */
+    private void configureInboundTable() {
+        TableColumn<Inbound, String> sourceColumn = new TableColumn<>("Resource");
+        sourceColumn.setCellValueFactory(cell ->
+                new ReadOnlyStringWrapper(cell.getValue().sourceName()));
+        sourceColumn.setPrefWidth(180);
+
+        TableColumn<Inbound, String> pathColumn = new TableColumn<>("Element");
+        pathColumn.setCellValueFactory(cell ->
+                new ReadOnlyStringWrapper(cell.getValue().path()));
+        pathColumn.setPrefWidth(270);
+
+        TableColumn<Inbound, String> targetColumn = new TableColumn<>("Reference");
+        targetColumn.setCellValueFactory(cell ->
+                new ReadOnlyStringWrapper(cell.getValue().target()));
+        targetColumn.setPrefWidth(230);
+
+        TableColumn<Inbound, String> detailColumn = new TableColumn<>("Detail");
+        detailColumn.setCellValueFactory(cell ->
+                new ReadOnlyStringWrapper(cell.getValue().detail()));
+
+        inboundTable.getColumns().setAll(List.of(sourceColumn, pathColumn, targetColumn,
+                detailColumn));
+        inboundTable.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
+        inboundTable.setPlaceholder(new Label(
+                "No other resource in the loaded data points to this resource."));
+        inboundTable.setPrefHeight(150);
+        inboundTable.getItems().setAll(inboundEntries);
+        // Clicking an inbound row opens the resource that holds the reference.
+        inboundTable.getSelectionModel().selectedItemProperty().addListener(
+                (observable, previous, selected) -> {
+                    if (selected != null) {
+                        requestOpenInbound(selected);
+                    }
+                });
+    }
+
+    /** Opens the resource that holds an inbound reference and selects the reference. */
+    private void requestOpenInbound(Inbound inbound) {
+        if (openTask != null && openTask.isRunning()) {
+            return;
+        }
+        if (openActions == null) {
+            statusLabel.setText("Opening a target is not available here.");
+            return;
+        }
+        ReferenceOpenActions.Result result = openActions.openInbound(inbound);
+        if (result.kind() == ReferenceOpenActions.Kind.OPENED) {
+            close();
+        } else if (result.message() != null) {
+            statusLabel.setText(result.message());
+        }
     }
 
     private void refreshTable() {
@@ -466,5 +545,13 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
     Button openButton() {
         return openButton;
+    }
+
+    TableView<Inbound> inboundTable() {
+        return inboundTable;
+    }
+
+    Label inboundNote() {
+        return inboundNote;
     }
 }

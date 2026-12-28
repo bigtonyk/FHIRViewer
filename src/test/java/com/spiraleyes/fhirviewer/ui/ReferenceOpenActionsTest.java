@@ -22,6 +22,7 @@ import com.spiraleyes.fhirviewer.server.ServerDefinition;
 import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceInboundFinder.Inbound;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Entry;
 import com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenTarget;
 
@@ -187,6 +188,55 @@ class ReferenceOpenActionsTest {
                 "without a server there is nothing to read from");
     }
 
+    @Test
+    @DisplayName("An inbound reference opens the resource that holds it and selects the reference")
+    void inboundReferenceOpensTheSourceResource() {
+        LoadedResource loaded = fhirService.openText(BUNDLE, "bundle.json");
+        IBaseResource observation = fhirService.findBundleEntry(loaded.getResource(),
+                "Observation", "o1", null).resource();
+        Inbound inbound = fhirService.inboundReferences(loaded.getResource(), observation, null)
+                .stream()
+                .filter(item -> "Patient/p1".equals(item.sourceName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("No inbound reference from Patient/p1"));
+        ReferenceOpenActions actions = actions(loaded,
+                (srv, type, id) -> { throw new AssertionError("no server read expected"); });
+
+        ReferenceOpenActions.Result result = actions.openInbound(inbound);
+
+        assertEquals(ReferenceOpenActions.Kind.OPENED, result.kind());
+        assertEquals("Patient/p1", document.shownEntry.displayName());
+        assertEquals("Patient.link[0].other", document.selectedPath,
+                "the reference path is relative to the entry that was opened");
+        assertEquals("Opened Patient/p1 and selected Patient.link[0].other.", result.message());
+        assertEquals(List.of(result.message()), statuses);
+    }
+
+    @Test
+    @DisplayName("Following a reference records the departure and the arrival in the trail")
+    void followingRecordsTheMoveInTheTrail() {
+        LoadedResource loaded = fhirService.openText(BUNDLE, "bundle.json");
+        Entry row = byPath(loaded).get("Bundle.entry[0].resource.link[0].other");
+        OpenTarget target = fhirService.openTarget(loaded.getResource(), row);
+        EmbeddedDocument embedded = new EmbeddedDocument(loaded);
+        ReferenceTrail trail = new ReferenceTrail();
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), embedded,
+                (srv, type, id) -> { throw new AssertionError("no server read expected"); },
+                trail, statuses::add);
+
+        ReferenceOpenActions.Result result = actions.open(row, target);
+
+        assertEquals(ReferenceOpenActions.Kind.OPENED, result.kind());
+        assertTrue(trail.canGoBack(), "the whole Bundle is now one step back");
+        assertFalse(trail.canGoForward());
+        ReferenceTrail.Place back = trail.back(embedded, "going back");
+        assertEquals(-1, back.entryIndex(), "Back returns to the whole Bundle");
+        assertTrue(trail.canGoForward());
+        ReferenceTrail.Place forward = trail.forward(embedded, "going forward");
+        assertEquals("Observation/o1", forward.entryName());
+    }
+
     private Entry serverEntry() {
         return new Entry("Patient.generalPractitioner[0]", "Practitioner/found",
                 com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Status.FOUND_ON_SERVER,
@@ -202,12 +252,77 @@ class ReferenceOpenActionsTest {
     private ReferenceOpenActions actions(LoadedResource loaded,
             ReferenceOpenActions.ServerReader reader) {
         return new ReferenceOpenActions(fhirService,
-                loaded == null ? null : loaded.getResource(), document, reader, statuses::add);
+                loaded == null ? null : loaded.getResource(), document, reader, null,
+                statuses::add);
     }
 
     private Map<String, Entry> byPath(LoadedResource loaded) {
         return fhirService.checkReferences(loaded.getResource(), null).entries().stream()
                 .collect(Collectors.toMap(Entry::path, Function.identity()));
+    }
+
+    /** A small document that keeps the place and the shown entry for trail tests. */
+    private static final class EmbeddedDocument implements ReferenceOpenActions.Document {
+
+        private final LoadedResource loaded;
+        private ReferenceTrail.Place place;
+        private BundleEntryInfo entry;
+        private String selectedPath;
+
+        EmbeddedDocument(LoadedResource loaded) {
+            this.loaded = loaded;
+            this.place = new ReferenceTrail.Place(loaded, null, -1, null, null,
+                    loaded.getDisplayName());
+        }
+
+        @Override
+        public boolean confirmDiscard(String action) {
+            return true;
+        }
+
+        @Override
+        public boolean displayBundleEntry(BundleEntryInfo newEntry) {
+            entry = newEntry;
+            place = new ReferenceTrail.Place(loaded, null, newEntry.index(),
+                    newEntry.displayName(), null, newEntry.displayName());
+            return true;
+        }
+
+        @Override
+        public boolean selectPath(String path) {
+            selectedPath = path;
+            return true;
+        }
+
+        @Override
+        public void show(LoadedResource resource, ServerOrigin origin) {
+        }
+
+        @Override
+        public ReferenceTrail.Place place() {
+            return place;
+        }
+
+        @Override
+        public boolean restore(ReferenceTrail.Place target, String action) {
+            if (target.entryIndex() < 0) {
+                entry = null;
+                place = new ReferenceTrail.Place(loaded, null, -1, null, null,
+                        loaded.getDisplayName());
+            } else {
+                for (BundleEntryInfo candidate
+                        : new FhirService().flattenBundleEntries(loaded.getResource())) {
+                    if (candidate.index() == target.entryIndex()
+                            && candidate.displayName().equals(target.entryName())) {
+                        entry = candidate;
+                        place = new ReferenceTrail.Place(loaded, null, candidate.index(),
+                                candidate.displayName(), null, candidate.displayName());
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
     }
 
     /** Records what the document was asked to do instead of driving a real window. */
@@ -221,6 +336,10 @@ class ReferenceOpenActionsTest {
         private String selectedPath;
         private LoadedResource shownResource;
         private ServerOrigin shownOrigin;
+        private ReferenceTrail.Place place;
+        private boolean restoreAnswer = true;
+        private String restoredAction;
+        private ReferenceTrail.Place restoredPlace;
 
         @Override
         public boolean confirmDiscard(String action) {
@@ -250,6 +369,18 @@ class ReferenceOpenActionsTest {
         public void show(LoadedResource resource, ServerOrigin origin) {
             shownResource = resource;
             shownOrigin = origin;
+        }
+
+        @Override
+        public ReferenceTrail.Place place() {
+            return place;
+        }
+
+        @Override
+        public boolean restore(ReferenceTrail.Place place, String action) {
+            restoredAction = action;
+            restoredPlace = place;
+            return restoreAnswer;
         }
     }
 }
