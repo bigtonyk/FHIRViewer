@@ -11,6 +11,7 @@ import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Entry;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Status;
+import com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenKind;
 import com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenTarget;
 
 import javafx.beans.property.ReadOnlyStringWrapper;
@@ -22,7 +23,10 @@ import javafx.scene.control.Dialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
+import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.MouseButton;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
@@ -33,7 +37,8 @@ import javafx.scene.layout.VBox;
  * <p>The list marks missing references clearly and can hide everything else. When the
  * resource came from a configured server, unresolved references are checked on that server
  * when the dialog opens and again through the button. Selecting a row asks the window to
- * select the matching element in the resource tree.</p>
+ * select the matching element in the resource tree. Double-clicking a row, pressing Enter
+ * on it, or pressing Open asks the window to open the row's target.</p>
  */
 final class ReferenceIntegrityDialog extends Dialog<Void> {
 
@@ -41,6 +46,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     private final FhirServerConfiguration server;
     private final Consumer<String> locate;
     private final Function<Entry, OpenTarget> openTargets;
+    private final ReferenceOpenActions openActions;
 
     private final List<Entry> entries = new ArrayList<>();
     private final TableView<Entry> table = new TableView<>();
@@ -49,17 +55,20 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     private final Label statusLabel = new Label(" ");
     private final CheckBox problemsOnly = new CheckBox("Show only missing or external references");
     private final Button checkServerButton = new Button("Check on server");
+    private final Button openButton = new Button("Open");
 
     private BackgroundTasks.Running checkTask;
+    private BackgroundTasks.Running openTask;
     private boolean closed;
 
     ReferenceIntegrityDialog(FhirServerService serverService, FhirServerConfiguration server,
             ReferenceIntegrityChecker.Report report, Consumer<String> locate,
-            Function<Entry, OpenTarget> openTargets) {
+            Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions) {
         this.serverService = serverService;
         this.server = server;
         this.locate = locate == null ? path -> { } : locate;
         this.openTargets = openTargets == null ? entry -> null : openTargets;
+        this.openActions = openActions;
         entries.addAll(report.entries());
 
         setTitle("Reference Integrity");
@@ -68,7 +77,9 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         configureTable();
         problemsOnly.setOnAction(event -> refreshTable());
         checkServerButton.setOnAction(event -> checkOnServer());
-        HBox controls = new HBox(12, problemsOnly, checkServerButton);
+        openButton.setOnAction(event -> requestOpen());
+        openButton.setDisable(true);
+        HBox controls = new HBox(12, problemsOnly, checkServerButton, openButton);
         controls.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
 
         VBox content = new VBox(8, summaryLabel, controls, table, statusLabel);
@@ -91,6 +102,9 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             closed = true;
             if (checkTask != null) {
                 checkTask.cancel();
+            }
+            if (openTask != null) {
+                openTask.cancel();
             }
         });
     }
@@ -148,7 +162,26 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                     if (selected != null) {
                         locate.accept(selected.path());
                     }
+                    updateOpenAction();
                 });
+        // Opening is a separate action: a single click only locates the element.
+        table.setRowFactory(view -> {
+            TableRow<Entry> row = new TableRow<>();
+            row.setOnMouseClicked(event -> {
+                if (event.getButton() == MouseButton.PRIMARY && event.getClickCount() == 2
+                        && !row.isEmpty()) {
+                    requestOpen();
+                }
+            });
+            return row;
+        });
+        table.setOnKeyPressed(event -> {
+            if (event.getCode() == KeyCode.ENTER
+                    && table.getSelectionModel().getSelectedItem() != null) {
+                requestOpen();
+                event.consume();
+            }
+        });
     }
 
     private void refreshTable() {
@@ -158,6 +191,110 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                 .toList();
         table.getItems().setAll(shown);
         checkServerButton.setDisable(server == null || !hasServerCheckable());
+        updateOpenAction();
+    }
+
+    /** Enables Open only for a row that can open, and keeps it off while a read runs. */
+    private void updateOpenAction() {
+        Entry selected = table.getSelectionModel().getSelectedItem();
+        OpenTarget target = selected == null ? null : openTargets.apply(selected);
+        boolean running = openTask != null && openTask.isRunning();
+        openButton.setDisable(running || target == null || !target.canOpen());
+    }
+
+    /** Opens the target of the selected row: double-click, Enter or the Open button. */
+    private void requestOpen() {
+        if (openTask != null && openTask.isRunning()) {
+            return;
+        }
+        Entry selected = table.getSelectionModel().getSelectedItem();
+        if (selected == null) {
+            statusLabel.setText("Select a reference row to open its target.");
+            return;
+        }
+        OpenTarget target = openTargets.apply(selected);
+        if (target == null || !target.canOpen()) {
+            statusLabel.setText("Cannot open " + selected.target() + ": "
+                    + (target == null || target.reason() == null
+                            ? "this target cannot be opened." : target.reason()));
+            return;
+        }
+        if (openActions == null) {
+            statusLabel.setText("Opening a target is not available here.");
+            return;
+        }
+        if (target.kind() == OpenKind.ON_SERVER) {
+            openOnServer(selected, target);
+            return;
+        }
+        ReferenceOpenActions.Result result = openActions.open(selected, target);
+        if (result.kind() == ReferenceOpenActions.Kind.OPENED) {
+            close();
+        } else if (result.message() != null) {
+            statusLabel.setText(result.message());
+        }
+    }
+
+    /** Reads a server target off the JavaFX thread, then shows it or explains the failure. */
+    private void openOnServer(Entry entry, OpenTarget target) {
+        String rowKey = target.targetType() + "/" + target.targetId();
+        if (server == null || serverService == null) {
+            statusLabel.setText("Cannot open " + rowKey
+                    + ": no server is configured for this resource.");
+            return;
+        }
+        // Asked before the read starts: a cancelled prompt must not contact the server.
+        if (!openActions.allowServerOpen(entry, server)) {
+            return;
+        }
+        int index = entries.indexOf(entry);
+        openButton.setDisable(true);
+        checkServerButton.setDisable(true);
+        statusLabel.setText("Opening " + rowKey + " from " + server.name() + "...");
+        openTask = BackgroundTasks.run("reference-open",
+                () -> openActions.readServerTarget(server, target), attempt -> {
+                    openTask = null;
+                    if (closed) {
+                        return;
+                    }
+                    checkServerButton.setDisable(server == null || !hasServerCheckable());
+                    updateOpenAction();
+                    if (attempt.cancelled()) {
+                        statusLabel.setText("Opening " + rowKey + " was cancelled.");
+                        return;
+                    }
+                    if (!attempt.succeeded()) {
+                        statusLabel.setText("Could not open " + rowKey + " from "
+                                + server.name() + ": " + attempt.failure());
+                        return;
+                    }
+                    ReferenceOpenActions.ServerRead read = attempt.value();
+                    if (read.notFound()) {
+                        String detail = "Neither the loaded data nor the server has "
+                                + rowKey + ".";
+                        if (index >= 0 && index < entries.size()) {
+                            entries.set(index, entries.get(index)
+                                    .withStatus(Status.MISSING, detail));
+                            refreshTable();
+                            updateSummary();
+                        }
+                        statusLabel.setText("Cannot open " + rowKey
+                                + ": the server does not have it. The row is now marked missing.");
+                        return;
+                    }
+                    if (read.failure() != null || read.resource() == null) {
+                        String reason = read.failure() != null ? read.failure()
+                                : "the server returned no resource.";
+                        statusLabel.setText("Could not open " + rowKey + " from "
+                                + server.name() + ": " + reason);
+                        return;
+                    }
+                    ReferenceOpenActions.Result result = openActions.showServerTarget(
+                            target, server, read.resource());
+                    if (result.kind() == ReferenceOpenActions.Kind.OPENED) {
+                        close();
+                    }
+                });
     }
 
     private boolean hasServerCheckable() {
@@ -325,5 +462,9 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
     TableColumn<Entry, String> openColumn() {
         return openColumn;
+    }
+
+    Button openButton() {
+        return openButton;
     }
 }

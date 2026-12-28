@@ -224,6 +224,11 @@ public class FhirService {
         return referenceTargetLookup.openTarget(root, entry);
     }
 
+    /** The tree path of the contained resource a reference row points to, or null. */
+    public String containedTreePath(IBaseResource root, ReferenceIntegrityChecker.Entry entry) {
+        return referenceTargetLookup.containedTreePath(root, entry);
+    }
+
     /**
      * Finds a Bundle entry by fullUrl or by resource type and id, including entries of a
      * nested Bundle. Returns {@code null} when the Bundle has no matching entry.

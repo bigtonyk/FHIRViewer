@@ -128,6 +128,11 @@ class ReferenceTargetLookupTest {
         assertEquals(OpenKind.LOADED_BUNDLE_ENTRY, resolvedEntry.kind());
         assertEquals("Observation/o1", resolvedEntry.bundleEntry().displayName());
 
+        assertEquals("Bundle.entry[0].resource.contained[0]",
+                fhirService.containedTreePath(loaded.getResource(),
+                        byPath.get("Bundle.entry[0].resource.managingOrganization")),
+                "the contained node path is relative to the resource that holds the reference");
+
         OpenTarget fullUrl = open(loaded, byPath.get("Bundle.entry[1].resource.subject"));
         assertEquals(OpenKind.LOADED_BUNDLE_ENTRY, fullUrl.kind(),
                 "a urn:uuid reference found by fullUrl opens its Bundle entry");
@@ -178,6 +183,9 @@ class ReferenceTargetLookupTest {
         assertEquals(OpenKind.CONTAINED, contained.kind(),
                 "a resolved reference to a contained resource selects the contained node");
         assertEquals("org1", contained.containedId());
+        assertEquals("Patient.contained[0]", fhirService.containedTreePath(loaded.getResource(),
+                byPath.get("Patient.managingOrganization")),
+                "a contained node path starts at the open resource");
 
         OpenTarget self = open(loaded, byPath.get("Patient.generalPractitioner[0]"));
         assertEquals(OpenKind.UNAVAILABLE, self.kind());

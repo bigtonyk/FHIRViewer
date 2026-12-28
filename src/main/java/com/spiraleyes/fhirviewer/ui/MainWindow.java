@@ -1307,12 +1307,16 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                 : origin != null ? origin.baseUrl() : null;
         ReferenceIntegrityChecker.Report report =
                 fhirService.checkReferences(loaded.getResource(), baseUrl);
+        IBaseResource root = loaded.getResource();
+        ReferenceOpenActions openActions = new ReferenceOpenActions(fhirService, root,
+                documentSession, (target, type, id) -> serverService.read(target, type, id),
+                this::setStatus);
         ReferenceIntegrityDialog dialog = new ReferenceIntegrityDialog(serverService, server,
                 report, path -> {
                     if (documentSession.selectPath(path)) {
                         setStatus("Selected " + path + " in the resource tree.");
                     }
-                }, entry -> fhirService.openTarget(loaded.getResource(), entry));
+                }, entry -> fhirService.openTarget(root, entry), openActions);
         dialog.initOwner(stage);
         DialogTheme.apply(dialog.getDialogPane(), themeManager);
         dialog.showAndWait();

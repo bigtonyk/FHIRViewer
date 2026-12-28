@@ -88,6 +88,31 @@ public final class ReferenceTargetLookup {
     }
 
     /**
+     * The resource tree path of the contained resource a reference row points to, for
+     * example {@code Patient.contained[0]}. Returns {@code null} when the loaded data has
+     * no matching contained resource.
+     *
+     * @param root  the open resource, or the loaded Bundle
+     * @param entry a reference found by {@link ReferenceIntegrityChecker}
+     */
+    public String containedTreePath(IBaseResource root, Entry entry) {
+        if (root == null || entry == null) {
+            return null;
+        }
+        Owner owner = ownerAt(root, entry.path());
+        String wantedId = entry.status() == Status.CONTAINED
+                ? bareContainedId(entry.target()) : null;
+        String path = containedPathIn(owner.resource(), owner.path(), wantedId, entry);
+        if (path != null) {
+            return path;
+        }
+        if (owner.resource() != root && owner.resource() != null) {
+            return containedPathIn(root, root.fhirType(), wantedId, entry);
+        }
+        return null;
+    }
+
+    /**
      * Finds a Bundle entry by fullUrl or by resource type and id, including entries of a
      * nested Bundle.
      *
@@ -222,18 +247,32 @@ public final class ReferenceTargetLookup {
         return (type + "/" + id).equalsIgnoreCase(entry.displayName());
     }
 
+    /** A resource that holds a reference, with its tree path. */
+    private record Owner(IBaseResource resource, String path) {
+    }
+
     /** The resource that holds the reference at the given tree path. */
     private IBaseResource ownerOf(IBaseResource root, String path) {
-        if (root == null || isBlank(path)) {
-            return root;
+        return ownerAt(root, path).resource();
+    }
+
+    /** The resource that holds the reference at the given tree path, with its tree path. */
+    private Owner ownerAt(IBaseResource root, String path) {
+        if (root == null) {
+            return new Owner(null, null);
+        }
+        String ownerPath = root.fhirType();
+        String walkPath = ownerPath;
+        IBaseResource owner = root;
+        if (isBlank(path)) {
+            return new Owner(owner, ownerPath);
         }
         String[] segments = path.split("\\.");
-        IBaseResource owner = root;
         IBase current = root;
         for (int position = 1; position < segments.length; position++) {
             Matcher matcher = SEGMENT.matcher(segments[position]);
             if (!matcher.matches()) {
-                return owner;
+                return new Owner(owner, ownerPath);
             }
             String name = matcher.group(1);
             int index = matcher.group(2) == null ? 0 : parseIndex(matcher.group(2));
@@ -245,18 +284,59 @@ public final class ReferenceTargetLookup {
                 }
             }
             if (property == null || index < 0 || index >= property.values().size()) {
-                return owner;
+                return new Owner(owner, ownerPath);
             }
             IBase value = property.values().get(index);
             if (value == null) {
-                return owner;
+                return new Owner(owner, ownerPath);
             }
             current = value;
+            walkPath = walkPath + "." + segments[position];
             if (value instanceof IBaseResource resource) {
                 owner = resource;
+                ownerPath = walkPath;
             }
         }
-        return owner;
+        return new Owner(owner, ownerPath);
+    }
+
+    /** The tree path of the contained resource that matches a reference row, or null. */
+    private String containedPathIn(IBaseResource resource, String basePath, String wantedId,
+            Entry entry) {
+        if (resource == null || basePath == null) {
+            return null;
+        }
+        for (ElementProperty property : adapter.propertiesOf(resource)) {
+            if (!"contained".equals(property.name())) {
+                continue;
+            }
+            List<IBase> values = property.values();
+            for (int index = 0; index < values.size(); index++) {
+                if (!(values.get(index) instanceof IBaseResource contained)) {
+                    continue;
+                }
+                boolean matches = wantedId != null
+                        ? wantedId.equals(idOf(contained))
+                        : entry.targetType() != null && entry.targetId() != null
+                                && entry.targetType().equals(contained.fhirType())
+                                && entry.targetId().equals(idOf(contained));
+                if (matches) {
+                    return basePath + ".contained[" + index + "]";
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String bareContainedId(String target) {
+        if (target == null) {
+            return null;
+        }
+        String id = target.trim();
+        while (id.startsWith("#")) {
+            id = id.substring(1);
+        }
+        return id.isEmpty() ? null : id;
     }
 
     private static int parseIndex(String text) {

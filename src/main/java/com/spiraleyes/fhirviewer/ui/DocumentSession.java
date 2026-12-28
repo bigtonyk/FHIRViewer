@@ -57,7 +57,7 @@ import javafx.stage.Stage;
  * restores, the {@code markDirty} on every edit, the title asterisk and the undo cap are the
  * code that was there before, moved.</p>
  */
-final class DocumentSession implements DocumentPort {
+final class DocumentSession implements DocumentPort, ReferenceOpenActions.Document {
 
     /** The application name in the window title; the window shows this text, not its own. */
     private static final String APPLICATION_TITLE = "FHIR Resource Viewer";
@@ -342,18 +342,25 @@ final class DocumentSession implements DocumentPort {
     }
 
     /** Selects and scrolls to a tree element by its path. */
-    boolean selectPath(String path) {
+    @Override
+    public boolean selectPath(String path) {
         return views.tree().selectPath(path);
     }
 
-    /** Shows the whole Bundle, or one of its entries, in every view. */
-    void displayBundleEntry(BundleEntryInfo newEntry) {
+    /**
+     * Shows the whole Bundle, or one of its entries, in every view.
+     *
+     * @return {@code false} when the user kept unapplied JSON/XML text or the entry had
+     *         no resource to show
+     */
+    @Override
+    public boolean displayBundleEntry(BundleEntryInfo newEntry) {
         if (loaded == null) {
-            return;
+            return false;
         }
         if (!confirmDiscardSourceEdits(newEntry == null
                 ? "showing the whole Bundle" : "showing a Bundle entry")) {
-            return;
+            return false;
         }
         selected = null;
         // A refusal and its mark referred to the previous display; they must not survive
@@ -370,11 +377,11 @@ final class DocumentSession implements DocumentPort {
             status.accept("Showing the Bundle resource itself: " + label);
             profileChoices.run();
             refreshTitle.run();
-            return;
+            return true;
         }
         if (!newEntry.hasResource()) {
             status.accept("Bundle entry [" + newEntry.index() + "] contains no resource to display.");
-            return;
+            return false;
         }
 
         entry = newEntry;
@@ -387,6 +394,7 @@ final class DocumentSession implements DocumentPort {
         status.accept("Showing Bundle entry [" + newEntry.index() + "] " + newEntry.displayName());
         profileChoices.run();
         refreshTitle.run();
+        return true;
     }
 
     private void updateBundleView() {
