@@ -58,6 +58,18 @@ class ReferenceIntegrityDialogUiTest {
             }
             """;
 
+    private static final String STATUS_BUNDLE = """
+            {
+              "resourceType": "Bundle",
+              "type": "collection",
+              "entry": [
+                { "resource": { "resourceType": "Patient", "id": "p1" } },
+                { "resource": { "resourceType": "Observation", "id": "o1",
+                  "status": "final", "code": { "text": "Weight" } } }
+              ]
+            }
+            """;
+
     private static final String CAPABILITIES = "{ \"resourceType\": \"CapabilityStatement\","
             + " \"status\": \"active\", \"date\": \"2024-01-01\", \"kind\": \"instance\","
             + " \"fhirVersion\": \"4.0.1\", \"format\": [ \"json\" ], \"rest\": [ {"
@@ -76,6 +88,8 @@ class ReferenceIntegrityDialogUiTest {
     private ServerDefinition definition;
     private String baseUrl;
     private final List<String> requestedPaths = Collections.synchronizedList(new ArrayList<>());
+    private volatile CountDownLatch holdGate;
+    private volatile String holdPath;
 
     @BeforeAll
     static void startToolkit() throws InterruptedException {
@@ -126,7 +140,8 @@ class ReferenceIntegrityDialogUiTest {
         ReferenceIntegrityChecker.Report report =
                 fhirService.checkReferences(loaded.getResource(), null);
         List<String> located = Collections.synchronizedList(new ArrayList<>());
-        ReferenceIntegrityDialog dialog = showDialog(report, null, located::add);
+        ReferenceIntegrityDialog dialog = showDialog(report, null, located::add,
+                entry -> fhirService.openTarget(loaded.getResource(), entry));
         try {
             runOnFxThread(() -> {
                 assertEquals(4, dialog.table().getItems().size());
@@ -138,6 +153,12 @@ class ReferenceIntegrityDialogUiTest {
                         dialog.summaryLabel().getText());
                 assertTrue(dialog.statusLabel().getText().contains("not in the loaded data"),
                         dialog.statusLabel().getText());
+                assertTrue(dialog.summaryLabel().getText().contains("1 row can be opened"),
+                        dialog.summaryLabel().getText());
+                assertEquals("Open", hint(dialog, "#org1"));
+                assertEquals("Not loaded", hint(dialog, "Practitioner/missing"));
+                assertEquals("Another server",
+                        hint(dialog, "http://other.example.org/fhir/Practitioner/p3"));
                 assertTrue(dialog.checkServerButton().isDisabled(),
                         "no server means nothing to check on a server");
                 assertEquals(Status.MISSING, dialog.table().getItems().get(1).status());
@@ -167,7 +188,8 @@ class ReferenceIntegrityDialogUiTest {
         LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
         ReferenceIntegrityChecker.Report report =
                 fhirService.checkReferences(loaded.getResource(), baseUrl);
-        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { });
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), entry));
         try {
             awaitFx(() -> dialog.statusLabel().getText().startsWith("Checked 2 references"));
             runOnFxThread(() -> {
@@ -190,6 +212,10 @@ class ReferenceIntegrityDialogUiTest {
                         dialog.statusLabel().getText());
                 assertFalse(dialog.checkServerButton().isDisabled(),
                         "the still missing reference can be checked again");
+                assertEquals("Open", hint(dialog, "Practitioner/found"));
+                assertEquals("Not loaded", hint(dialog, "Practitioner/missing"));
+                assertEquals("Another server",
+                        hint(dialog, "http://other.example.org/fhir/Practitioner/p3"));
             });
             assertTrue(requestedPaths.contains("/fhir/Practitioner/found"),
                     "paths: " + requestedPaths);
@@ -202,13 +228,87 @@ class ReferenceIntegrityDialogUiTest {
         }
     }
 
+    @Test
+    @DisplayName("Each status shows the right Open hint and the summary counts the openable rows")
+    void openHintsCoverEachStatusAndSummaryCount() throws Exception {
+        LoadedResource loaded = fhirService.openText(STATUS_BUNDLE, "bundle.json");
+        List<Entry> rows = List.of(
+                new Entry("Patient.managingOrganization", "#org1", Status.CONTAINED,
+                        "Contained resource #org1 is in this resource.", null, null),
+                new Entry("Patient.link[0].other", "Observation/o1", Status.RESOLVED,
+                        "Found in the loaded data.", "Observation", "o1"),
+                new Entry("Patient.generalPractitioner[0]", "Practitioner/found",
+                        Status.FOUND_ON_SERVER, "The server has Practitioner/found.",
+                        "Practitioner", "found"),
+                new Entry("Patient.generalPractitioner[1]", "Practitioner/missing",
+                        Status.MISSING, "Not in the loaded data.", "Practitioner", "missing"),
+                new Entry("Patient.generalPractitioner[2]",
+                        "http://other.example.org/fhir/Practitioner/p3", Status.EXTERNAL,
+                        "Points to another server, so it was not checked.", null, null),
+                new Entry("Patient.generalPractitioner[3]", "Practitioner/err",
+                        Status.UNCHECKED, "Could not check on the server.", "Practitioner", "err"));
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(rows);
+        ReferenceIntegrityDialog dialog = showDialog(report, null, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), entry));
+        try {
+            runOnFxThread(() -> {
+                assertEquals("Open", hint(dialog, "#org1"));
+                assertEquals("Open", hint(dialog, "Observation/o1"));
+                assertEquals("Open", hint(dialog, "Practitioner/found"));
+                assertEquals("Not loaded", hint(dialog, "Practitioner/missing"));
+                assertEquals("Another server",
+                        hint(dialog, "http://other.example.org/fhir/Practitioner/p3"));
+                assertEquals("Not checked", hint(dialog, "Practitioner/err"));
+                assertTrue(dialog.summaryLabel().getText().contains("6 references"),
+                        dialog.summaryLabel().getText());
+                assertTrue(dialog.summaryLabel().getText().contains("3 rows can be opened"),
+                        dialog.summaryLabel().getText());
+            });
+        } finally {
+            runOnFxThread(dialog::close);
+        }
+    }
+
+    @Test
+    @DisplayName("The Open hint changes from Not loaded to Open after the server check finds the target")
+    void openHintUpdatesAfterServerCheck() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        ReferenceIntegrityChecker.Report report =
+                fhirService.checkReferences(loaded.getResource(), baseUrl);
+        holdPath = "/Practitioner/found";
+        holdGate = new CountDownLatch(1);
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), entry));
+        try {
+            awaitFx(() -> dialog.statusLabel().getText().startsWith("Checking 2 references"));
+            runOnFxThread(() -> assertEquals("Not loaded", hint(dialog, "Practitioner/found")));
+            holdGate.countDown();
+            awaitFx(() -> dialog.statusLabel().getText().startsWith("Checked 2 references"));
+            runOnFxThread(() -> {
+                assertEquals("Open", hint(dialog, "Practitioner/found"));
+                assertEquals("Not loaded", hint(dialog, "Practitioner/missing"));
+            });
+        } finally {
+            holdGate.countDown();
+            runOnFxThread(dialog::close);
+        }
+    }
+
+    private static String hint(ReferenceIntegrityDialog dialog, String target) {
+        Entry row = dialog.table().getItems().stream()
+                .filter(entry -> entry.target().equals(target))
+                .findFirst().orElseThrow();
+        return dialog.openColumn().getCellData(row);
+    }
+
     private ReferenceIntegrityDialog showDialog(ReferenceIntegrityChecker.Report report,
-            ServerDefinition serverDefinition, java.util.function.Consumer<String> locate)
+            ServerDefinition serverDefinition, java.util.function.Consumer<String> locate,
+            java.util.function.Function<Entry, com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenTarget> openTargets)
             throws Exception {
         AtomicReference<ReferenceIntegrityDialog> holder = new AtomicReference<>();
         runOnFxThread(() -> {
             ReferenceIntegrityDialog dialog =
-                    new ReferenceIntegrityDialog(service, serverDefinition, report, locate);
+                    new ReferenceIntegrityDialog(service, serverDefinition, report, locate, openTargets);
             holder.set(dialog);
             dialog.show();
         });
@@ -218,6 +318,14 @@ class ReferenceIntegrityDialogUiTest {
     private void handle(HttpExchange exchange) throws IOException {
         String path = exchange.getRequestURI().getRawPath();
         requestedPaths.add(path);
+        CountDownLatch gate = holdGate;
+        if (gate != null && holdPath != null && path.endsWith(holdPath)) {
+            try {
+                gate.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
         String body;
         int status = 200;
         if (path.endsWith("/metadata")) {

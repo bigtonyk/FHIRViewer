@@ -1312,7 +1312,7 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                     if (documentSession.selectPath(path)) {
                         setStatus("Selected " + path + " in the resource tree.");
                     }
-                });
+                }, entry -> fhirService.openTarget(loaded.getResource(), entry));
         dialog.initOwner(stage);
         DialogTheme.apply(dialog.getDialogPane(), themeManager);
         dialog.showAndWait();

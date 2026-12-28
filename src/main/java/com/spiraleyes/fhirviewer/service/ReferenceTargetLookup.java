@@ -1,0 +1,312 @@
+package com.spiraleyes.fhirviewer.service;
+
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import org.hl7.fhir.instance.model.api.IBase;
+import org.hl7.fhir.instance.model.api.IBaseResource;
+import org.hl7.fhir.instance.model.api.IIdType;
+
+import com.spiraleyes.fhirviewer.fhir.ElementProperty;
+import com.spiraleyes.fhirviewer.fhir.FhirModelAdapter;
+import com.spiraleyes.fhirviewer.model.BundleEntryInfo;
+import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Entry;
+import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Status;
+
+/**
+ * Pure lookup for reference navigation: what a reference row can open and where its
+ * target is in the loaded data.
+ *
+ * <p>No UI, no network. The UI uses this to decide whether a row offers an Open action
+ * and to find the Bundle entry or contained resource to show.</p>
+ */
+public final class ReferenceTargetLookup {
+
+    /** What opening a reference row can do. */
+    public enum OpenKind {
+        /** Show the matching entry of the loaded Bundle. */
+        LOADED_BUNDLE_ENTRY,
+        /** Select the contained resource in the resource tree. */
+        CONTAINED,
+        /** Read the target from the server the resource came from. */
+        ON_SERVER,
+        /** The row cannot open a target. */
+        UNAVAILABLE
+    }
+
+    /**
+     * What a reference row can open.
+     *
+     * @param kind        the action a row offers
+     * @param reason      why the row cannot open, or {@code null} when it can open
+     * @param bundleEntry the Bundle entry to show for {@link OpenKind#LOADED_BUNDLE_ENTRY}
+     * @param targetType  resource type to read for {@link OpenKind#ON_SERVER}
+     * @param targetId    resource id to read for {@link OpenKind#ON_SERVER}
+     * @param containedId contained resource id for {@link OpenKind#CONTAINED}
+     */
+    public record OpenTarget(OpenKind kind, String reason, BundleEntryInfo bundleEntry,
+            String targetType, String targetId, String containedId) {
+
+        /** True when the row has a target that can be opened. */
+        public boolean canOpen() {
+            return kind != OpenKind.UNAVAILABLE;
+        }
+    }
+
+    private static final Pattern SEGMENT = Pattern.compile("^([A-Za-z0-9]+)(?:\\[(\\d+)\\])?$");
+
+    private final FhirModelAdapter adapter;
+
+    /** Creates a lookup on the model adapter for the application's FHIR version. */
+    public ReferenceTargetLookup(FhirModelAdapter adapter) {
+        this.adapter = adapter;
+    }
+
+    /**
+     * Decides what a reference row can open.
+     *
+     * @param root  the open resource, or the loaded Bundle
+     * @param entry a reference found by {@link ReferenceIntegrityChecker}
+     * @return the open target, never {@code null}
+     */
+    public OpenTarget openTarget(IBaseResource root, Entry entry) {
+        if (entry == null) {
+            return unavailable("No reference is selected.");
+        }
+        return switch (entry.status()) {
+            case CONTAINED -> contained(entry.target());
+            case FOUND_ON_SERVER -> onServer(entry);
+            case RESOLVED -> resolved(root, entry);
+            case MISSING -> unavailable("The target is not in the loaded data.");
+            case EXTERNAL -> unavailable("The target is on another server.");
+            case UNCHECKED -> unavailable("The server check failed for this target.");
+        };
+    }
+
+    /**
+     * Finds a Bundle entry by fullUrl or by resource type and id, including entries of a
+     * nested Bundle.
+     *
+     * @return the matching entry, or {@code null} when the Bundle has none
+     */
+    public BundleEntryInfo findBundleEntry(IBaseResource root, String targetType,
+            String targetId, String fullUrl) {
+        for (BundleEntryInfo candidate : flattenEntries(root)) {
+            if (matchesFullUrl(candidate, fullUrl)) {
+                return candidate;
+            }
+            if (matchesTypeId(candidate, targetType, targetId)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /** All entries of the Bundle, including entries of a nested Bundle. */
+    public List<BundleEntryInfo> flattenEntries(IBaseResource root) {
+        if (root == null) {
+            return List.of();
+        }
+        return flatten(adapter, adapter.entriesOf(root));
+    }
+
+    /**
+     * Flattens a list of Bundle entries and their nested entries. A Bundle entry that
+     * holds another Bundle is opened so the nested entries are included too.
+     */
+    public static List<BundleEntryInfo> flatten(FhirModelAdapter adapter,
+            List<BundleEntryInfo> entries) {
+        List<BundleEntryInfo> all = new ArrayList<>();
+        Map<IBaseResource, Boolean> visited = new IdentityHashMap<>();
+        collect(adapter, entries, all, visited);
+        return all;
+    }
+
+    private static void collect(FhirModelAdapter adapter, List<BundleEntryInfo> entries,
+            List<BundleEntryInfo> all, Map<IBaseResource, Boolean> visited) {
+        if (entries == null) {
+            return;
+        }
+        for (BundleEntryInfo entry : entries) {
+            all.add(entry);
+            collect(adapter, entry.childEntries(), all, visited);
+            IBaseResource resource = entry.resource();
+            if (resource != null && "Bundle".equals(resource.fhirType())
+                    && visited.put(resource, Boolean.TRUE) == null) {
+                collect(adapter, adapter.entriesOf(resource), all, visited);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Open target rules
+    // ------------------------------------------------------------------
+
+    private OpenTarget contained(String target) {
+        String containedId = target == null ? "" : target.trim();
+        while (containedId.startsWith("#")) {
+            containedId = containedId.substring(1);
+        }
+        if (containedId.isEmpty()) {
+            return unavailable("The reference has no contained resource id.");
+        }
+        return new OpenTarget(OpenKind.CONTAINED, null, null, null, null, containedId);
+    }
+
+    private static OpenTarget onServer(Entry entry) {
+        if (isBlank(entry.targetType()) || isBlank(entry.targetId())) {
+            return unavailable("The target has no resource type and id to read from the server.");
+        }
+        return new OpenTarget(OpenKind.ON_SERVER, null, null, entry.targetType(),
+                entry.targetId(), null);
+    }
+
+    private OpenTarget resolved(IBaseResource root, Entry entry) {
+        IBaseResource owner = ownerOf(root, entry.path());
+        String type = entry.targetType();
+        String id = entry.targetId();
+        if (isBlank(type) || isBlank(id)) {
+            // Resolved by fullUrl: open the matching Bundle entry.
+            BundleEntryInfo byFullUrl = findBundleEntry(root, null, null, entry.target());
+            if (byFullUrl == null) {
+                return unavailable("The target is not a Bundle entry that can be shown.");
+            }
+            return bundleTarget(byFullUrl);
+        }
+        if (isSelf(owner, type, id) || isSelf(root, type, id)) {
+            return unavailable("The target is the open resource itself.");
+        }
+        if (containedTarget(owner, type, id) != null
+                || (owner != root && containedTarget(root, type, id) != null)) {
+            return new OpenTarget(OpenKind.CONTAINED, null, null, null, null, id);
+        }
+        BundleEntryInfo candidate = findBundleEntry(root, type, id, entry.target());
+        if (candidate == null) {
+            return unavailable("The target is not a Bundle entry that can be shown.");
+        }
+        return bundleTarget(candidate);
+    }
+
+    private static OpenTarget bundleTarget(BundleEntryInfo entry) {
+        if (!entry.hasResource()) {
+            return unavailable("The Bundle entry has no resource to show.");
+        }
+        return new OpenTarget(OpenKind.LOADED_BUNDLE_ENTRY, null, entry, null, null, null);
+    }
+
+    private static OpenTarget unavailable(String reason) {
+        return new OpenTarget(OpenKind.UNAVAILABLE, reason, null, null, null, null);
+    }
+
+    // ------------------------------------------------------------------
+    // Matching helpers
+    // ------------------------------------------------------------------
+
+    private static boolean matchesFullUrl(BundleEntryInfo entry, String fullUrl) {
+        return !isBlank(fullUrl) && entry.fullUrl() != null
+                && entry.fullUrl().trim().equals(fullUrl.trim());
+    }
+
+    private static boolean matchesTypeId(BundleEntryInfo entry, String type, String id) {
+        if (isBlank(type) || isBlank(id)) {
+            return false;
+        }
+        IBaseResource resource = entry.resource();
+        if (resource != null && type.equals(resource.fhirType()) && id.equals(idOf(resource))) {
+            return true;
+        }
+        return (type + "/" + id).equalsIgnoreCase(entry.displayName());
+    }
+
+    /** The resource that holds the reference at the given tree path. */
+    private IBaseResource ownerOf(IBaseResource root, String path) {
+        if (root == null || isBlank(path)) {
+            return root;
+        }
+        String[] segments = path.split("\\.");
+        IBaseResource owner = root;
+        IBase current = root;
+        for (int position = 1; position < segments.length; position++) {
+            Matcher matcher = SEGMENT.matcher(segments[position]);
+            if (!matcher.matches()) {
+                return owner;
+            }
+            String name = matcher.group(1);
+            int index = matcher.group(2) == null ? 0 : parseIndex(matcher.group(2));
+            ElementProperty property = null;
+            for (ElementProperty candidate : adapter.propertiesOf(current)) {
+                if (name.equals(candidate.name())) {
+                    property = candidate;
+                    break;
+                }
+            }
+            if (property == null || index < 0 || index >= property.values().size()) {
+                return owner;
+            }
+            IBase value = property.values().get(index);
+            if (value == null) {
+                return owner;
+            }
+            current = value;
+            if (value instanceof IBaseResource resource) {
+                owner = resource;
+            }
+        }
+        return owner;
+    }
+
+    private static int parseIndex(String text) {
+        try {
+            return Integer.parseInt(text);
+        } catch (NumberFormatException invalid) {
+            return -1;
+        }
+    }
+
+    private IBaseResource containedTarget(IBaseResource owner, String type, String id) {
+        if (owner == null) {
+            return null;
+        }
+        for (ElementProperty property : adapter.propertiesOf(owner)) {
+            if (!"contained".equals(property.name())) {
+                continue;
+            }
+            for (IBase value : property.values()) {
+                if (value instanceof IBaseResource resource
+                        && type.equals(resource.fhirType()) && id.equals(idOf(resource))) {
+                    return resource;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isSelf(IBaseResource resource, String type, String id) {
+        return resource != null && type.equals(resource.fhirType())
+                && id.equals(idOf(resource));
+    }
+
+    private static String idOf(IBaseResource resource) {
+        IIdType id = resource.getIdElement();
+        if (id == null || !id.hasIdPart()) {
+            return null;
+        }
+        String part = id.getIdPart();
+        if (part == null) {
+            return null;
+        }
+        part = part.trim();
+        while (part.startsWith("#")) {
+            part = part.substring(1);
+        }
+        return part.isEmpty() ? null : part;
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+}

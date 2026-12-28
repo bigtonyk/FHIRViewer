@@ -42,6 +42,7 @@ public class FhirService {
     private final ValidationService validationService;
     private final FHIRPathService fhirPathService;
     private final ReferenceIntegrityChecker referenceChecker;
+    private final ReferenceTargetLookup referenceTargetLookup;
 
     /** Creates a service for the default (R4) FHIR version. */
     public FhirService() {
@@ -61,6 +62,7 @@ public class FhirService {
         this.validationService = new ValidationService(context);
         this.fhirPathService = new FHIRPathService(context);
         this.referenceChecker = new ReferenceIntegrityChecker(modelAdapter);
+        this.referenceTargetLookup = new ReferenceTargetLookup(modelAdapter);
     }
 
     /** Opens a resource file from disk. */
@@ -214,6 +216,26 @@ public class FhirService {
     /** Returns the entries of a Bundle, or an empty list for other resources. */
     public List<BundleEntryInfo> bundleEntries(IBaseResource resource) {
         return modelAdapter.entriesOf(resource);
+    }
+
+    /** Decides what a reference row can open in the loaded data. */
+    public ReferenceTargetLookup.OpenTarget openTarget(IBaseResource root,
+            ReferenceIntegrityChecker.Entry entry) {
+        return referenceTargetLookup.openTarget(root, entry);
+    }
+
+    /**
+     * Finds a Bundle entry by fullUrl or by resource type and id, including entries of a
+     * nested Bundle. Returns {@code null} when the Bundle has no matching entry.
+     */
+    public BundleEntryInfo findBundleEntry(IBaseResource root, String targetType,
+            String targetId, String fullUrl) {
+        return referenceTargetLookup.findBundleEntry(root, targetType, targetId, fullUrl);
+    }
+
+    /** All entries of a Bundle, including entries of a nested Bundle. */
+    public List<BundleEntryInfo> flattenBundleEntries(IBaseResource resource) {
+        return referenceTargetLookup.flattenEntries(resource);
     }
 
     /** True when the resource is a Bundle. */

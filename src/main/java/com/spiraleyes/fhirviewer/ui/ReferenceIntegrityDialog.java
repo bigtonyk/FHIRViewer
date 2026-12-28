@@ -3,6 +3,7 @@ package com.spiraleyes.fhirviewer.ui;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.server.FhirServerService;
@@ -10,6 +11,7 @@ import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Entry;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Status;
+import com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenTarget;
 
 import javafx.beans.property.ReadOnlyStringWrapper;
 import javafx.geometry.Insets;
@@ -38,9 +40,11 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     private final FhirServerService serverService;
     private final FhirServerConfiguration server;
     private final Consumer<String> locate;
+    private final Function<Entry, OpenTarget> openTargets;
 
     private final List<Entry> entries = new ArrayList<>();
     private final TableView<Entry> table = new TableView<>();
+    private TableColumn<Entry, String> openColumn;
     private final Label summaryLabel = new Label();
     private final Label statusLabel = new Label(" ");
     private final CheckBox problemsOnly = new CheckBox("Show only missing or external references");
@@ -50,10 +54,12 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     private boolean closed;
 
     ReferenceIntegrityDialog(FhirServerService serverService, FhirServerConfiguration server,
-            ReferenceIntegrityChecker.Report report, Consumer<String> locate) {
+            ReferenceIntegrityChecker.Report report, Consumer<String> locate,
+            Function<Entry, OpenTarget> openTargets) {
         this.serverService = serverService;
         this.server = server;
         this.locate = locate == null ? path -> { } : locate;
+        this.openTargets = openTargets == null ? entry -> null : openTargets;
         entries.addAll(report.entries());
 
         setTitle("Reference Integrity");
@@ -74,7 +80,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
 
         refreshTable();
-        summaryLabel.setText(report.summary());
+        updateSummary();
         statusLabel.setText(initialStatus());
         setOnShown(event -> {
             if (server != null && hasServerCheckable()) {
@@ -123,12 +129,18 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         TableColumn<Entry, String> targetColumn = new TableColumn<>("Reference");
         targetColumn.setCellValueFactory(cell ->
                 new ReadOnlyStringWrapper(cell.getValue().target()));
-        targetColumn.setPrefWidth(250);
+        targetColumn.setPrefWidth(230);
+
+        openColumn = new TableColumn<>("Open");
+        openColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(
+                openHint(cell.getValue(), openTargets.apply(cell.getValue()))));
+        openColumn.setPrefWidth(110);
 
         TableColumn<Entry, String> detailColumn = new TableColumn<>("Detail");
         detailColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(cell.getValue().detail()));
 
-        table.getColumns().setAll(List.of(statusColumn, pathColumn, targetColumn, detailColumn));
+        table.getColumns().setAll(List.of(statusColumn, pathColumn, targetColumn, openColumn,
+                detailColumn));
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
         table.setPlaceholder(new Label("No references found in the open resource."));
         table.getSelectionModel().selectedItemProperty().addListener(
@@ -150,6 +162,43 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
     private boolean hasServerCheckable() {
         return entries.stream().anyMatch(Entry::canCheckOnServer);
+    }
+
+    /** Short text for the Open column: "Open" or why the row cannot open. */
+    private static String openHint(Entry entry, OpenTarget target) {
+        if (target == null) {
+            return "Cannot open";
+        }
+        if (target.canOpen()) {
+            return "Open";
+        }
+        if (entry == null) {
+            return "Cannot open";
+        }
+        return switch (entry.status()) {
+            case MISSING -> "Not loaded";
+            case EXTERNAL -> "Another server";
+            case UNCHECKED -> "Not checked";
+            case RESOLVED, CONTAINED, FOUND_ON_SERVER ->
+                    target.reason() != null && target.reason().contains("itself")
+                            ? "This resource"
+                            : "Not loaded";
+        };
+    }
+
+    private void updateSummary() {
+        long openable = entries.stream()
+                .filter(entry -> {
+                    OpenTarget target = openTargets.apply(entry);
+                    return target != null && target.canOpen();
+                })
+                .count();
+        String summary = new ReferenceIntegrityChecker.Report(entries).summary();
+        if (!entries.isEmpty()) {
+            summary = summary + " " + openable + (openable == 1 ? " row" : " rows")
+                    + " can be opened.";
+        }
+        summaryLabel.setText(summary);
     }
 
     private String initialStatus() {
@@ -213,7 +262,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                 }
             }
             refreshTable();
-            summaryLabel.setText(new ReferenceIntegrityChecker.Report(entries).summary());
+            updateSummary();
             long found = attempt.value().stream()
                     .filter(outcome -> outcome.status() == Status.FOUND_ON_SERVER).count();
             long missing = attempt.value().stream()
@@ -272,5 +321,9 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
     Button checkServerButton() {
         return checkServerButton;
+    }
+
+    TableColumn<Entry, String> openColumn() {
+        return openColumn;
     }
 }

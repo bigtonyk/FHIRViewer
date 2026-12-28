@@ -438,34 +438,38 @@ final class DocumentSession implements DocumentPort {
         if (target == null) {
             return;
         }
-        for (BundleEntryInfo candidate
-                : flattenEntries(fhirService.bundleEntries(loaded.getResource()))) {
-            if (target.equalsIgnoreCase(candidate.displayName())) {
-                displayBundleEntry(candidate);
+        String type = null;
+        String id = null;
+        if (!target.startsWith("urn:")) {
+            int slash = target.indexOf('/');
+            if (slash < 0) {
                 return;
             }
+            type = target.substring(0, slash);
+            id = target.substring(slash + 1);
+        }
+        BundleEntryInfo candidate = fhirService.findBundleEntry(loaded.getResource(),
+                type, id, target);
+        if (candidate != null && candidate.hasResource()) {
+            displayBundleEntry(candidate);
+            return;
         }
         status.accept("The referenced resource " + target + " is not part of the loaded Bundle.");
     }
 
-    /** Extracts <code>Type/id</code> from a rendered reference value. */
+    /** Extracts <code>Type/id</code> or a <code>urn:</code> value from a rendered reference value. */
     private static String referenceTarget(String valueText) {
         if (valueText == null || valueText.isBlank()) {
             return null;
         }
         java.util.regex.Matcher matcher =
                 java.util.regex.Pattern.compile("([A-Za-z]+/[A-Za-z0-9\\-.]{1,64})").matcher(valueText);
-        return matcher.find() ? matcher.group(1) : null;
-    }
-
-    /** All entries of the Bundle, including nested Bundle-in-Bundle entries. */
-    private static List<BundleEntryInfo> flattenEntries(List<BundleEntryInfo> entries) {
-        List<BundleEntryInfo> all = new java.util.ArrayList<>();
-        for (BundleEntryInfo candidate : entries) {
-            all.add(candidate);
-            all.addAll(flattenEntries(candidate.childEntries()));
+        if (matcher.find()) {
+            return matcher.group(1);
         }
-        return all;
+        java.util.regex.Matcher urn =
+                java.util.regex.Pattern.compile("urn:[^\\s)]+").matcher(valueText);
+        return urn.find() ? urn.group() : null;
     }
 
     /**
@@ -1161,7 +1165,7 @@ final class DocumentSession implements DocumentPort {
      */
     private void restoreDisplayedEntry(LoadedResource restored, int index, String displayName) {
         for (BundleEntryInfo candidate
-                : flattenEntries(fhirService.bundleEntries(restored.getResource()))) {
+                : fhirService.flattenBundleEntries(restored.getResource())) {
             if (candidate.index() == index
                     && candidate.displayName().equals(displayName)
                     && candidate.hasResource()) {
