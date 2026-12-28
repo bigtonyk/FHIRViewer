@@ -269,6 +269,44 @@ public class IgPackageManager {
         return resourceIndex.describe(canonical);
     }
 
+    /** A profile found in an installed package, together with whether that package is active. */
+    public record InstalledProfile(ValidationProfile profile, boolean active) {
+    }
+
+    /**
+     * Finds the profile with the given canonical URL among all installed packages,
+     * active or inactive. Returns {@code null} when no installed package provides it.
+     */
+    public InstalledProfile findInstalledProfile(String canonical) {
+        if (canonical == null || canonical.isBlank()) {
+            return null;
+        }
+        String wanted = canonical.trim();
+        int pipe = wanted.indexOf('|');
+        if (pipe >= 0) {
+            wanted = wanted.substring(0, pipe).trim();
+        }
+        for (PackageContent content : packages.values()) {
+            for (IBaseResource resource : content.resources) {
+                if (!(resource instanceof org.hl7.fhir.r4.model.MetadataResource metadata)
+                        || !metadata.hasUrl()) {
+                    continue;
+                }
+                String url = metadata.getUrl();
+                if (!wanted.equals(url)) {
+                    continue;
+                }
+                String title = metadata.hasTitle() ? metadata.getTitle()
+                        : (metadata.hasName() ? metadata.getName() : "");
+                ValidationProfile profile = new ValidationProfile(wanted, title,
+                        content.info.name(), content.info.version());
+                return new InstalledProfile(profile,
+                        !inactivePackages.contains(content.key()));
+            }
+        }
+        return null;
+    }
+
     /** Installed profiles that constrain the given resource type (Update 12). */
     public List<PackageResourceIndex.IndexedResource> profilesFor(String resourceType) {
         return resourceIndex.profilesFor(resourceType);

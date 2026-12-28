@@ -186,6 +186,15 @@ public class FhirService {
     }
 
     /**
+     * Validates a resource against a selected profile and records where the resource
+     * came from in the run context.
+     */
+    public ValidationReport validate(IBaseResource resource, String profileCanonical,
+            String sourceLabel) {
+        return validationService.validate(resource, profileCanonical, sourceLabel);
+    }
+
+    /**
      * Evaluates a FHIRPath expression against a resource and reports the outcome:
      * a value, no value or a broken expression (never throws).
      */

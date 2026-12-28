@@ -38,6 +38,10 @@ final class MainMenuFactory {
 
         void validate();
 
+        void showValidationWorkbench();
+
+        void batchValidation();
+
         void checkReferences();
 
         void showUserGuide();
@@ -248,6 +252,12 @@ final class MainMenuFactory {
         validate.setAccelerator(KeyCombination.keyCombination("Shortcut+T"));
         validate.setOnAction(event -> window.validate());
 
+        MenuItem workbench = new MenuItem("Validation Workbench...");
+        workbench.setOnAction(event -> window.showValidationWorkbench());
+
+        MenuItem batchValidation = new MenuItem("Batch Validation...");
+        batchValidation.setOnAction(event -> window.batchValidation());
+
         MenuItem checkReferences = new MenuItem("Check References...");
         checkReferences.setOnAction(event -> window.checkReferences());
 
@@ -306,7 +316,7 @@ final class MainMenuFactory {
         // displayed resource, which is what the File menu is for. What remains here is
         // the server administration, plus the actions on a resource already read from
         // one.
-        return new Menu("Tools", null, validate, checkReferences, compare, new SeparatorMenuItem(), searchServer,
+        return new Menu("Tools", null, validate, workbench, batchValidation, checkReferences, compare, new SeparatorMenuItem(), searchServer,
                 items.refreshFromServer(), items.history(), items.patchOnServer(),
                 items.deleteFromServer(), new SeparatorMenuItem(), manageServers, managePlugins,
                 new SeparatorMenuItem(), serverStatus, runOperation,

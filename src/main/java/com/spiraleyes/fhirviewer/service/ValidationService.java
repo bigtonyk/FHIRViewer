@@ -1,11 +1,11 @@
 // Copyright (c) 2026 FHIRViewer contributors. SPDX-License-Identifier: GPL-3.0-only.
 package com.spiraleyes.fhirviewer.service;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import org.hl7.fhir.common.hapi.validation.support.InMemoryTerminologyServerValidationSupport;
 import org.hl7.fhir.common.hapi.validation.support.NpmPackageValidationSupport;
@@ -22,6 +22,7 @@ import com.spiraleyes.fhirviewer.model.ValidationIssue;
 import com.spiraleyes.fhirviewer.model.ValidationLevel;
 import com.spiraleyes.fhirviewer.model.ValidationProfile;
 import com.spiraleyes.fhirviewer.model.ValidationReport;
+import com.spiraleyes.fhirviewer.model.ValidationRunContext;
 
 import ca.uhn.fhir.context.FhirContext;
 import ca.uhn.fhir.context.support.DefaultProfileValidationSupport;
@@ -74,7 +75,7 @@ public class ValidationService {
      * error message rather than thrown, so the UI can display them.</p>
      */
     public ValidationReport validate(IBaseResource resource) {
-        return validate(resource, null);
+        return validate(resource, null, null);
     }
 
     /**
@@ -87,9 +88,36 @@ public class ValidationService {
      *                         can still be validated against an installed profile.
      */
     public ValidationReport validate(IBaseResource resource, String requestedProfile) {
+        return validate(resource, requestedProfile, null);
+    }
+
+    /**
+     * Validates a resource and records the run context in the report: when it ran,
+     * which resource and source, how profiles were chosen, and the packages that were
+     * active at that moment. The package state is copied at the start of the run, so
+     * later package changes do not alter an existing report.
+     *
+     * @param sourceLabel where the resource came from, for example a file name,
+     *                    {@code Unsaved} or {@code Server Patient/1}; may be {@code null}
+     */
+    public ValidationReport validate(IBaseResource resource, String requestedProfile,
+            String sourceLabel) {
         if (resource == null) {
             return ValidationReport.successful("");
         }
+        Instant validatedAt = Instant.now();
+        ValidationRunContext.Mode mode = modeOf(requestedProfile);
+        String requestedCanonical = mode == ValidationRunContext.Mode.EXPLICIT
+                ? stripVersion(requestedProfile.trim())
+                : "";
+        List<ValidationRunContext.ActivePackage> activePackages = packageManager
+                .getActivePackages().stream()
+                .map(pkg -> new ValidationRunContext.ActivePackage(
+                        pkg.name(), pkg.version(), pkg.fhirVersion()))
+                .toList();
+        List<String> unmetDependencies = List.copyOf(packageManager.getUnmetDependencies());
+        long packageRevision = packageManager.getRevision();
+        List<ValidationRunContext.UnresolvedProfile> unresolvedProfiles = new ArrayList<>();
         List<ValidationIssue> issues = new ArrayList<>();
         List<ValidationProfile> validatedProfiles = new ArrayList<>();
         try {
@@ -105,9 +133,13 @@ public class ValidationService {
                 if (support != null && support.fetchStructureDefinition(canonical) != null) {
                     resolvable.add(canonical);
                 } else {
+                    ValidationRunContext.UnresolvedProfile unresolved =
+                            describeUnresolved(canonical);
+                    unresolvedProfiles.add(unresolved);
                     issues.add(ValidationIssue.profileResolutionFailure(
                             ValidationIssue.Severity.ERROR,
-                            profileNotAvailable(canonical), "meta.profile", null, null));
+                            profileNotAvailable(canonical, unresolved), "meta.profile",
+                            null, null));
                 }
             }
 
@@ -121,7 +153,31 @@ public class ValidationService {
                     "Validation could not be completed: " + detail,
                     "", null, null));
         }
-        return new ValidationReport(labelOf(resource), issues, validatedProfiles);
+        ValidationRunContext context = new ValidationRunContext(validatedAt,
+                resource.fhirType(), idPartOf(resource), sourceLabel, mode, requestedCanonical,
+                activePackages, unmetDependencies, ValidationRunContext.VALIDATOR_R4,
+                unresolvedProfiles, packageRevision);
+        return new ValidationReport(labelOf(resource), issues, validatedProfiles, context);
+    }
+
+    /** The mode that describes how the profiles for this run were chosen. */
+    private static ValidationRunContext.Mode modeOf(String requestedProfile) {
+        if (BASE_DEFINITION_ONLY.equals(requestedProfile)) {
+            return ValidationRunContext.Mode.BASE_R4;
+        }
+        if (requestedProfile != null && !requestedProfile.isBlank()) {
+            return ValidationRunContext.Mode.EXPLICIT;
+        }
+        return ValidationRunContext.Mode.AUTOMATIC;
+    }
+
+    private static String idPartOf(IBaseResource resource) {
+        IIdType id = resource.getIdElement();
+        if (id == null || !id.hasIdPart()) {
+            return "";
+        }
+        String part = id.getIdPart();
+        return part == null ? "" : part;
     }
 
     // ------------------------------------------------------------------
@@ -229,19 +285,41 @@ public class ValidationService {
         return context.newJsonParser().parseResource(serialized);
     }
 
-    /** Message shown when a profile cannot be resolved from the installed packages. */
-    private String profileNotAvailable(String canonical) {
+    /** Hint for a profile that could not be resolved, using all installed packages. */
+    private ValidationRunContext.UnresolvedProfile describeUnresolved(String canonical) {
+        IgPackageManager.InstalledProfile installed =
+                packageManager.findInstalledProfile(canonical);
+        if (installed == null) {
+            return new ValidationRunContext.UnresolvedProfile(canonical, "", "", false);
+        }
+        ValidationProfile profile = installed.profile();
+        return new ValidationRunContext.UnresolvedProfile(canonical,
+                profile.packageId(), profile.packageVersion(), installed.active());
+    }
+
+    /** Message shown when a profile cannot be resolved from the active packages. */
+    private String profileNotAvailable(String canonical,
+            ValidationRunContext.UnresolvedProfile unresolved) {
         StringBuilder sb = new StringBuilder();
         sb.append("Profile not available: '").append(canonical).append("'. ");
-        List<String> installed = packageManager.getLoadedPackages().stream()
-                .map(pkg -> pkg.name() + " " + pkg.version())
-                .collect(Collectors.toList());
-        if (installed.isEmpty()) {
-            sb.append("No Implementation Guide packages are installed. Use Implementation Guide > ")
-                    .append("Manage Packages to install the required package.");
+        if (unresolved.installed() && !unresolved.active()) {
+            sb.append("Package ").append(unresolved.packageLabel())
+                    .append(" is installed but not active. Activate it in Implementation Guide > ")
+                    .append("Manage Packages.");
+        } else if (unresolved.installed()) {
+            sb.append("Package ").append(unresolved.packageLabel())
+                    .append(" is installed and active, but the profile did not resolve.");
         } else {
-            sb.append("The required Implementation Guide package is not installed. Installed")
-                    .append(" packages: ").append(String.join(", ", installed)).append('.');
+            sb.append("The required Implementation Guide package is not installed. Use ")
+                    .append("Implementation Guide > Manage Packages to install it.");
+        }
+        List<String> active = packageManager.getActivePackages().stream()
+                .map(pkg -> pkg.name() + " " + pkg.version())
+                .toList();
+        if (active.isEmpty()) {
+            sb.append(" No IG packages are active.");
+        } else {
+            sb.append(" Active packages: ").append(String.join(", ", active)).append('.');
         }
         return sb.toString();
     }
@@ -309,10 +387,7 @@ public class ValidationService {
 
     private static String labelOf(IBaseResource resource) {
         String type = resource.fhirType();
-        IIdType id = resource.getIdElement();
-        if (id == null || !id.hasIdPart()) {
-            return type;
-        }
-        return type + "/" + id.getIdPart();
+        String id = idPartOf(resource);
+        return id.isEmpty() ? type : type + "/" + id;
     }
 }

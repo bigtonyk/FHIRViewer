@@ -11,17 +11,24 @@ public final class ValidationReport {
     private final List<ValidationIssue> issues;
     private final String resourceName;
     private final List<ValidationProfile> validatedProfiles;
+    private final ValidationRunContext context;
 
     public ValidationReport(String resourceName, List<ValidationIssue> issues) {
-        this(resourceName, issues, List.of());
+        this(resourceName, issues, List.of(), ValidationRunContext.empty());
     }
 
     public ValidationReport(String resourceName, List<ValidationIssue> issues,
             List<ValidationProfile> validatedProfiles) {
+        this(resourceName, issues, validatedProfiles, ValidationRunContext.empty());
+    }
+
+    public ValidationReport(String resourceName, List<ValidationIssue> issues,
+            List<ValidationProfile> validatedProfiles, ValidationRunContext context) {
         this.resourceName = resourceName == null ? "" : resourceName;
         this.issues = List.copyOf(Objects.requireNonNull(issues, "issues"));
         this.validatedProfiles = List.copyOf(
                 Objects.requireNonNullElse(validatedProfiles, List.of()));
+        this.context = context == null ? ValidationRunContext.empty() : context;
     }
 
     public static ValidationReport successful(String resourceName) {
@@ -39,6 +46,59 @@ public final class ValidationReport {
 
     public String getResourceName() {
         return resourceName;
+    }
+
+    /** What the run validated and against which packages, or an empty context. */
+    public ValidationRunContext getContext() {
+        return context;
+    }
+
+    /**
+     * One line describing the run: mode, requested profile, validated profiles with
+     * package versions, active packages, unmet dependencies and validator version.
+     * Empty when the report has no run context.
+     */
+    public String getContextSummary() {
+        if (!context.hasRun()) {
+            return "";
+        }
+        List<String> parts = new java.util.ArrayList<>();
+        parts.add("mode: " + context.mode().label());
+        if (!context.requestedProfile().isEmpty()) {
+            parts.add("requested profile: " + context.requestedProfile());
+        }
+        if (!validatedProfiles.isEmpty()) {
+            String profiles = validatedProfiles.stream()
+                    .map(profile -> profile.packageLabel().isEmpty()
+                            ? profile.label()
+                            : profile.label() + " (" + profile.packageLabel() + ")")
+                    .filter(label -> !label.isEmpty())
+                    .collect(java.util.stream.Collectors.joining(", "));
+            if (!profiles.isEmpty()) {
+                parts.add("profiles: " + profiles);
+            }
+        }
+        if (!context.activePackages().isEmpty()) {
+            parts.add("active packages: " + context.activePackages().stream()
+                    .map(ValidationRunContext.ActivePackage::label)
+                    .collect(java.util.stream.Collectors.joining(", ")));
+        }
+        if (!context.unmetDependencies().isEmpty()) {
+            parts.add("unmet dependencies: " + String.join(", ", context.unmetDependencies()));
+        }
+        if (!context.validatorFhirVersion().isEmpty()) {
+            parts.add("validator: " + context.validatorFhirVersion());
+        }
+        StringBuilder sb = new StringBuilder("Validation run");
+        if (!context.resourceLabel().isEmpty()) {
+            sb.append(" for ").append(context.resourceLabel());
+        }
+        if (!context.sourceLabel().isEmpty()) {
+            sb.append(" from ").append(context.sourceLabel());
+        }
+        sb.append(" at ").append(context.validatedAt());
+        sb.append(" (").append(String.join("; ", parts)).append(").");
+        return sb.toString();
     }
 
     public boolean hasIssues() {

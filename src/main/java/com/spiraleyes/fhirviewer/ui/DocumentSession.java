@@ -153,6 +153,30 @@ final class DocumentSession implements DocumentPort {
         return label;
     }
 
+    /**
+     * A short source label for the validation run context: a file name, {@code Unsaved}
+     * for edited or untitled resources, or {@code Server Type/id} for server resources.
+     * Full paths with user names are never included.
+     */
+    String validationSourceLabel() {
+        if (origin != null) {
+            return "Server " + label;
+        }
+        if (loaded == null) {
+            return "";
+        }
+        if (loaded.isDirty()) {
+            return "Unsaved";
+        }
+        String sourceName = loaded.getSourceName();
+        if (sourceName == null || sourceName.isBlank()) {
+            return "Unsaved";
+        }
+        String name = sourceName.trim();
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        return slash >= 0 ? name.substring(slash + 1) : name;
+    }
+
     @Override
     public ServerOrigin origin() {
         return origin;

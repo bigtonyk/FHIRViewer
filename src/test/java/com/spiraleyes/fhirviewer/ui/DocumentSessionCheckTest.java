@@ -285,6 +285,36 @@ class DocumentSessionCheckTest {
         assertEquals("ok", outcome.get());
     }
 
+    @Test
+    @DisplayName("The validation source label shows a file name, Unsaved or the server")
+    void validationSourceLabelHidesFullPaths() throws Exception {
+        AtomicReference<String> outcome = new AtomicReference<>();
+
+        runOnFxThread(() -> {
+            Harness harness = new Harness(new AtomicInteger());
+            harness.session.show(harness.fhirService.openSample(FhirService.SAMPLE_PATIENT), null);
+            harness.session.loaded().setSourceName("C:\\Users\\me\\patient.json");
+            assertEquals("patient.json", harness.session.validationSourceLabel(),
+                    "only the file name is kept, never the full path");
+
+            harness.session.applyValueEdit(harness.node(), "Changed");
+            assertEquals("Unsaved", harness.session.validationSourceLabel(),
+                    "an edited resource is reported as unsaved");
+
+            Harness serverHarness = new Harness(new AtomicInteger());
+            ServerOrigin origin = ServerOrigin.of("plug", "http://localhost:8080/fhir",
+                    "Patient", "sample-patient", "1");
+            serverHarness.session.show(
+                    serverHarness.fhirService.openSample(FhirService.SAMPLE_PATIENT), origin);
+            assertEquals("Server " + serverHarness.session.label(),
+                    serverHarness.session.validationSourceLabel(),
+                    "a server resource names the server resource it came from");
+            outcome.set("ok");
+        });
+
+        assertEquals("ok", outcome.get());
+    }
+
     /** A session over real views and a real sample, with the window's callbacks recorded. */
     private static final class Harness {
 

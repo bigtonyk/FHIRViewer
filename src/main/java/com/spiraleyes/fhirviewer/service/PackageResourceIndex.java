@@ -102,6 +102,15 @@ public final class PackageResourceIndex {
         return found == null ? List.of() : List.copyOf(found);
     }
 
+    /** Every indexed StructureDefinition profile, in resource type then title order. */
+    public List<IndexedResource> allProfiles() {
+        List<IndexedResource> all = new ArrayList<>();
+        for (List<IndexedResource> profiles : profilesByResourceType.values()) {
+            all.addAll(profiles);
+        }
+        return List.copyOf(all);
+    }
+
     /** Total number of indexed conformance resources. */
     public int size() {
         return byCanonical.size();

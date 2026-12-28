@@ -1,5 +1,6 @@
 package com.spiraleyes.fhirviewer.ui;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Callable;
@@ -31,6 +32,7 @@ import com.spiraleyes.fhirviewer.server.SearchRequest;
 import com.spiraleyes.fhirviewer.server.SearchResultPage;
 import com.spiraleyes.fhirviewer.server.ServerCapabilities;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
+import com.spiraleyes.fhirviewer.service.ValidationBatchService;
 
 /**
  * The FHIR server search dialog, following the plan's workflow: select a server, load
@@ -129,6 +131,8 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
      * them.</p>
      */
     private com.spiraleyes.fhirviewer.server.FhirServerConfiguration resultsServer;
+    /** True when the user closed the dialog with "Validate all results". */
+    private boolean validateAllRequested;
 
     public ServerSearchDialog(
             FhirServerService serverService,
@@ -137,7 +141,7 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
             ThemeManager themeManager,
             SearchMemory memory) {
         this(serverService, serverManager, fhirService, themeManager, memory,
-                new ServerCapabilitiesCache());
+                new ServerCapabilitiesCache(), false);
     }
 
     /**
@@ -153,6 +157,22 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
             ThemeManager themeManager,
             SearchMemory memory,
             ServerCapabilitiesCache capabilitiesCache) {
+        this(serverService, serverManager, fhirService, themeManager, memory,
+                capabilitiesCache, false);
+    }
+
+    /**
+     * Creates the dialog, optionally offering a "Validate all results" button
+     * that hands the current result page to batch validation.
+     */
+    public ServerSearchDialog(
+            FhirServerService serverService,
+            FhirServerManager serverManager,
+            com.spiraleyes.fhirviewer.service.FhirService fhirService,
+            ThemeManager themeManager,
+            SearchMemory memory,
+            ServerCapabilitiesCache capabilitiesCache,
+            boolean offerValidateAll) {
         this.memory = Objects.requireNonNull(memory, "memory");
         this.capabilitiesCache = Objects.requireNonNull(capabilitiesCache, "capabilitiesCache");
         this.serverService = serverService;
@@ -232,9 +252,14 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
         pageInfo.getStyleClass().add("app-subtitle");
 
         ButtonType openType = new ButtonType("Open in viewer", ButtonBar.ButtonData.OK_DONE);
+        ButtonType validateAllType = offerValidateAll
+                ? new ButtonType("Validate all results", ButtonBar.ButtonData.OTHER) : null;
         VBox content = new VBox(10, criteriaGrid(), statusLabel, pageInfo, results);
         getDialogPane().setContent(content);
         getDialogPane().getButtonTypes().addAll(openType, ButtonType.CANCEL);
+        if (validateAllType != null) {
+            getDialogPane().getButtonTypes().add(1, validateAllType);
+        }
         // Wide enough for the criteria editor's buttons. "Parameters" / "Search string" and
         // "Add parameter" / "Remove last" were clipped at the old width, which is a worse
         // failure than a wide dialog: a button reading "Add param" is a guess.
@@ -264,6 +289,10 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
         });
 
         setResultConverter(button -> {
+            if (validateAllType != null && validateAllType.equals(button)) {
+                validateAllRequested = true;
+                return null;
+            }
             // openType, not ButtonType.OK: those are different objects, and the pane was
             // never given the predefined OK type. Comparing against OK made this answer
             // null for every press of "Open in viewer", so a picked resource was
@@ -423,6 +452,28 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
     /** The resource the user picked in the result list, or {@code null}. */
     public IBaseResource selectedResource() {
         return results.getSelectionModel().getSelectedItem();
+    }
+
+    /** True when the dialog was closed with "Validate all results". */
+    boolean validateAllRequested() {
+        return validateAllRequested;
+    }
+
+    /**
+     * The result page shown when the user asked to validate all results, as batch
+     * inputs labelled with the server they came from. Empty unless that button was used.
+     */
+    List<ValidationBatchService.Input> resultsForBatch() {
+        if (!validateAllRequested || resultsServer == null) {
+            return List.of();
+        }
+        List<ValidationBatchService.Input> inputs = new ArrayList<>();
+        for (IBaseResource resource : results.getItems()) {
+            Picked picked = pickedFor(resource, resultsServer);
+            inputs.add(ValidationBatchService.Input.resource(resource,
+                    picked.resource().getSourceName()));
+        }
+        return List.copyOf(inputs);
     }
 
     /**

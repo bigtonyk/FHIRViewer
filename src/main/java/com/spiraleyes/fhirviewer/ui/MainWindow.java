@@ -24,12 +24,14 @@ import com.spiraleyes.fhirviewer.model.ResourceFormat;
 import com.spiraleyes.fhirviewer.model.ResourceNode;
 import com.spiraleyes.fhirviewer.model.ValidationIssue;
 import com.spiraleyes.fhirviewer.model.ValidationReport;
+import com.spiraleyes.fhirviewer.model.ValidationRunContext;
 import com.spiraleyes.fhirviewer.service.FhirService;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
 import com.spiraleyes.fhirviewer.service.PackageStorage;
 import com.spiraleyes.fhirviewer.service.ResourceEditorService;
 import com.spiraleyes.fhirviewer.service.ResourceTemplateFactory;
 import com.spiraleyes.fhirviewer.service.SourceEditorService;
+import com.spiraleyes.fhirviewer.service.ValidationBatchService;
 import com.spiraleyes.fhirviewer.service.ValidationService;
 import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.server.FhirServerManager;
@@ -312,6 +314,14 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
      */
     private final ComboBox<ProfileChoice> profileChoice = new ComboBox<>();
 
+    /** The last validation report, shown by the Validation Workbench. */
+    private final ValidationWorkbenchModel validationWorkbenchModel =
+            new ValidationWorkbenchModel();
+
+    /** Runs batch validation for local files, Bundle entries and search results. */
+    private final ValidationBatchService batchValidationService =
+            new ValidationBatchService(fhirService);
+
     /** One entry of the profile picker. */
     private record ProfileChoice(String label, String canonical) {
 
@@ -506,6 +516,16 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                     @Override
                     public void checkReferences() {
                         MainWindow.this.checkReferences();
+                    }
+
+                    @Override
+                    public void showValidationWorkbench() {
+                        MainWindow.this.showValidationWorkbench();
+                    }
+
+                    @Override
+                    public void batchValidation() {
+                        MainWindow.this.showBatchValidation();
                     }
 
                     @Override
@@ -1147,23 +1167,128 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     // Validation, export and window helpers
     // ------------------------------------------------------------------
     private void validateDisplayedResource() {
+        runValidation();
+    }
+
+    /**
+     * Validates the displayed resource with the profile picker selection, stores
+     * the report for the Validation Workbench and updates the status bar. Returns
+     * the report, or {@code null} when nothing was displayed.
+     */
+    private ValidationReport runValidation() {
+        return runValidation(null, "");
+    }
+
+    /**
+     * Validates the displayed resource. A {@code null} mode uses the profile
+     * picker selection; otherwise the given mode and requested profile are used,
+     * so the workbench Re-run repeats the last run. Never modifies the resource,
+     * the editor text or the undo history.
+     */
+    private ValidationReport runValidation(ValidationRunContext.Mode mode,
+            String requestedProfile) {
         if (documentSession.resource() == null) {
             setStatus("Nothing to validate. Open a FHIR resource first.");
-            return;
+            return null;
         }
-        ProfileChoice choice = profileChoice.getValue();
-        String canonical = choice == null ? null : choice.canonical();
-        String against = choice == null || choice.canonical().isEmpty()
-                ? ""
-                : " against " + choice.label();
+        String canonical;
+        String against;
+        if (mode == null) {
+            ProfileChoice choice = profileChoice.getValue();
+            canonical = choice == null ? null : choice.canonical();
+            against = choice == null || choice.canonical().isEmpty()
+                    ? ""
+                    : " against " + choice.label();
+        } else {
+            switch (mode) {
+                case BASE_R4 -> {
+                    canonical = ValidationService.BASE_DEFINITION_ONLY;
+                    against = " against FHIR R4 " + documentSession.resource().fhirType();
+                }
+                case EXPLICIT -> {
+                    canonical = requestedProfile == null ? "" : requestedProfile;
+                    against = canonical.isBlank() ? "" : " against " + canonical;
+                }
+                case AUTOMATIC -> {
+                    canonical = null;
+                    against = "";
+                }
+                default -> {
+                    canonical = null;
+                    against = "";
+                }
+            }
+        }
         setStatus("Validating " + documentSession.label() + against + " ...");
         setBusy(true);
         try {
-            ValidationReport report = fhirService.validate(documentSession.resource(), canonical);
+            ValidationReport report = fhirService.validate(documentSession.resource(), canonical,
+                    documentSession.validationSourceLabel());
+            validationWorkbenchModel.setReport(report);
             documentSession.showValidation(report);
+            return report;
         } finally {
             setBusy(false);
         }
+    }
+
+    /**
+     * Opens the Validation Workbench on the last report. The dialog can run a new
+     * validation with the same profile picker as Tools > Validate Resource.
+     */
+    private void showValidationWorkbench() {
+        ValidationWorkbenchDialog dialog = new ValidationWorkbenchDialog(
+                validationWorkbenchModel, this::runValidation, documentSession::selectPath,
+                this::setStatus, null, documentSession.resource() == null
+                        ? null : documentSession.resource().fhirType(),
+                () -> ValidationWorkbenchDialog.PackageState.of(
+                        fhirService.validationService().getPackageManager()));
+        dialog.initOwner(stage);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        dialog.showAndWait();
+    }
+
+    /**
+     * Opens the Batch Validation dialog for local files, the resources of the open
+     * Bundle, or a server search result page. Server data is only read.
+     */
+    private void showBatchValidation() {
+        BatchValidationDialog dialog = new BatchValidationDialog(
+                batchValidationService::run, null,
+                this::bundleBatchInputs,
+                serverScreens::pickSearchResultsForBatch,
+                this::batchProfileOptions,
+                null, this::setStatus);
+        dialog.initOwner(stage);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        dialog.showAndWait();
+    }
+
+    /** Inputs for the batch dialog from the entries of the open Bundle. */
+    private List<ValidationBatchService.Input> bundleBatchInputs() {
+        LoadedResource loaded = documentSession.loaded();
+        if (loaded == null || loaded.getResource() == null
+                || !"Bundle".equals(loaded.getResource().fhirType())) {
+            return List.of();
+        }
+        String source = documentSession.validationSourceLabel();
+        if (source == null || source.isBlank()) {
+            source = "Bundle";
+        }
+        return batchValidationService.bundleInputs(loaded.getResource(), source);
+    }
+
+    /** Profile choices for a batch: automatic, base R4 only, and every installed profile. */
+    private List<BatchValidationDialog.ProfileOption> batchProfileOptions() {
+        List<BatchValidationDialog.ProfileOption> options = new java.util.ArrayList<>();
+        options.add(new BatchValidationDialog.ProfileOption("Automatic (meta.profile)", ""));
+        options.add(new BatchValidationDialog.ProfileOption("FHIR R4 base only",
+                ValidationService.BASE_DEFINITION_ONLY));
+        for (var profile : fhirService.validationService().getPackageManager()
+                .getResourceIndex().allProfiles()) {
+            options.add(new BatchValidationDialog.ProfileOption(profile.label(), profile.canonical()));
+        }
+        return options;
     }
 
     /**
@@ -1226,40 +1351,10 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
      * so a problem can be inspected in place (Update 13).
      */
     private void locateIssueInTree(ValidationIssue issue) {
-        for (String path : candidatePaths(issue.location())) {
-            if (treeView.selectPath(path)) {
-                setStatus("Selected " + path + " in the resource tree.");
-                return;
-            }
+        String path = IssueLocator.locate(issue, treeView::selectPath);
+        if (path != null) {
+            setStatus("Selected " + path + " in the resource tree.");
         }
-    }
-
-    /**
-     * Possible tree paths for a validation location. The validator reports
-     * locations such as {@code Patient.name[0].family} or
-     * {@code Patient/123: Patient.name}; the tree uses element paths without
-     * the resource type prefix.
-     */
-    private static List<String> candidatePaths(String location) {
-        if (location == null || location.isBlank()) {
-            return List.of();
-        }
-        String path = location.trim();
-        int colon = path.lastIndexOf(": ");
-        if (colon >= 0) {
-            path = path.substring(colon + 2).trim();
-        }
-        List<String> candidates = new java.util.ArrayList<>();
-        candidates.add(path);
-        int dot = path.indexOf('.');
-        if (dot > 0 && !path.substring(0, dot).contains("[")) {
-            candidates.add(path.substring(dot + 1));
-        }
-        int slash = path.indexOf('/');
-        if (slash > 0) {
-            candidates.add(path.substring(slash + 1));
-        }
-        return candidates.stream().filter(value -> !value.isBlank()).toList();
     }
     private void showUserGuide() {
         UserGuideDialog dialog = new UserGuideDialog(themeManager);

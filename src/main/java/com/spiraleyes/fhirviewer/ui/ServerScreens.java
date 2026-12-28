@@ -1,6 +1,7 @@
 package com.spiraleyes.fhirviewer.ui;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -226,6 +227,23 @@ final class ServerScreens {
             status.accept("Showing " + picked.resource().getDisplayName() + " ("
                     + picked.resource().getSourceName() + ").");
         });
+    }
+
+    /**
+     * Lets the user search a server and choose the current result page for batch
+     * validation. Only read requests are sent; nothing is written to the server.
+     */
+    List<com.spiraleyes.fhirviewer.service.ValidationBatchService.Input> pickSearchResultsForBatch() {
+        ensureConfigured();
+        if (serverManager.servers().isEmpty()) {
+            return List.of();
+        }
+        ServerSearchDialog dialog = new ServerSearchDialog(serverService, serverManager,
+                fhirService, themeManager, searchMemory, capabilitiesCache, true);
+        dialog.initOwner(owner);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        dialog.showAndWait();
+        return dialog.resultsForBatch();
     }
 
     /**
