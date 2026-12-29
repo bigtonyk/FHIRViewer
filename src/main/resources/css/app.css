@@ -365,6 +365,15 @@
     -fx-font-weight: bold;
 }
 
+/* Reference status marks in the tree (see ResourceTreeView.ReferenceMark). */
+.tree-view .tree-cell.reference-error {
+    -fx-text-fill: -danger;
+}
+
+.tree-view .tree-cell.reference-warning {
+    -fx-text-fill: -warning;
+}
+
 .tree-view .tree-disclosure-node {
     -fx-cursor: hand;
 }

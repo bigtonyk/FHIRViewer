@@ -4,6 +4,7 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -23,6 +24,23 @@ import com.spiraleyes.fhirviewer.model.ResourceNode;
  */
 public class ResourceTreeView extends TreeView<ResourceNode> {
 
+    /**
+     * A short status mark shown on a reference element, for example "Missing". The kind
+     * selects the warning or error colour.
+     */
+    public record ReferenceMark(String label, Kind kind) {
+
+        /** How prominent the mark is. */
+        public enum Kind {
+            /** The reference looks fine, for example it resolves in the loaded data. */
+            OK,
+            /** The reference was not checked or points elsewhere, so it may need a look. */
+            WARNING,
+            /** The reference is broken. */
+            ERROR
+        }
+    }
+
     /** Trees up to this many nodes are built in one step; larger ones in batches. */
     private static final int EAGER_NODE_LIMIT = 1000;
     /** Tree items added per JavaFX pulse for a large tree. */
@@ -36,6 +54,8 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
     private String filterQuery = "";
     /** The element path marked as the failing element, or {@code null}. */
     private String highlightedPath;
+    /** Reference status marks by element path; empty when no marks are shown. */
+    private Map<String, ReferenceMark> referenceMarks = Map.of();
     /** Incremented for each show so a pending batch of an old tree stops. */
     private long renderGeneration;
     /** True while a large tree is still adding items in batches. */
@@ -74,11 +94,23 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
     }
 
     /**
-     * Replaces the tree with a new root node.
+     * Replaces the tree with a new root node, without reference status marks.
      *
      * @param root the tree to display, or {@code null} to clear the view
      */
     public void show(ResourceNode root) {
+        show(root, Map.of());
+    }
+
+    /**
+     * Replaces the tree with a new root node and marks the reference elements named in
+     * {@code marks}.
+     *
+     * @param root  the tree to display, or {@code null} to clear the view
+     * @param marks status marks by element path; paths not named there get no mark
+     */
+    public void show(ResourceNode root, Map<String, ReferenceMark> marks) {
+        referenceMarks = marks == null ? Map.of() : Map.copyOf(marks);
         rootNode = root;
         highlightedPath = null;
         long generation = ++renderGeneration;
@@ -173,7 +205,7 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
         renderGeneration++;
         rendering = false;
         if (filterQuery.isEmpty()) {
-            show(rootNode);
+            show(rootNode, referenceMarks);
             return;
         }
         TreeItem<ResourceNode> rootItem = toTreeItem(rootNode, filterQuery);
@@ -236,6 +268,16 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
     /** The path currently marked as the failing element, or {@code null}. */
     String highlightedPath() {
         return highlightedPath;
+    }
+
+    /** The reference status mark shown on the element with this path, or {@code null}. */
+    ReferenceMark referenceMark(String path) {
+        return path == null ? null : referenceMarks.get(path);
+    }
+
+    /** The cell text for a node, with the status mark added when there is one. */
+    static String withReferenceMark(String text, ReferenceMark mark) {
+        return mark == null ? text : text + "  [" + mark.label() + "]";
     }
 
     /** Every element path currently present in the tree. */
@@ -342,19 +384,26 @@ public class ResourceTreeView extends TreeView<ResourceNode> {
         @Override
         protected void updateItem(ResourceNode item, boolean empty) {
             super.updateItem(item, empty);
-            getStyleClass().remove("tree-issue-highlight");
+            getStyleClass().removeAll("tree-issue-highlight", "reference-error", "reference-warning");
             if (empty || item == null) {
                 setText(null);
                 setTooltip(null);
                 return;
             }
-            setText(item.getDisplayText());
+            ReferenceMark mark = referenceMark(item.getPath());
+            setText(withReferenceMark(item.getDisplayText(), mark));
             setTooltip(new Tooltip(
                     item.getPath()
                             + "\nType: " + item.getElementInfo().getTypeCode()
-                            + "\nCardinality: " + item.getElementInfo().getCardinality()));
+                            + "\nCardinality: " + item.getElementInfo().getCardinality()
+                            + (mark == null ? "" : "\nReference: " + mark.label())));
             if (highlightedPath != null && highlightedPath.equals(item.getPath())) {
                 getStyleClass().add("tree-issue-highlight");
+            }
+            if (mark != null && mark.kind() == ReferenceMark.Kind.ERROR) {
+                getStyleClass().add("reference-error");
+            } else if (mark != null && mark.kind() == ReferenceMark.Kind.WARNING) {
+                getStyleClass().add("reference-warning");
             }
         }
     }

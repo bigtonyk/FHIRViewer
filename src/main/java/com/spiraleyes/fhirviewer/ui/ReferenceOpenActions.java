@@ -1,5 +1,6 @@
 package com.spiraleyes.fhirviewer.ui;
 
+import java.util.List;
 import java.util.function.Consumer;
 
 import org.hl7.fhir.instance.model.api.IBaseResource;
@@ -11,8 +12,10 @@ import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceBundleIssueFinder.Issue;
 import com.spiraleyes.fhirviewer.service.ReferenceInboundFinder.Inbound;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Entry;
+import com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenKind;
 import com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenTarget;
 
 /**
@@ -95,6 +98,36 @@ final class ReferenceOpenActions {
         }
     }
 
+    /**
+     * Progress of one server open, reported on the JavaFX thread. Both reference dialogs
+     * use it: the Reference Integrity dialog and the Bundle reference check.
+     */
+    interface ServerOpenListener {
+
+        /** A server read started for the row, after the unsaved-edits question was answered. */
+        default void started(FhirServerConfiguration server) {
+        }
+
+        /** A row opened in the loaded data, for example the entry that holds the reference. */
+        default void opened(Result result) {
+        }
+
+        /** The row opened a resource from a server, so the row's dialog should close. */
+        default void openedOnServer(Result result) {
+        }
+
+        /** The server does not have the target; the row can be marked missing. */
+        default void notFound(String rowKey) {
+        }
+
+        /**
+         * Nothing opened. The message says why on the JavaFX thread, or is {@code null}
+         * when the user cancelled the unsaved-edits prompt.
+         */
+        default void stopped(String message) {
+        }
+    }
+
     private final FhirService fhirService;
     private final IBaseResource root;
     private final Document document;
@@ -132,6 +165,151 @@ final class ReferenceOpenActions {
         }
         return document.confirmDiscard("opening " + target.targetType() + "/" + target.targetId()
                 + " from " + server.name());
+    }
+
+    /**
+     * Finds the server a server target belongs to. An external target names its matching
+     * configured server; any other server target belongs to the fallback server, which is
+     * the server the open resource came from.
+     */
+    static FhirServerConfiguration serverFor(OpenTarget target,
+            FhirServerConfiguration fallback, List<FhirServerConfiguration> configuredServers) {
+        if (target == null) {
+            return null;
+        }
+        if (target.serverBaseUrl() == null) {
+            return fallback;
+        }
+        String wanted = baseKey(target.serverBaseUrl());
+        if (configuredServers != null) {
+            for (FhirServerConfiguration candidate : configuredServers) {
+                if (wanted.equals(baseKey(candidate.baseUrl()))) {
+                    return candidate;
+                }
+            }
+        }
+        return fallback != null && wanted.equals(baseKey(fallback.baseUrl())) ? fallback : null;
+    }
+
+    private static String baseKey(String value) {
+        if (value == null) {
+            return "";
+        }
+        String result = value.trim();
+        while (result.endsWith("/")) {
+            result = result.substring(0, result.length() - 1);
+        }
+        return result;
+    }
+
+    /**
+     * Decides what a reference row can open on a server the user picked, when no
+     * configured server base URL matches the reference.
+     */
+    OpenTarget targetOnServer(Entry entry, FhirServerConfiguration chosen) {
+        if (chosen == null) {
+            return null;
+        }
+        return fhirService.openTargetOnServer(entry, chosen.baseUrl());
+    }
+
+    /**
+     * Opens the reference on one row of the Bundle reference check. Call on the JavaFX
+     * thread. A row that points into a configured server opens the target from that
+     * server, with the same lookup, unsaved-edits prompt and origin as the Reference
+     * Integrity dialog. Any other row opens the Bundle entry that holds the reference and
+     * selects the reference element.
+     *
+     * @param issue             the row of the Bundle reference check
+     * @param configuredServers the servers the user has configured
+     * @param listener          receives the progress on the JavaFX thread
+     * @return the running server read, or {@code null} when no server read started
+     */
+    BackgroundTasks.Running openBundleIssue(Issue issue,
+            List<FhirServerConfiguration> configuredServers, ServerOpenListener listener) {
+        ServerOpenListener sink = listener == null ? new ServerOpenListener() { } : listener;
+        if (issue == null) {
+            return null;
+        }
+        List<String> baseUrls = configuredServers == null ? List.of()
+                : configuredServers.stream().map(FhirServerConfiguration::baseUrl).toList();
+        OpenTarget target = fhirService.openTarget(root, root, issue.reference(), baseUrls);
+        if (target != null && target.kind() == OpenKind.ON_SERVER) {
+            return openServerTarget(target, null, configuredServers, sink);
+        }
+        Result result = openReference(issue.entry(), issue.entryName(),
+                issue.reference().path());
+        if (result.kind() == Kind.OPENED) {
+            sink.opened(result);
+        } else if (result.message() != null) {
+            sink.stopped(result.message());
+        }
+        return null;
+    }
+
+    /**
+     * Opens a server target from a reference row: finds the matching configured server,
+     * asks about unsaved edits, reads the target off the JavaFX thread and shows it with
+     * that server's origin. Call on the JavaFX thread.
+     *
+     * @param target            the open target, with kind {@link OpenKind#ON_SERVER}
+     * @param fallbackServer    the server the open resource came from, used when the
+     *                          target names none of its own, or {@code null}
+     * @param configuredServers the servers the user has configured
+     * @param listener          receives the progress on the JavaFX thread
+     * @return the running server read, or {@code null} when nothing started
+     */
+    BackgroundTasks.Running openServerTarget(OpenTarget target,
+            FhirServerConfiguration fallbackServer,
+            List<FhirServerConfiguration> configuredServers, ServerOpenListener listener) {
+        ServerOpenListener sink = listener == null ? new ServerOpenListener() { } : listener;
+        if (target == null) {
+            sink.stopped("No reference is selected.");
+            return null;
+        }
+        String rowKey = target.targetType() + "/" + target.targetId();
+        FhirServerConfiguration targetServer =
+                serverFor(target, fallbackServer, configuredServers);
+        if (targetServer == null) {
+            sink.stopped("Cannot open " + rowKey
+                    + ": no configured server matches this target.");
+            return null;
+        }
+        // Asked before the read starts: a cancelled prompt must not contact the server.
+        if (!allowServerOpen(target, targetServer)) {
+            return null;
+        }
+        sink.started(targetServer);
+        return BackgroundTasks.run("reference-open",
+                () -> readServerTarget(targetServer, target), attempt -> {
+                    if (attempt.cancelled()) {
+                        sink.stopped("Opening " + rowKey + " was cancelled.");
+                        return;
+                    }
+                    if (!attempt.succeeded()) {
+                        sink.stopped("Could not open " + rowKey + " from "
+                                + targetServer.name() + ": " + attempt.failure());
+                        return;
+                    }
+                    ServerRead read = attempt.value();
+                    if (read.notFound()) {
+                        sink.notFound(rowKey);
+                        return;
+                    }
+                    if (read.failure() != null || read.resource() == null) {
+                        String reason = read.failure() != null ? read.failure()
+                                : "the server returned no resource.";
+                        sink.stopped("Could not open " + rowKey + " from "
+                                + targetServer.name() + ": " + reason);
+                        return;
+                    }
+                    Result result = showServerTarget(target, targetServer, read.resource());
+                    if (result.kind() == Kind.OPENED) {
+                        sink.openedOnServer(result);
+                    } else if (result.message() != null) {
+                        sink.stopped(result.message());
+                    }
+                });
     }
 
     /**

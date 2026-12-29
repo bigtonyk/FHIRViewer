@@ -728,6 +728,269 @@ class ReferenceIntegrityDialogUiTest {
     }
 
     @Test
+    @DisplayName("A picked server opens an unmatched external target with its origin")
+    void pickedServerOpensUnmatchedExternalTarget() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        String target = "http://other.example.org/fhir/Practitioner/p3";
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(
+                List.of(externalEntry(target)));
+        FakeDocument document = new FakeDocument();
+        List<String> statuses = Collections.synchronizedList(new ArrayList<>());
+        List<String> reads = Collections.synchronizedList(new ArrayList<>());
+        String practitioner = "{ \"resourceType\": \"Practitioner\", \"id\": \"p3\","
+                + " \"meta\": { \"versionId\": \"3\" } }";
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document, (srv, type, id) -> {
+                    reads.add(srv.name() + " " + type + "/" + id);
+                    return fhirService.openText(practitioner, "practitioner.json").getResource();
+                }, null, statuses::add);
+        ReferenceIntegrityDialog dialog = showDialog(report, null, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), loaded.getResource(), entry,
+                        List.of(baseUrl)),
+                actions, List.of(), null, List.<FhirServerConfiguration>of(definition));
+        try {
+            runOnFxThread(() -> {
+                dialog.table().getSelectionModel().select(row(dialog, target));
+                assertEquals("Another server", hint(dialog, target),
+                        "automatic matching keeps the row closed when no base matches");
+                assertTrue(dialog.openButton().isDisabled());
+
+                dialog.serverChoice().getSelectionModel().select(1);
+                assertEquals("Open", hint(dialog, target),
+                        "picking a configured server makes the unmatched row openable");
+                assertTrue(dialog.summaryLabel().getText().contains("1 row can be opened"),
+                        dialog.summaryLabel().getText());
+                assertFalse(dialog.openButton().isDisabled());
+
+                dialog.serverChoice().getSelectionModel().select(0);
+                assertEquals("Another server", hint(dialog, target),
+                        "automatic matching turns the row closed again");
+                assertTrue(dialog.summaryLabel().getText().contains("0 rows can be opened"),
+                        dialog.summaryLabel().getText());
+                assertTrue(dialog.openButton().isDisabled());
+
+                dialog.serverChoice().getSelectionModel().select(1);
+                dialog.openButton().fire();
+            });
+            awaitFx(() -> !document.shownOrigins.isEmpty());
+            assertEquals(List.of("Canned Practitioner/p3"), reads,
+                    "the read goes to the picked server with the type and id from the URL");
+            assertEquals(List.of("opening Practitioner/p3 from Canned"),
+                    document.askedActions,
+                    "unsaved edits are asked about before the read");
+            assertEquals(ServerOrigin.of(definition.pluginId(), baseUrl, "Practitioner", "p3", "3"),
+                    document.shownOrigins.get(0),
+                    "the shown target carries the origin of the picked server");
+            assertEquals("Practitioner/p3", document.shownResources.get(0).getDisplayName());
+            assertEquals("Opened Practitioner/p3 from Canned.", last(statuses));
+            awaitFx(() -> !isShowing(dialog));
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
+    @DisplayName("A picked server checks an unmatched external row, then opens it from that server")
+    void pickedServerChecksAndOpensUnmatchedExternalRow() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        String target = "http://other.example.org/fhir/Practitioner/found";
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(
+                List.of(externalEntry(target)));
+        FakeDocument document = new FakeDocument();
+        List<String> statuses = Collections.synchronizedList(new ArrayList<>());
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document,
+                (srv, type, id) -> service.read(srv, type, id), null, statuses::add);
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), loaded.getResource(), entry,
+                        List.of(baseUrl)),
+                actions, List.of(), null, List.<FhirServerConfiguration>of(definition));
+        try {
+            runOnFxThread(() -> {
+                dialog.table().getSelectionModel().select(row(dialog, target));
+                assertTrue(dialog.checkServerButton().isDisabled(),
+                        "automatic matching cannot check an unmatched external row");
+                dialog.serverChoice().getSelectionModel().select(1);
+                assertFalse(dialog.checkServerButton().isDisabled(),
+                        "picking a server allows the external row to be checked on it");
+                dialog.checkServerButton().fire();
+            });
+            awaitFx(() -> row(dialog, target).status() == Status.FOUND_ON_SERVER);
+            runOnFxThread(() -> {
+                assertTrue(row(dialog, target).detail().contains(
+                                "The server has Practitioner/found."),
+                        row(dialog, target).detail());
+                assertTrue(dialog.statusLabel().getText().contains(
+                                "Checked 1 reference on Canned: 1 found, 0 missing."),
+                        dialog.statusLabel().getText());
+                assertEquals("Open", hint(dialog, target));
+                assertFalse(dialog.openButton().isDisabled());
+                dialog.openButton().fire();
+            });
+            awaitFx(() -> !document.shownOrigins.isEmpty());
+            assertEquals(baseUrl, document.shownOrigins.get(0).baseUrl(),
+                    "the open reads from the server the row was checked on");
+            assertEquals("Practitioner/found", document.shownResources.get(0).getDisplayName());
+            assertEquals("Opened Practitioner/found from Canned.", last(statuses));
+            awaitFx(() -> !isShowing(dialog));
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
+    @DisplayName("A picked server check reports an unmatched external target that is missing")
+    void pickedServerCheckReportsMissingExternalTarget() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        String target = "http://other.example.org/fhir/Practitioner/p3";
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(
+                List.of(externalEntry(target)));
+        FakeDocument document = new FakeDocument();
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document,
+                (srv, type, id) -> service.read(srv, type, id), null, message -> { });
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), loaded.getResource(), entry,
+                        List.of(baseUrl)),
+                actions, List.of(), null, List.<FhirServerConfiguration>of(definition));
+        try {
+            runOnFxThread(() -> {
+                dialog.serverChoice().getSelectionModel().select(1);
+                dialog.table().getSelectionModel().select(row(dialog, target));
+                dialog.checkServerButton().fire();
+            });
+            awaitFx(() -> row(dialog, target).status() == Status.MISSING);
+            runOnFxThread(() -> {
+                assertTrue(row(dialog, target).detail().contains(
+                                "Neither the loaded data nor the server has Practitioner/p3."),
+                        row(dialog, target).detail());
+                assertTrue(dialog.statusLabel().getText().contains(
+                                "Checked 1 reference on Canned: 0 found, 1 missing."),
+                        dialog.statusLabel().getText());
+                assertEquals("Not loaded", hint(dialog, target));
+            });
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    private String otherBaseUrl() {
+        return "http://127.0.0.1:" + server.getAddress().getPort() + "/other";
+    }
+
+    @Test
+    @DisplayName("An external row that matches its own configured server is checked there when the dialog opens")
+    void matchedExternalRowIsCheckedOnItsOwnServerWhenDialogOpens() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        String otherBase = otherBaseUrl();
+        FhirServerConfiguration other = ServerDefinition.named("Other", otherBase).build();
+        String target = otherBase + "/Practitioner/found";
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(
+                List.of(externalEntry(target)));
+        FakeDocument document = new FakeDocument();
+        List<String> statuses = Collections.synchronizedList(new ArrayList<>());
+        String practitioner = "{ \"resourceType\": \"Practitioner\", \"id\": \"found\" }";
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document,
+                (srv, type, id) -> fhirService.openText(practitioner, "practitioner.json")
+                        .getResource(),
+                null, statuses::add);
+        ReferenceIntegrityDialog dialog = showDialog(report, null, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), loaded.getResource(),
+                        entry, List.of(baseUrl, otherBase)),
+                actions, List.of(), null, List.<FhirServerConfiguration>of(definition, other));
+        try {
+            awaitFx(() -> dialog.statusLabel().getText().startsWith("Checked 1 reference on Other"));
+            runOnFxThread(() -> {
+                Entry row = row(dialog, target);
+                assertEquals(Status.FOUND_ON_SERVER, row.status(),
+                        "the external row is checked on the configured server its URL matches");
+                assertTrue(row.detail().contains("The server has Practitioner/found."),
+                        row.detail());
+                assertEquals("Open", hint(dialog, target));
+                assertTrue(dialog.summaryLabel().getText().contains("1 on server"),
+                        dialog.summaryLabel().getText());
+                assertTrue(dialog.checkServerButton().isDisabled(),
+                        "a row found on its server needs no further check");
+                assertTrue(requestedPaths.contains("/other/Practitioner/found"),
+                        "paths: " + requestedPaths);
+                assertFalse(requestedPaths.contains("/fhir/Practitioner/found"),
+                        "the open resource has no server, so no read uses its base URL");
+
+                dialog.table().getSelectionModel().select(row(dialog, target));
+                dialog.openButton().fire();
+            });
+            awaitFx(() -> !document.shownOrigins.isEmpty());
+            assertEquals(ServerOrigin.of(other.pluginId(), otherBase, "Practitioner", "found",
+                    null), document.shownOrigins.get(0),
+                    "the target opens with the origin of the server it was checked on");
+            assertEquals("Opened Practitioner/found from Other.", last(statuses));
+            awaitFx(() -> !isShowing(dialog));
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
+    @DisplayName("Check on server reads each row on its own server: matched external rows and the rest")
+    void checkOnServerUsesEachRowsOwnServer() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        String otherBase = otherBaseUrl();
+        FhirServerConfiguration other = ServerDefinition.named("Other", otherBase).build();
+        String target = otherBase + "/Practitioner/p3";
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(List.of(
+                new Entry("Patient.generalPractitioner[1]", "Practitioner/missing",
+                        Status.MISSING, "Not in the loaded data.", "Practitioner", "missing"),
+                externalEntry(target)));
+        FakeDocument document = new FakeDocument();
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document,
+                (srv, type, id) -> { throw new AssertionError("no open read expected"); },
+                null, message -> { });
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), loaded.getResource(),
+                        entry, List.of(baseUrl, otherBase)),
+                actions, List.of(), null, List.<FhirServerConfiguration>of(definition, other));
+        try {
+            awaitFx(() -> dialog.statusLabel().getText().startsWith(
+                    "Checked 2 references on Canned, Other"));
+            runOnFxThread(() -> {
+                Entry externalRow = row(dialog, target);
+                assertEquals(Status.MISSING, externalRow.status());
+                assertTrue(externalRow.detail().contains(
+                                "Neither the loaded data nor the server has Practitioner/p3."),
+                        externalRow.detail());
+                assertTrue(dialog.statusLabel().getText().contains("0 found, 2 missing"),
+                        dialog.statusLabel().getText());
+                assertTrue(requestedPaths.contains("/fhir/Practitioner/missing"),
+                        "a missing relative row is checked on the open resource's server");
+                assertTrue(requestedPaths.contains("/other/Practitioner/p3"),
+                        "a matched external row is checked on its own configured server");
+                assertFalse(requestedPaths.contains("/fhir/Practitioner/p3"),
+                        "the matched external row must not be checked on the open resource's server");
+                assertFalse(requestedPaths.contains("/other/Practitioner/missing"),
+                        "the relative row must not be checked on another server");
+                assertFalse(dialog.checkServerButton().isDisabled(),
+                        "both missing rows can be checked again");
+                dialog.checkServerButton().fire();
+            });
+            awaitFx(() -> Collections.frequency(requestedPaths, "/other/Practitioner/p3") == 2
+                    && Collections.frequency(requestedPaths, "/fhir/Practitioner/missing") == 2);
+            runOnFxThread(() -> {
+                assertEquals(2, Collections.frequency(requestedPaths,
+                        "/other/Practitioner/p3"), "the external row keeps its own server");
+                assertEquals(2, Collections.frequency(requestedPaths,
+                        "/fhir/Practitioner/missing"), "the relative row keeps the check server");
+                long reads = requestedPaths.stream()
+                        .filter(path -> !path.endsWith("/metadata")).count();
+                assertEquals(4, reads, "paths: " + requestedPaths);
+            });
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
     @DisplayName("A server target opens with its server origin and closes the dialog")
     void serverTargetOpensWithOrigin() throws Exception {
         LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");

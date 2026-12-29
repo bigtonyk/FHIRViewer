@@ -2,8 +2,8 @@ package com.spiraleyes.fhirviewer.ui;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Function;
 
+import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.service.ReferenceBundleIssueFinder.Issue;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Status;
 
@@ -23,8 +23,11 @@ import javafx.scene.layout.VBox;
  *
  * <p>Each row names the Bundle entry that holds the reference, the element path inside
  * that entry, the reference text, its status and the detail. Clicking a row opens the
- * entry in the viewer and selects the reference element. The dialog stays open, so the
- * user can walk through the other rows.</p>
+ * entry in the viewer and selects the reference element. When an external reference
+ * matches a configured server, clicking its row opens the target from that server
+ * instead, using the same lookup, unsaved-edits prompt and open path as the Reference
+ * Integrity dialog. The dialog stays open for entry opens, so the user can walk through
+ * the other rows; it closes when a target is shown from a server.</p>
  */
 final class BundleReferenceIssuesDialog extends Dialog<Void> {
 
@@ -32,14 +35,20 @@ final class BundleReferenceIssuesDialog extends Dialog<Void> {
     private final TableView<Issue> table = new TableView<>();
     private final Label summaryLabel = new Label();
     private final Label statusLabel = new Label(" ");
-    private final Function<Issue, String> opener;
+    private final ReferenceOpenActions openActions;
+    private final List<FhirServerConfiguration> configuredServers;
+    private BackgroundTasks.Running openTask;
+    private boolean closed;
 
     BundleReferenceIssuesDialog(String bundleName, List<Issue> issues,
-            Function<Issue, String> opener) {
+            ReferenceOpenActions openActions,
+            List<FhirServerConfiguration> configuredServers) {
         if (issues != null) {
             this.issues.addAll(issues);
         }
-        this.opener = opener == null ? issue -> null : opener;
+        this.openActions = openActions;
+        this.configuredServers = configuredServers == null ? List.of()
+                : List.copyOf(configuredServers);
 
         setTitle("Bundle Reference Check");
         setHeaderText("Missing and external references in " + bundleName);
@@ -56,13 +65,20 @@ final class BundleReferenceIssuesDialog extends Dialog<Void> {
 
         updateSummary();
         table.getItems().setAll(this.issues);
-        // Clicking a row opens the entry that holds the reference.
+        // Clicking a row opens its target: a configured external server, or the entry
+        // that holds the reference.
         table.getSelectionModel().selectedItemProperty().addListener(
                 (observable, previous, selected) -> {
                     if (selected != null) {
                         openRow(selected);
                     }
                 });
+        setOnHidden(event -> {
+            closed = true;
+            if (openTask != null) {
+                openTask.cancel();
+            }
+        });
     }
 
     private void configureTable() {
@@ -115,10 +131,54 @@ final class BundleReferenceIssuesDialog extends Dialog<Void> {
     }
 
     private void openRow(Issue issue) {
-        String message = opener.apply(issue);
-        if (message != null) {
-            statusLabel.setText(message);
+        if (openTask != null && openTask.isRunning()) {
+            return;
         }
+        if (openActions == null) {
+            statusLabel.setText("Opening a target is not available here.");
+            return;
+        }
+        openTask = openActions.openBundleIssue(issue, configuredServers,
+                new ReferenceOpenActions.ServerOpenListener() {
+                    @Override
+                    public void started(FhirServerConfiguration server) {
+                        statusLabel.setText("Opening " + issue.reference().target()
+                                + " from " + server.name() + "...");
+                    }
+
+                    @Override
+                    public void opened(ReferenceOpenActions.Result result) {
+                        openTask = null;
+                        if (!closed && result.message() != null) {
+                            statusLabel.setText(result.message());
+                        }
+                    }
+
+                    @Override
+                    public void openedOnServer(ReferenceOpenActions.Result result) {
+                        openTask = null;
+                        if (!closed) {
+                            close();
+                        }
+                    }
+
+                    @Override
+                    public void notFound(String rowKey) {
+                        openTask = null;
+                        if (!closed) {
+                            statusLabel.setText("Cannot open " + rowKey
+                                    + ": the server does not have it.");
+                        }
+                    }
+
+                    @Override
+                    public void stopped(String message) {
+                        openTask = null;
+                        if (!closed && message != null) {
+                            statusLabel.setText(message);
+                        }
+                    }
+                });
     }
 
     private void updateSummary() {
@@ -135,7 +195,8 @@ final class BundleReferenceIssuesDialog extends Dialog<Void> {
                 + (issues.size() == 1 ? " reference needs" : " references need")
                 + " attention: " + missing + " missing, " + external + " another server.";
         summaryLabel.setText(summary);
-        statusLabel.setText("Click a row to open its resource and select the reference.");
+        statusLabel.setText("Click a row to open it. An external reference opens on its "
+                + "configured server when one matches.");
     }
 
     TableView<Issue> table() {

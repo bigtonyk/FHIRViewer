@@ -6,7 +6,9 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.function.BiConsumer;
@@ -28,6 +30,7 @@ import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome;
 import com.spiraleyes.fhirviewer.service.FhirIssueLocator;
 import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
 import com.spiraleyes.fhirviewer.service.ResourceEditorService;
 import com.spiraleyes.fhirviewer.service.ResourceLoadException;
 import com.spiraleyes.fhirviewer.service.SourceEditorService;
@@ -303,7 +306,7 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
         undo.clear();
 
         entry = null;
-        views.tree().show(prepared.tree());
+        views.tree().show(prepared.tree(), referenceMarks());
         views.details().showNothingSelected();
         views.pretty().show(prepared.pretty());
         views.json().show(prepared.json());
@@ -332,17 +335,46 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
         }
     }
 
+    /**
+     * Reference status marks for the tree of the displayed resource. The checks are the
+     * same as the Reference Integrity dialog: the displayed resource (or Bundle entry) is
+     * checked against the whole loaded data and the server it came from, so a reference
+     * that resolves in the Bundle and one that points to another server get their marks
+     * before any server read.
+     */
+    private Map<String, ResourceTreeView.ReferenceMark> referenceMarks() {
+        if (loaded == null || displayed == null) {
+            return Map.of();
+        }
+        String baseUrl = origin == null ? null : origin.baseUrl();
+        ReferenceIntegrityChecker.Report report =
+                fhirService.checkReferences(loaded.getResource(), displayed, baseUrl);
+        Map<String, ResourceTreeView.ReferenceMark> marks = new HashMap<>();
+        for (ReferenceIntegrityChecker.Entry entry : report.entries()) {
+            marks.putIfAbsent(entry.path(), markFor(entry.status()));
+        }
+        return marks;
+    }
+
+    /** The tree mark for a reference status: its dialog label and its colour kind. */
+    static ResourceTreeView.ReferenceMark markFor(ReferenceIntegrityChecker.Status status) {
+        ResourceTreeView.ReferenceMark.Kind kind = switch (status) {
+            case MISSING -> ResourceTreeView.ReferenceMark.Kind.ERROR;
+            case EXTERNAL, UNCHECKED -> ResourceTreeView.ReferenceMark.Kind.WARNING;
+            default -> ResourceTreeView.ReferenceMark.Kind.OK;
+        };
+        return new ResourceTreeView.ReferenceMark(status.label(), kind);
+    }
+
     /** Rebuilds the tree for the currently displayed resource (the View menu toggle). */
     void refreshTree() {
         if (loaded == null) {
             return;
         }
         String selectedPath = selected == null ? null : selected.getPath();
-        if (entry == null) {
-            views.tree().show(fhirService.buildTree(loaded, views.showUnpopulated()));
-        } else {
-            views.tree().show(fhirService.buildTree(entry, views.showUnpopulated()));
-        }
+        views.tree().show(entry == null
+                ? fhirService.buildTree(loaded, views.showUnpopulated())
+                : fhirService.buildTree(entry, views.showUnpopulated()), referenceMarks());
         // Keep the element the user was looking at selected.
         views.tree().selectPath(selectedPath);
     }
@@ -386,7 +418,8 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
             displayed = loaded.getResource();
             label = loaded.getDisplayName();
             views.bundle().selectEntry(null);
-            views.tree().show(fhirService.buildTree(loaded, views.showUnpopulated()));
+            views.tree().show(fhirService.buildTree(loaded, views.showUnpopulated()),
+                    referenceMarks());
             updateDocumentViews();
             views.details().showNothingSelected();
             status.accept("Showing the Bundle resource itself: " + label);
@@ -403,7 +436,8 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
         displayed = newEntry.resource();
         label = newEntry.displayName();
         views.bundle().selectEntry(newEntry);
-        views.tree().show(fhirService.buildTree(newEntry, views.showUnpopulated()));
+        views.tree().show(fhirService.buildTree(newEntry, views.showUnpopulated()),
+                referenceMarks());
         updateDocumentViews();
         views.details().showNothingSelected();
         views.documentTabs().getSelectionModel().select(views.prettyTab());
@@ -1099,7 +1133,7 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
         loaded.markDirty();
         views.tree().show(entry == null
                 ? fhirService.buildTree(loaded, views.showUnpopulated())
-                : fhirService.buildTree(entry, views.showUnpopulated()));
+                : fhirService.buildTree(entry, views.showUnpopulated()), referenceMarks());
         // The documents are rebuilt before the selection is restored, because selecting
         // a node renders the element view of that node.
         updateDocumentViews();

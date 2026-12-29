@@ -266,6 +266,15 @@ public class FhirService {
         return referenceTargetLookup.openTarget(root, displayed, entry, serverBaseUrls);
     }
 
+    /**
+     * Decides what a reference row can open on a server the user picked, when no
+     * configured server base URL matches the reference.
+     */
+    public ReferenceTargetLookup.OpenTarget openTargetOnServer(
+            ReferenceIntegrityChecker.Entry entry, String serverBaseUrl) {
+        return referenceTargetLookup.openTargetOnServer(entry, serverBaseUrl);
+    }
+
     /** The tree path of the contained resource a reference row points to, or null. */
     public String containedTreePath(IBaseResource root, ReferenceIntegrityChecker.Entry entry) {
         return referenceTargetLookup.containedTreePath(root, entry);

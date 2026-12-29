@@ -74,6 +74,8 @@ public final class ReferenceTargetLookup {
     }
 
     private static final Pattern SEGMENT = Pattern.compile("^([A-Za-z0-9]+)(?:\\[(\\d+)\\])?$");
+    private static final Pattern RESOURCE_TYPE = Pattern.compile("^[A-Z][A-Za-z0-9]*$");
+    private static final Pattern RESOURCE_ID = Pattern.compile("^[A-Za-z0-9.-]{1,64}$");
 
     private final FhirModelAdapter adapter;
 
@@ -133,6 +135,65 @@ public final class ReferenceTargetLookup {
             case EXTERNAL -> external(entry, serverBaseUrls);
             case UNCHECKED -> unavailable("The server check failed for this target.");
         };
+    }
+
+    /**
+     * Decides what a server target can open on a server the user picked, when no
+     * configured server base URL matches the reference. For an entry with a known target
+     * type and id, those are used. Otherwise the last two path segments of an absolute
+     * reference URL name the resource; a trailing {@code /_history/<version>} is ignored.
+     *
+     * @param entry         a reference found by {@link ReferenceIntegrityChecker}
+     * @param serverBaseUrl base URL of the server the user picked
+     * @return an {@link OpenKind#ON_SERVER} target with that server base, or an
+     *         unavailable target when the reference names no resource
+     */
+    public OpenTarget openTargetOnServer(Entry entry, String serverBaseUrl) {
+        if (entry == null || isBlank(serverBaseUrl)) {
+            return unavailable("No server is selected.");
+        }
+        String base = serverBaseUrl.trim();
+        if (!isBlank(entry.targetType()) && !isBlank(entry.targetId())) {
+            return new OpenTarget(OpenKind.ON_SERVER, null, null, entry.targetType(),
+                    entry.targetId(), null, base);
+        }
+        ExternalTarget parsed = externalFromUrl(entry.target(), base);
+        if (parsed == null) {
+            return unavailable(
+                    "The reference does not name a resource that can be read from a server.");
+        }
+        return new OpenTarget(OpenKind.ON_SERVER, null, null, parsed.targetType(),
+                parsed.targetId(), null, parsed.serverBaseUrl());
+    }
+
+    /**
+     * Reads the resource type and id from the last two path segments of an absolute
+     * reference URL. A trailing {@code /_history/<version>} is skipped, and the type must
+     * start with a capital letter so a server base path alone is not taken for a resource.
+     */
+    private static ExternalTarget externalFromUrl(String target, String serverBaseUrl) {
+        UrlParts parts = parseUrl(target);
+        if (parts == null) {
+            return null;
+        }
+        String path = parts.path();
+        while (path.startsWith("/")) {
+            path = path.substring(1);
+        }
+        String[] segments = path.split("/");
+        int end = segments.length;
+        if (end >= 2 && "_history".equals(segments[end - 2])) {
+            end -= 2;
+        }
+        if (end < 2) {
+            return null;
+        }
+        String type = segments[end - 2];
+        String id = segments[end - 1];
+        if (!RESOURCE_TYPE.matcher(type).matches() || !RESOURCE_ID.matcher(id).matches()) {
+            return null;
+        }
+        return new ExternalTarget(serverBaseUrl, type, id);
     }
 
     /**

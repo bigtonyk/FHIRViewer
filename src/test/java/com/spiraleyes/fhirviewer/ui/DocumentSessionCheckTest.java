@@ -419,6 +419,93 @@ class DocumentSessionCheckTest {
         assertEquals("ok", outcome.get());
     }
 
+    private static final String REFERENCE_BUNDLE = """
+            {
+              "resourceType": "Bundle",
+              "type": "collection",
+              "entry": [
+                { "resource": { "resourceType": "Patient", "id": "p1",
+                  "contained": [
+                    { "resourceType": "Organization", "id": "org1", "name": "Clinic" }
+                  ],
+                  "managingOrganization": { "reference": "#org1" },
+                  "generalPractitioner": [
+                    { "reference": "Practitioner/missing" },
+                    { "reference": "http://example.org/fhir/Observation/o1" },
+                    { "reference": "http://other.example.org/fhir/Practitioner/p3" }
+                  ],
+                  "link": [ { "other": { "reference": "Observation/o1" } } ] } },
+                { "resource": { "resourceType": "Observation", "id": "o1",
+                  "status": "final", "code": { "text": "Weight" } } }
+              ]
+            }
+            """;
+
+    @Test
+    @DisplayName("Reference elements in the tree carry the status the dialog checks give")
+    void referenceElementsInTheTreeShowTheirStatus() throws Exception {
+        AtomicReference<String> outcome = new AtomicReference<>();
+
+        runOnFxThread(() -> {
+            Harness harness = new Harness(new AtomicInteger());
+            ServerOrigin origin = ServerOrigin.of("plug", "http://example.org/fhir",
+                    "Bundle", "b1", "1");
+            harness.session.show(
+                    harness.fhirService.openText(REFERENCE_BUNDLE, "bundle.json"), origin);
+            BundleEntryInfo patientEntry = harness.fhirService
+                    .bundleEntries(harness.session.loaded().getResource()).get(0);
+            assertTrue(harness.session.displayBundleEntry(patientEntry),
+                    "the Patient entry must be shown before its references can be checked");
+
+            assertEquals(new ResourceTreeView.ReferenceMark("Contained",
+                    ResourceTreeView.ReferenceMark.Kind.OK),
+                    harness.tree.referenceMark("Patient.managingOrganization"),
+                    "a contained reference is marked as contained");
+            assertEquals(new ResourceTreeView.ReferenceMark("Missing",
+                    ResourceTreeView.ReferenceMark.Kind.ERROR),
+                    harness.tree.referenceMark("Patient.generalPractitioner[0]"),
+                    "a target that is not in the loaded data is marked as missing");
+            assertEquals(new ResourceTreeView.ReferenceMark("In loaded data",
+                    ResourceTreeView.ReferenceMark.Kind.OK),
+                    harness.tree.referenceMark("Patient.generalPractitioner[1]"),
+                    "an absolute reference on the origin server resolves in the loaded data");
+            assertEquals(new ResourceTreeView.ReferenceMark("Another server",
+                    ResourceTreeView.ReferenceMark.Kind.WARNING),
+                    harness.tree.referenceMark("Patient.generalPractitioner[2]"),
+                    "a target on another server is marked as external");
+            assertEquals(new ResourceTreeView.ReferenceMark("In loaded data",
+                    ResourceTreeView.ReferenceMark.Kind.OK),
+                    harness.tree.referenceMark("Patient.link[0].other"),
+                    "a relative target found in the Bundle entry is marked as resolved");
+            assertNull(harness.tree.referenceMark("Patient.id"),
+                    "a value that is not a reference gets no mark");
+
+            harness.tree.applyFilter("managingOrganization");
+            assertEquals("Contained",
+                    harness.tree.referenceMark("Patient.managingOrganization").label(),
+                    "filtering the tree must keep the reference marks");
+            harness.tree.applyFilter("");
+
+            String text = ResourceTreeView.withReferenceMark("managingOrganization: #org1",
+                    new ResourceTreeView.ReferenceMark("Contained",
+                            ResourceTreeView.ReferenceMark.Kind.OK));
+            assertEquals("managingOrganization: #org1  [Contained]", text,
+                    "the cell text must show the status mark next to the reference");
+            assertEquals("gender: female",
+                    ResourceTreeView.withReferenceMark("gender: female", null),
+                    "an element without a mark keeps its plain text");
+
+            assertTrue(harness.session.displayBundleEntry(null),
+                    "the whole Bundle can be shown again");
+            assertEquals("Missing", harness.tree
+                    .referenceMark("Bundle.entry[0].resource.generalPractitioner[0]").label(),
+                    "the whole Bundle view marks references with whole-Bundle paths");
+            outcome.set("ok");
+        });
+
+        assertEquals("ok", outcome.get());
+    }
+
     /** A session over real views and a real sample, with the window's callbacks recorded. */
     private static final class Harness {
 

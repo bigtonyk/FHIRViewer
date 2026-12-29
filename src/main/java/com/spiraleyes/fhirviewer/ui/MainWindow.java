@@ -1418,7 +1418,7 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     /**
      * Opens the Bundle reference check: every missing or external reference of every
      * entry in the loaded Bundle. Clicking a row shows its entry and selects the
-     * reference element.
+     * reference element, or opens an external target from a matching configured server.
      */
     private void checkBundleReferences() {
         LoadedResource loaded = documentSession.loaded();
@@ -1437,9 +1437,7 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                 documentSession, (target, type, id) -> serverService.read(target, type, id),
                 referenceTrail, this::setStatus);
         BundleReferenceIssuesDialog dialog = new BundleReferenceIssuesDialog(
-                loaded.getDisplayName(), issues, issue -> openActions
-                        .openReference(issue.entry(), issue.entryName(), issue.reference().path())
-                        .message());
+                loaded.getDisplayName(), issues, openActions, serverManager.servers());
         dialog.initOwner(stage);
         DialogTheme.apply(dialog.getDialogPane(), themeManager);
         dialog.getDialogPane().setPrefWidth(ReferenceIntegrityDialog.DIALOG_WIDTH);

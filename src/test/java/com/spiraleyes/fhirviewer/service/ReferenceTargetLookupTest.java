@@ -353,6 +353,57 @@ class ReferenceTargetLookupTest {
         assertEquals("e1", allThree.targetId());
     }
 
+    @Test
+    void pickedServerTargetReadsTypeAndIdFromAnUnmatchedExternalUrl() {
+        LoadedResource loaded = fhirService.openText(BUNDLE, "bundle.json");
+        IBaseResource bundle = loaded.getResource();
+        Entry unmatched = externalEntry("http://unknown.example.org/v1/Encounter/e1");
+        assertEquals(OpenKind.UNAVAILABLE,
+                fhirService.openTarget(bundle, bundle, unmatched,
+                        List.of("http://other.example.org/fhir")).kind(),
+                "no configured base matches the URL");
+
+        OpenTarget picked = fhirService.openTargetOnServer(unmatched,
+                "http://other.example.org/fhir");
+        assertEquals(OpenKind.ON_SERVER, picked.kind(),
+                "a picked server reads the type and id from the URL");
+        assertEquals("Encounter", picked.targetType());
+        assertEquals("e1", picked.targetId());
+        assertEquals("http://other.example.org/fhir", picked.serverBaseUrl());
+        assertTrue(picked.canOpen());
+
+        OpenTarget versioned = fhirService.openTargetOnServer(
+                externalEntry("https://unknown.example.org/fhir/Encounter/e1/_history/2/?_format=json"),
+                "http://other.example.org/fhir");
+        assertEquals("Encounter", versioned.targetType(),
+                "the history suffix and query are not part of the type or id");
+        assertEquals("e1", versioned.targetId());
+        assertEquals(OpenKind.ON_SERVER,
+                fhirService.openTargetOnServer(
+                        externalEntry("http://unknown.example.org/fhir/Encounter/e1/"),
+                        "http://other.example.org/fhir").kind(),
+                "a trailing slash is ignored");
+
+        Entry missing = new Entry("Patient.generalPractitioner[0]", "Practitioner/p9",
+                Status.MISSING, "Not in the loaded data.", "Practitioner", "p9");
+        OpenTarget known = fhirService.openTargetOnServer(missing,
+                "http://other.example.org/fhir");
+        assertEquals("Practitioner", known.targetType(),
+                "an entry with a known type and id keeps them");
+        assertEquals("p9", known.targetId());
+
+        assertEquals(OpenKind.UNAVAILABLE,
+                fhirService.openTargetOnServer(
+                        externalEntry("http://unknown.example.org/fhir/"),
+                        "http://other.example.org/fhir").kind(),
+                "a URL that names no resource cannot be read from a picked server");
+        assertEquals(OpenKind.UNAVAILABLE,
+                fhirService.openTargetOnServer(unmatched, null).kind(),
+                "a picked server is required");
+        assertEquals(OpenKind.UNAVAILABLE,
+                fhirService.openTargetOnServer(null, "http://other.example.org/fhir").kind());
+    }
+
     private static Entry externalEntry(String target) {
         return new Entry("Encounter.encounter", target, Status.EXTERNAL,
                 "Another server.", null, null);

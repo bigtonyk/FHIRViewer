@@ -22,8 +22,10 @@ import com.spiraleyes.fhirviewer.server.ServerDefinition;
 import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceBundleIssueFinder.Issue;
 import com.spiraleyes.fhirviewer.service.ReferenceInboundFinder.Inbound;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Entry;
+import com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenKind;
 import com.spiraleyes.fhirviewer.service.ReferenceTargetLookup.OpenTarget;
 
 /**
@@ -45,6 +47,18 @@ class ReferenceOpenActionsTest {
                   "link": [ { "other": { "reference": "Observation/o1" } } ] } },
                 { "resource": { "resourceType": "Observation", "id": "o1",
                   "status": "final", "code": { "text": "Weight" } } }
+              ]
+            }
+            """;
+
+    private static final String EXTERNAL_BUNDLE = """
+            {
+              "resourceType": "Bundle",
+              "type": "collection",
+              "entry": [
+                { "resource": { "resourceType": "Observation", "id": "o1",
+                  "status": "final", "code": { "text": "Weight" },
+                  "encounter": { "reference": "http://other.example.org/fhir/Encounter/e1" } } }
               ]
             }
             """;
@@ -181,6 +195,99 @@ class ReferenceOpenActionsTest {
         assertEquals(List.of(result.message()), statuses);
         assertNull(actions.openReference(null, "x", "y").message(),
                 "no entry means nothing opens");
+    }
+
+    @Test
+    @DisplayName("A Bundle issue row without a matching server opens the entry that holds it")
+    void bundleIssueWithoutMatchingServerOpensItsEntry() {
+        LoadedResource loaded = fhirService.openText(EXTERNAL_BUNDLE, "bundle.json");
+        Issue issue = fhirService.bundleReferenceIssues(loaded.getResource(), null).stream()
+                .filter(candidate -> candidate.reference().status()
+                        == com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Status.EXTERNAL)
+                .findFirst().orElseThrow();
+        ReferenceOpenActions actions = actions(loaded,
+                (srv, type, id) -> { throw new AssertionError("no server read expected"); });
+        List<String> opened = new ArrayList<>();
+
+        BackgroundTasks.Running running = actions.openBundleIssue(issue, List.of(),
+                new ReferenceOpenActions.ServerOpenListener() {
+                    @Override
+                    public void opened(ReferenceOpenActions.Result result) {
+                        opened.add(result.message());
+                    }
+                });
+
+        assertNull(running, "no server read should start");
+        assertEquals(List.of("Opened Observation/o1 and selected Observation.encounter."), opened,
+                "without a matching server the holding entry opens and the reference is selected");
+        assertEquals("Observation/o1", document.shownEntry.displayName());
+        assertEquals("Observation.encounter", document.selectedPath);
+    }
+
+    @Test
+    @DisplayName("A Bundle issue row on a matching server asks before any read and reuses the prompt")
+    void bundleIssueOnMatchingServerAsksFirst() {
+        LoadedResource loaded = fhirService.openText(EXTERNAL_BUNDLE, "bundle.json");
+        Issue issue = fhirService.bundleReferenceIssues(loaded.getResource(), null).get(0);
+        FhirServerConfiguration other =
+                ServerDefinition.named("Other", "http://other.example.org/fhir/").build();
+        document.confirmAnswer = false;
+        ReferenceOpenActions actions = actions(loaded,
+                (srv, type, id) -> { throw new AssertionError("no read may start"); });
+
+        BackgroundTasks.Running running = actions.openBundleIssue(issue, List.of(other),
+                new ReferenceOpenActions.ServerOpenListener() { });
+        assertNull(running, "a cancelled prompt stops the open before the read");
+        assertEquals("opening Encounter/e1 from Other", document.askedAction,
+                "the prompt uses the same wording as the Reference Integrity dialog");
+        assertNull(document.shownEntry, "the holding entry must not open either");
+        assertNull(document.shownResource);
+    }
+
+    @Test
+    @DisplayName("A picked server opens an unmatched external target by reading its type and id from the URL")
+    void pickedServerTargetsTheUnmatchedExternalUrl() {
+        Entry external = new Entry("Patient.generalPractitioner[0]",
+                "http://unknown.example.org/fhir/Practitioner/p9",
+                com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Status.EXTERNAL,
+                "Points to another server, so it was not checked.", null, null);
+        FhirServerConfiguration other =
+                ServerDefinition.named("Other", "http://other.example.org/fhir").build();
+        ReferenceOpenActions actions = actions(null,
+                (srv, type, id) -> { throw new AssertionError("no server read expected"); });
+
+        OpenTarget target = actions.targetOnServer(external, other);
+        assertEquals(OpenKind.ON_SERVER, target.kind());
+        assertEquals("Practitioner", target.targetType());
+        assertEquals("p9", target.targetId());
+        assertEquals("http://other.example.org/fhir", target.serverBaseUrl(),
+                "the picked server's base URL is carried on the open target");
+        assertTrue(target.canOpen());
+        assertNull(actions.targetOnServer(external, null),
+                "without a picked server there is nothing to read from");
+    }
+
+    @Test
+    @DisplayName("A server target finds its configured server by base URL, ignoring a trailing slash")
+    void serverForFindsTheConfiguredServer() {
+        FhirServerConfiguration other =
+                ServerDefinition.named("Other", "http://other.example.org/fhir/").build();
+        List<FhirServerConfiguration> servers = List.of(server, other);
+        OpenTarget external = new OpenTarget(OpenKind.ON_SERVER, null, null,
+                "Encounter", "e1", null, "http://other.example.org/fhir");
+        assertEquals(other, ReferenceOpenActions.serverFor(external, server, servers),
+                "an external target resolves to the server whose base matches");
+        assertEquals(server,
+                ReferenceOpenActions.serverFor(serverTarget(), server, servers),
+                "a target without its own base uses the open resource's server");
+        assertEquals(server,
+                ReferenceOpenActions.serverFor(serverTarget(), server, List.of(server)),
+                "the open resource's server is a fallback when it is not in the list");
+        OpenTarget unknown = new OpenTarget(OpenKind.ON_SERVER, null, null,
+                "Encounter", "e1", null, "http://unknown.example.org/fhir");
+        assertNull(ReferenceOpenActions.serverFor(unknown, server, servers),
+                "no match and another base means no server");
+        assertNull(ReferenceOpenActions.serverFor(null, server, servers));
     }
 
     @Test

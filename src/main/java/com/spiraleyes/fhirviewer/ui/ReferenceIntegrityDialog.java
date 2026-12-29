@@ -1,7 +1,9 @@
 package com.spiraleyes.fhirviewer.ui;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -20,6 +22,7 @@ import javafx.geometry.Insets;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckBox;
+import javafx.scene.control.ComboBox;
 import javafx.scene.control.Dialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.TableCell;
@@ -56,6 +59,15 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions) {
     }
 
+    /** One entry of the server picker; a null server means automatic URL matching. */
+    record ServerChoice(String label, FhirServerConfiguration server) {
+
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
+
     private final FhirServerService serverService;
     private final FhirServerConfiguration server;
     /** The configured servers, so an external reference can open on its own server. */
@@ -87,6 +99,18 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     private final CheckBox scopeToggle = new CheckBox("Check the whole Bundle");
     private final Button checkServerButton = new Button("Check on server");
     private final Button openButton = new Button("Open");
+    private final Label serverLabel = new Label("Server:");
+    private final ComboBox<ServerChoice> serverChoice = new ComboBox<>();
+    /**
+     * Servers that rows were checked on or found on, by element path, so opening a row
+     * that now sits on a server reads from that same server.
+     */
+    private final Map<String, FhirServerConfiguration> checkedOn = new HashMap<>();
+    /**
+     * The configured server an external row matched by its URL, by element path, so the
+     * row is checked on that server again after its status changes.
+     */
+    private final Map<String, FhirServerConfiguration> matchedServers = new HashMap<>();
 
     private BackgroundTasks.Running checkTask;
     private BackgroundTasks.Running openTask;
@@ -132,7 +156,22 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             scopeToggle.setVisible(false);
             scopeToggle.setManaged(false);
         }
-        HBox controls = new HBox(12, problemsOnly, checkServerButton, openButton);
+        serverChoice.getItems().add(new ServerChoice("Automatic (match the target URL)", null));
+        for (FhirServerConfiguration candidate : servers) {
+            serverChoice.getItems().add(new ServerChoice(
+                    candidate.name() + " (" + candidate.baseUrl() + ")", candidate));
+        }
+        serverChoice.getSelectionModel().selectFirst();
+        serverChoice.valueProperty().addListener(
+                (observable, previous, selected) -> serverChoiceChanged());
+        if (servers.isEmpty()) {
+            serverLabel.setVisible(false);
+            serverLabel.setManaged(false);
+            serverChoice.setVisible(false);
+            serverChoice.setManaged(false);
+        }
+        HBox controls = new HBox(12, problemsOnly, checkServerButton, openButton,
+                serverLabel, serverChoice);
         controls.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
 
         if (server != null) {
@@ -162,7 +201,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         updateSummary();
         statusLabel.setText(initialStatus());
         setOnShown(event -> {
-            if (server != null && hasServerCheckable()) {
+            if (hasServerCheckable()) {
                 checkOnServer();
             }
         });
@@ -215,7 +254,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
         openColumn = new TableColumn<>("Open");
         openColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(
-                openHint(cell.getValue(), openTargets.apply(cell.getValue()))));
+                openHint(cell.getValue(), effectiveTarget(cell.getValue()))));
         openColumn.setPrefWidth(145);
 
         TableColumn<Entry, String> detailColumn = new TableColumn<>("Detail");
@@ -307,18 +346,96 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         List<Entry> shown = entries.stream()
                 .filter(entry -> !onlyProblems || entry.isProblem())
                 .toList();
+        Entry selected = table.getSelectionModel().getSelectedItem();
         table.getItems().setAll(shown);
-        checkServerButton.setDisable(server == null || !hasServerCheckable());
+        if (selected != null) {
+            // Replacing the items clears the selection; keep the user's row selected when
+            // it is still shown, for example after a check changes its status.
+            shown.stream()
+                    .filter(entry -> entry.path().equals(selected.path()))
+                    .findFirst()
+                    .ifPresent(table.getSelectionModel()::select);
+        }
+        updateCheckAction();
         updateOpenAction();
+    }
+
+    /** Keeps “Check on server” off when there is no server or nothing to check on it. */
+    private void updateCheckAction() {
+        checkServerButton.setDisable(serverService == null || !hasServerCheckable());
     }
 
     /** Enables Open only for a row that can open, and keeps it off while a read runs. */
     private void updateOpenAction() {
         Entry selected = table.getSelectionModel().getSelectedItem();
-        OpenTarget target = selected == null ? null : openTargets.apply(selected);
+        OpenTarget target = selected == null ? null : effectiveTarget(selected);
         boolean running = openTask != null && openTask.isRunning();
         openButton.setDisable(running || target == null || !target.canOpen());
         scopeToggle.setDisable(running);
+        serverChoice.setDisable(running);
+    }
+
+    /** The server picked in the drop-down, or null when automatic matching is chosen. */
+    private FhirServerConfiguration pickedServer() {
+        ServerChoice choice = serverChoice.getSelectionModel().getSelectedItem();
+        return choice == null ? null : choice.server();
+    }
+
+    /** The server that “Check on server” reads from. */
+    private FhirServerConfiguration checkServer() {
+        FhirServerConfiguration picked = pickedServer();
+        return picked != null ? picked : server;
+    }
+
+    private void serverChoiceChanged() {
+        // Only the hints, the check button and the summary change with the server; the
+        // rows stay as they are, so the selected row is kept.
+        table.refresh();
+        updateCheckAction();
+        updateOpenAction();
+        updateSummary();
+    }
+
+    /**
+     * The target a row opens. A row with a target in the loaded data or a matching
+     * configured server keeps it. An external row that matches no configured server uses
+     * the server picked in the drop-down, when one is picked.
+     */
+    private OpenTarget effectiveTarget(Entry entry) {
+        if (entry == null) {
+            return null;
+        }
+        OpenTarget target = openTargets.apply(entry);
+        if (target != null && target.canOpen()) {
+            return target;
+        }
+        FhirServerConfiguration picked = pickedServer();
+        if (picked != null && entry.status() == Status.EXTERNAL) {
+            OpenTarget chosen = targetOnServer(entry, picked);
+            if (chosen != null && chosen.canOpen()) {
+                return chosen;
+            }
+        }
+        return target;
+    }
+
+    private OpenTarget targetOnServer(Entry entry, FhirServerConfiguration chosen) {
+        if (entry == null || chosen == null || openActions == null) {
+            return null;
+        }
+        return openActions.targetOnServer(entry, chosen);
+    }
+
+    /** The server an opened row falls back to when the target names none of its own. */
+    private FhirServerConfiguration openFallback(Entry entry) {
+        if (entry != null) {
+            FhirServerConfiguration checked = checkedOn.get(entry.path());
+            if (checked != null) {
+                return checked;
+            }
+        }
+        FhirServerConfiguration picked = pickedServer();
+        return picked != null ? picked : server;
     }
 
     /** Switches the list between the displayed resource and the whole Bundle. */
@@ -360,7 +477,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             statusLabel.setText("Select a reference row to open its target.");
             return;
         }
-        OpenTarget target = openTargets.apply(selected);
+        OpenTarget target = effectiveTarget(selected);
         if (target == null || !target.canOpen()) {
             statusLabel.setText("Cannot open " + selected.target() + ": "
                     + (target == null || target.reason() == null
@@ -386,96 +503,97 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     /** Reads a server target off the JavaFX thread, then shows it or explains the failure. */
     private void openOnServer(Entry entry, OpenTarget target) {
         String rowKey = target.targetType() + "/" + target.targetId();
-        FhirServerConfiguration targetServer = serverFor(target);
-        if (targetServer == null || serverService == null) {
-            statusLabel.setText("Cannot open " + rowKey
-                    + ": no configured server matches this target.");
-            return;
-        }
-        // Asked before the read starts: a cancelled prompt must not contact the server.
-        if (!openActions.allowServerOpen(target, targetServer)) {
-            return;
-        }
         int index = entries.indexOf(entry);
-        openButton.setDisable(true);
-        checkServerButton.setDisable(true);
-        statusLabel.setText("Opening " + rowKey + " from " + targetServer.name() + "...");
-        openTask = BackgroundTasks.run("reference-open",
-                () -> openActions.readServerTarget(targetServer, target), attempt -> {
-                    openTask = null;
-                    if (closed) {
-                        return;
+        openTask = openActions.openServerTarget(target, openFallback(entry), servers,
+                new ReferenceOpenActions.ServerOpenListener() {
+                    @Override
+                    public void started(FhirServerConfiguration targetServer) {
+                        openButton.setDisable(true);
+                        checkServerButton.setDisable(true);
+                        statusLabel.setText("Opening " + rowKey + " from "
+                                + targetServer.name() + "...");
                     }
-                    checkServerButton.setDisable(server == null || !hasServerCheckable());
-                    updateOpenAction();
-                    if (attempt.cancelled()) {
-                        statusLabel.setText("Opening " + rowKey + " was cancelled.");
-                        return;
+
+                    @Override
+                    public void stopped(String message) {
+                        openTask = null;
+                        if (closed) {
+                            return;
+                        }
+                        updateCheckAction();
+                        updateOpenAction();
+                        if (message != null) {
+                            statusLabel.setText(message);
+                        }
                     }
-                    if (!attempt.succeeded()) {
-                        statusLabel.setText("Could not open " + rowKey + " from "
-                                + targetServer.name() + ": " + attempt.failure());
-                        return;
-                    }
-                    ReferenceOpenActions.ServerRead read = attempt.value();
-                    if (read.notFound()) {
+
+                    @Override
+                    public void notFound(String missingKey) {
+                        openTask = null;
+                        if (closed) {
+                            return;
+                        }
                         String detail = "Neither the loaded data nor the server has "
-                                + rowKey + ".";
+                                + missingKey + ".";
                         if (index >= 0 && index < entries.size()) {
                             entries.set(index, entries.get(index)
                                     .withStatus(Status.MISSING, detail));
                             refreshTable();
                             updateSummary();
                         }
-                        statusLabel.setText("Cannot open " + rowKey
+                        statusLabel.setText("Cannot open " + missingKey
                                 + ": the server does not have it. The row is now marked missing.");
-                        return;
                     }
-                    if (read.failure() != null || read.resource() == null) {
-                        String reason = read.failure() != null ? read.failure()
-                                : "the server returned no resource.";
-                        statusLabel.setText("Could not open " + rowKey + " from "
-                                + targetServer.name() + ": " + reason);
-                        return;
-                    }
-                    ReferenceOpenActions.Result result = openActions.showServerTarget(
-                            target, targetServer, read.resource());
-                    if (result.kind() == ReferenceOpenActions.Kind.OPENED) {
-                        close();
+
+                    @Override
+                    public void openedOnServer(ReferenceOpenActions.Result result) {
+                        openTask = null;
+                        if (!closed) {
+                            close();
+                        }
                     }
                 });
     }
 
-    /**
-     * Finds the server a server target belongs to. An external target names its matching
-     * configured server; any other server target belongs to the open resource's server.
-     */
-    private FhirServerConfiguration serverFor(OpenTarget target) {
-        if (target.serverBaseUrl() == null) {
-            return server;
-        }
-        String wanted = baseKey(target.serverBaseUrl());
-        for (FhirServerConfiguration candidate : servers) {
-            if (wanted.equals(baseKey(candidate.baseUrl()))) {
-                return candidate;
-            }
-        }
-        return server != null && wanted.equals(baseKey(server.baseUrl())) ? server : null;
-    }
-
-    private static String baseKey(String value) {
-        if (value == null) {
-            return "";
-        }
-        String result = value.trim();
-        while (result.endsWith("/")) {
-            result = result.substring(0, result.length() - 1);
-        }
-        return result;
-    }
-
     private boolean hasServerCheckable() {
-        return entries.stream().anyMatch(Entry::canCheckOnServer);
+        return entries.stream().anyMatch(entry -> checkServerFor(entry) != null);
+    }
+
+    /**
+     * The server a row is checked on, or {@code null} when the row cannot be checked.
+     * An external row that matches a configured server is checked on that server, even
+     * when the dialog's check server is another one. An external row that matches none
+     * uses the picked server. A missing or unchecked row uses the check server: the
+     * picked server, or the server the open resource came from.
+     */
+    private FhirServerConfiguration checkServerFor(Entry entry) {
+        if (entry == null) {
+            return null;
+        }
+        if (entry.status() == Status.EXTERNAL) {
+            OpenTarget own = openTargets == null ? null : openTargets.apply(entry);
+            if (own != null && own.kind() == OpenKind.ON_SERVER && own.canOpen()) {
+                FhirServerConfiguration matched =
+                        ReferenceOpenActions.serverFor(own, null, servers);
+                if (matched != null) {
+                    matchedServers.put(entry.path(), matched);
+                    return matched;
+                }
+            }
+            FhirServerConfiguration picked = pickedServer();
+            if (picked != null) {
+                OpenTarget chosen = targetOnServer(entry, picked);
+                if (chosen != null && chosen.kind() == OpenKind.ON_SERVER) {
+                    return picked;
+                }
+            }
+            return null;
+        }
+        if (!entry.canCheckOnServer()) {
+            return null;
+        }
+        FhirServerConfiguration matched = matchedServers.get(entry.path());
+        return matched != null ? matched : checkServer();
     }
 
     /** Short text for the Open column: "Open" or why the row cannot open. */
@@ -503,7 +621,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     private void updateSummary() {
         long openable = entries.stream()
                 .filter(entry -> {
-                    OpenTarget target = openTargets.apply(entry);
+                    OpenTarget target = effectiveTarget(entry);
                     return target != null && target.canOpen();
                 })
                 .count();
@@ -516,10 +634,17 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     }
 
     private String initialStatus() {
-        if (server != null && hasServerCheckable()) {
-            return "Checking references on " + server.name() + "...";
+        List<String> names = new ArrayList<>();
+        for (Entry entry : entries) {
+            FhirServerConfiguration check = checkServerFor(entry);
+            if (check != null && !names.contains(check.name())) {
+                names.add(check.name());
+            }
         }
-        return scopeStatus();
+        if (names.isEmpty()) {
+            return scopeStatus();
+        }
+        return "Checking references on " + String.join(", ", names) + "...";
     }
 
     /** The status for the active scope without starting a server check. */
@@ -538,31 +663,43 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         return "All references resolve in the loaded data.";
     }
 
-    /** Checks the unresolved references on the server, one read per target. */
+    /** One row ready for a server check, with the server that row is checked on. */
+    private record RowCheck(int index, Entry entry, FhirServerConfiguration server) {
+    }
+
+    /** Checks the unresolved references, each on the server that row belongs to. */
     private void checkOnServer() {
-        if (server == null || serverService == null) {
+        if (serverService == null) {
             return;
         }
-        List<Integer> indices = new ArrayList<>();
+        List<RowCheck> checks = new ArrayList<>();
+        List<String> serverNames = new ArrayList<>();
         for (int index = 0; index < entries.size(); index++) {
-            if (entries.get(index).canCheckOnServer()) {
-                indices.add(index);
+            Entry entry = entries.get(index);
+            FhirServerConfiguration rowServer = checkServerFor(entry);
+            if (rowServer == null) {
+                continue;
+            }
+            checks.add(new RowCheck(index, entry, rowServer));
+            if (!serverNames.contains(rowServer.name())) {
+                serverNames.add(rowServer.name());
             }
         }
-        if (indices.isEmpty()) {
-            statusLabel.setText("There is nothing to check on " + server.name() + ".");
+        if (checks.isEmpty()) {
+            FhirServerConfiguration targetServer = checkServer();
+            statusLabel.setText(targetServer == null ? "There is nothing to check."
+                    : "There is nothing to check on " + targetServer.name() + ".");
             checkServerButton.setDisable(true);
             return;
         }
-        List<Entry> snapshot = List.copyOf(entries);
         checkServerButton.setDisable(true);
-        statusLabel.setText("Checking " + indices.size()
-                + (indices.size() == 1 ? " reference" : " references") + " on "
-                + server.name() + "...");
+        statusLabel.setText("Checking " + checks.size()
+                + (checks.size() == 1 ? " reference" : " references") + " on "
+                + String.join(", ", serverNames) + "...");
         checkTask = BackgroundTasks.run("reference-integrity-check", () -> {
             List<ServerOutcome> outcomes = new ArrayList<>();
-            for (int index : indices) {
-                outcomes.add(checkOne(index, snapshot.get(index)));
+            for (RowCheck check : checks) {
+                outcomes.add(checkOne(check.index(), check.entry(), check.server()));
             }
             return outcomes;
         }, attempt -> {
@@ -574,10 +711,21 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                 refreshTable();
                 return;
             }
+            List<String> usedNames = new ArrayList<>();
             for (ServerOutcome outcome : attempt.value()) {
+                if (outcome.server() != null && !usedNames.contains(outcome.server().name())) {
+                    usedNames.add(outcome.server().name());
+                }
                 if (outcome.index() >= 0 && outcome.index() < entries.size()) {
-                    entries.set(outcome.index(), entries.get(outcome.index())
-                            .withStatus(outcome.status(), outcome.detail()));
+                    Entry current = entries.get(outcome.index());
+                    // An external row has no type or id until its URL is read, so keep the
+                    // ones the check used: the row can then open from that server.
+                    Entry updated = new Entry(current.path(), current.target(),
+                            outcome.status(), outcome.detail(),
+                            outcome.type() != null ? outcome.type() : current.targetType(),
+                            outcome.id() != null ? outcome.id() : current.targetId());
+                    entries.set(outcome.index(), updated);
+                    checkedOn.put(updated.path(), outcome.server());
                 }
             }
             refreshTable();
@@ -590,8 +738,8 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                     .filter(outcome -> outcome.status() == Status.UNCHECKED).count();
             StringBuilder status = new StringBuilder("Checked " + attempt.value().size()
                     + (attempt.value().size() == 1 ? " reference" : " references")
-                    + " on " + server.name() + ": " + found + " found, " + missing
-                    + " missing");
+                    + " on " + String.join(", ", usedNames) + ": " + found + " found, "
+                    + missing + " missing");
             if (unchecked > 0) {
                 status.append(", ").append(unchecked).append(" could not be checked");
             }
@@ -600,26 +748,42 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         });
     }
 
-    private ServerOutcome checkOne(int index, Entry entry) {
+    private ServerOutcome checkOne(int index, Entry entry,
+            FhirServerConfiguration targetServer) {
+        String type = entry.targetType();
+        String id = entry.targetId();
+        if (type == null || type.isBlank() || id == null || id.isBlank()) {
+            OpenTarget parsed = targetOnServer(entry, targetServer);
+            if (parsed == null || parsed.kind() != OpenKind.ON_SERVER) {
+                return new ServerOutcome(index, Status.UNCHECKED,
+                        "The reference does not name a resource that can be checked on the server.",
+                        null, null, targetServer);
+            }
+            type = parsed.targetType();
+            id = parsed.targetId();
+        }
         try {
-            serverService.read(server, entry.targetType(), entry.targetId());
+            serverService.read(targetServer, type, id);
             return new ServerOutcome(index, Status.FOUND_ON_SERVER,
-                    "The server has " + entry.targetType() + "/" + entry.targetId() + ".");
+                    "The server has " + type + "/" + id + ".", type, id, targetServer);
         } catch (ServerOperationException failure) {
             if (failure.kind() == ServerOperationException.Kind.NOT_FOUND) {
                 return new ServerOutcome(index, Status.MISSING,
                         "Neither the loaded data nor the server has "
-                                + entry.targetType() + "/" + entry.targetId() + ".");
+                                + type + "/" + id + ".", type, id, targetServer);
             }
             return new ServerOutcome(index, Status.UNCHECKED,
-                    "Could not check on the server: " + ServerErrors.describe(failure));
+                    "Could not check on the server: " + ServerErrors.describe(failure),
+                    type, id, targetServer);
         } catch (RuntimeException failure) {
             return new ServerOutcome(index, Status.UNCHECKED,
-                    "Could not check on the server: " + ServerErrors.describe(failure));
+                    "Could not check on the server: " + ServerErrors.describe(failure),
+                    type, id, targetServer);
         }
     }
 
-    private record ServerOutcome(int index, Status status, String detail) {
+    private record ServerOutcome(int index, Status status, String detail, String type, String id,
+            FhirServerConfiguration server) {
     }
 
     TableView<Entry> table() {
@@ -656,6 +820,10 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
     Button openButton() {
         return openButton;
+    }
+
+    ComboBox<ServerChoice> serverChoice() {
+        return serverChoice;
     }
 
     TableView<Inbound> inboundTable() {
