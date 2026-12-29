@@ -7,6 +7,8 @@ import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
+import org.hl7.fhir.instance.model.api.IBaseResource;
+
 import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.server.FhirServerService;
 import com.spiraleyes.fhirviewer.server.ServerOperationException;
@@ -29,6 +31,7 @@ import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
+import javafx.scene.control.Tooltip;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.MouseButton;
 import javafx.scene.layout.HBox;
@@ -59,6 +62,16 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions) {
     }
 
+    /** Searches the server for resources that refer to the open resource. Runs off the FX thread. */
+    @FunctionalInterface
+    interface InboundSearch {
+        InboundResult search();
+    }
+
+    /** The rows a server inbound search found, and the one-line outcome to show. */
+    record InboundResult(List<Inbound> rows, String message) {
+    }
+
     /** One entry of the server picker; a null server means automatic URL matching. */
     record ServerChoice(String label, FhirServerConfiguration server) {
 
@@ -76,6 +89,8 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     private final Function<Entry, OpenTarget> resourceOpenTargets;
     private final ReferenceOpenActions resourceOpenActions;
     private final BundleScope bundleScope;
+    /** Runs the server search for inbound references, or {@code null} when it is not offered. */
+    private final InboundSearch inboundSearch;
 
     /** The callbacks of the active scope: the displayed resource or the whole Bundle. */
     private Consumer<String> locate;
@@ -99,6 +114,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     private final CheckBox scopeToggle = new CheckBox("Check the whole Bundle");
     private final Button checkServerButton = new Button("Check on server");
     private final Button openButton = new Button("Open");
+    private final Button findInboundButton = new Button("Find on server");
     private final Label serverLabel = new Label("Server:");
     private final ComboBox<ServerChoice> serverChoice = new ComboBox<>();
     /**
@@ -114,15 +130,17 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
     private BackgroundTasks.Running checkTask;
     private BackgroundTasks.Running openTask;
+    private BackgroundTasks.Running inboundTask;
     private boolean closed;
 
     ReferenceIntegrityDialog(FhirServerService serverService, FhirServerConfiguration server,
             ReferenceIntegrityChecker.Report report, Consumer<String> locate,
             Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions,
             List<Inbound> inbound, BundleScope bundleScope,
-            List<FhirServerConfiguration> configuredServers) {
+            List<FhirServerConfiguration> configuredServers, InboundSearch inboundSearch) {
         this.serverService = serverService;
         this.server = server;
+        this.inboundSearch = inboundSearch;
         if (configuredServers != null) {
             this.servers.addAll(configuredServers);
         }
@@ -181,14 +199,24 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             inboundNote.setVisible(false);
             inboundNote.setManaged(false);
         }
+        findInboundButton.setOnAction(event -> findInboundOnServer());
+        findInboundButton.setTooltip(new Tooltip(
+                "Search the server for resources that refer to this resource."
+                        + " The search runs only when you click this button."));
+        if (server == null || inboundSearch == null) {
+            findInboundButton.setVisible(false);
+            findInboundButton.setManaged(false);
+        }
 
         Label toLabel = new Label("References to this resource");
         fromLabel.setStyle("-fx-font-weight: bold;");
         toLabel.setStyle("-fx-font-weight: bold;");
         HBox fromRow = new HBox(16, fromLabel, scopeToggle);
         fromRow.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+        HBox toRow = new HBox(16, toLabel, findInboundButton);
+        toRow.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
 
-        VBox content = new VBox(8, summaryLabel, controls, fromRow, table, toLabel, inboundNote,
+        VBox content = new VBox(8, summaryLabel, controls, fromRow, table, toRow, inboundNote,
                 inboundTable, statusLabel);
         content.setPadding(new Insets(8));
         VBox.setVgrow(table, Priority.ALWAYS);
@@ -212,6 +240,9 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             }
             if (openTask != null) {
                 openTask.cancel();
+            }
+            if (inboundTask != null) {
+                inboundTask.cancel();
             }
         });
     }
@@ -333,12 +364,138 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             statusLabel.setText("Opening a target is not available here.");
             return;
         }
+        if (inbound.sourceEntry() == null) {
+            openServerInbound(inbound);
+            return;
+        }
         ReferenceOpenActions.Result result = openActions.openInbound(inbound);
         if (result.kind() == ReferenceOpenActions.Kind.OPENED) {
             close();
         } else if (result.message() != null) {
             statusLabel.setText(result.message());
         }
+    }
+
+    /** Runs the server search for references to the open resource, only when asked. */
+    private void findInboundOnServer() {
+        if (inboundSearch == null || server == null) {
+            return;
+        }
+        if (inboundTask != null && inboundTask.isRunning()) {
+            return;
+        }
+        findInboundButton.setDisable(true);
+        inboundNote.setText("Searching " + server.name()
+                + " for references to this resource...");
+        inboundTask = BackgroundTasks.run("reference-inbound-search",
+                () -> inboundSearch.search(), attempt -> {
+                    if (closed) {
+                        return;
+                    }
+                    findInboundButton.setDisable(false);
+                    if (!attempt.succeeded()) {
+                        inboundNote.setText("Could not search " + server.name()
+                                + " for references: " + (attempt.cancelled()
+                                        ? "the search was cancelled." : attempt.failure()));
+                        return;
+                    }
+                    InboundResult result = attempt.value();
+                    addInboundRows(result == null || result.rows() == null
+                            ? List.of() : result.rows());
+                    inboundNote.setText(result == null || result.message() == null
+                            ? " " : result.message());
+                    if (inboundEntries.isEmpty()) {
+                        inboundTable.setPlaceholder(new Label(
+                                "No references to this resource were found in the loaded data"
+                                        + " or on the server."));
+                    }
+                });
+    }
+
+    /** Adds server-found rows the loaded data does not already list. */
+    private void addInboundRows(List<Inbound> rows) {
+        boolean added = false;
+        for (Inbound inbound : rows) {
+            if (inbound == null) {
+                continue;
+            }
+            boolean present = inboundEntries.stream().anyMatch(existing ->
+                    String.valueOf(existing.sourceName()).equals(String.valueOf(inbound.sourceName()))
+                            && String.valueOf(existing.path()).equals(String.valueOf(inbound.path())));
+            if (!present) {
+                inboundEntries.add(inbound);
+                added = true;
+            }
+        }
+        if (added) {
+            inboundTable.getItems().setAll(inboundEntries);
+        }
+    }
+
+    /** Opens a server-found inbound row: reads that resource from the open resource's server. */
+    private void openServerInbound(Inbound inbound) {
+        IBaseResource source = inbound.source();
+        String type = source == null ? null : source.fhirType();
+        String id = source == null || source.getIdElement() == null
+                ? null : source.getIdElement().getIdPart();
+        if (type == null || type.isBlank() || id == null || id.isBlank()) {
+            statusLabel.setText("Cannot open " + inbound.sourceName()
+                    + ": it has no resource type and id.");
+            return;
+        }
+        if (server == null) {
+            statusLabel.setText("Cannot open " + inbound.sourceName()
+                    + ": no server is known for this row.");
+            return;
+        }
+        String rowKey = type + "/" + id;
+        OpenTarget target = new OpenTarget(OpenKind.ON_SERVER, null, null, type, id, null);
+        openTask = openActions.openServerTarget(target, server, servers,
+                new ReferenceOpenActions.ServerOpenListener() {
+                    @Override
+                    public void started(FhirServerConfiguration targetServer) {
+                        openButton.setDisable(true);
+                        checkServerButton.setDisable(true);
+                        findInboundButton.setDisable(true);
+                        statusLabel.setText("Opening " + rowKey + " from "
+                                + targetServer.name() + "...");
+                    }
+
+                    @Override
+                    public void stopped(String message) {
+                        openTask = null;
+                        if (closed) {
+                            return;
+                        }
+                        updateCheckAction();
+                        updateOpenAction();
+                        findInboundButton.setDisable(inboundTask != null
+                                && inboundTask.isRunning());
+                        if (message != null) {
+                            statusLabel.setText(message);
+                        }
+                    }
+
+                    @Override
+                    public void notFound(String missingKey) {
+                        openTask = null;
+                        if (closed) {
+                            return;
+                        }
+                        statusLabel.setText("Cannot open " + missingKey
+                                + ": the server does not have it.");
+                        findInboundButton.setDisable(inboundTask != null
+                                && inboundTask.isRunning());
+                    }
+
+                    @Override
+                    public void openedOnServer(ReferenceOpenActions.Result result) {
+                        openTask = null;
+                        if (!closed) {
+                            close();
+                        }
+                    }
+                });
     }
 
     private void refreshTable() {
@@ -832,5 +989,9 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
     Label inboundNote() {
         return inboundNote;
+    }
+
+    Button findInboundButton() {
+        return findInboundButton;
     }
 }

@@ -286,6 +286,12 @@ public class FhirService {
         return referenceInboundFinder.find(root, target, serverBaseUrl);
     }
 
+    /** References inside one resource, for example a server search result, that point to the target. */
+    public List<ReferenceInboundFinder.Inbound> inboundReferencesIn(IBaseResource source,
+            IBaseResource target, String serverBaseUrl) {
+        return referenceInboundFinder.findIn(source, target, serverBaseUrl);
+    }
+
     /**
      * Finds a Bundle entry by fullUrl or by resource type and id, including entries of a
      * nested Bundle. Returns {@code null} when the Bundle has no matching entry.

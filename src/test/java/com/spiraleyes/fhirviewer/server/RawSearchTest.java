@@ -116,6 +116,8 @@ class RawSearchTest {
         assertEquals("name=Smith", SearchCriterion.raw("Patient?name=Smith").value());
         assertEquals("name=Smith", SearchCriterion.raw("?name=Smith").value());
         assertEquals("name=Smith", SearchCriterion.raw("  name=Smith  ").value());
+        assertEquals("patient=Patient/p1", SearchCriterion.raw("patient=Patient/p1").value(),
+                "a reference value with a slash is not mistaken for a type prefix");
     }
 
     @Test

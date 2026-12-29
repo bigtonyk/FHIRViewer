@@ -1387,13 +1387,16 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                     entry -> fhirService.openTarget(root, root, entry, configuredBaseUrls),
                     bundleActions);
         }
+        ReferenceIntegrityDialog.InboundSearch inboundSearch = server == null ? null
+                : new ServerInboundSearch(fhirService, serverService, server, current,
+                        capabilitiesCache);
         ReferenceIntegrityDialog dialog = new ReferenceIntegrityDialog(serverService, server,
                 report, path -> {
                     if (documentSession.selectPath(path)) {
                         setStatus("Selected " + path + " in the resource tree.");
                     }
                 }, entry -> fhirService.openTarget(root, current, entry, configuredBaseUrls),
-                openActions, inbound, bundleScope, configuredServers);
+                openActions, inbound, bundleScope, configuredServers, inboundSearch);
         dialog.initOwner(stage);
         DialogTheme.apply(dialog.getDialogPane(), themeManager);
         // DialogTheme applies the small-dialog width; this table needs room for both tables.

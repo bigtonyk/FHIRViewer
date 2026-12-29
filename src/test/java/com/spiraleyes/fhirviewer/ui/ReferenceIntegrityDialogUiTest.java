@@ -1135,6 +1135,142 @@ class ReferenceIntegrityDialogUiTest {
         }
     }
 
+    @Test
+    @DisplayName("Find on server is hidden without a server and runs only when the button is clicked")
+    void serverInboundSearchRunsOnlyWhenAsked() throws Exception {
+        LoadedResource loaded = fhirService.openText(SCOPE_BUNDLE, "bundle.json");
+        IBaseResource patient = fhirService.findBundleEntry(loaded.getResource(), "Patient", "p1",
+                null).resource();
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(List.of());
+        List<Inbound> loadedInbound = fhirService.inboundReferences(loaded.getResource(),
+                patient, null);
+        assertEquals(1, loadedInbound.size(), "the loaded Bundle has one reference to p1");
+        AtomicInteger calls = new AtomicInteger();
+        IBaseResource encounter = fhirService.openText("""
+                { "resourceType": "Encounter", "id": "e1", "status": "finished",
+                  "class": { "code": "AMB" },
+                  "subject": { "reference": "Patient/p1" } }
+                """, "encounter.json").getResource();
+        ReferenceIntegrityDialog.InboundSearch search = () -> {
+            calls.incrementAndGet();
+            List<Inbound> rows = List.of(
+                    new Inbound(patient, null, "Observation/o1", "Observation.subject",
+                            "Patient/p1"),
+                    new Inbound(encounter, null, "Encounter/e1", "Encounter.subject",
+                            "Patient/p1"));
+            return new ReferenceIntegrityDialog.InboundResult(rows,
+                    "Found 1 reference to Patient/p1 on Canned (searched 2 resource types).");
+        };
+
+        ReferenceIntegrityDialog noServer = showDialog(report, null, path -> { },
+                entry -> null, null, List.of(), null, List.of(), search);
+        try {
+            runOnFxThread(() -> {
+                assertFalse(noServer.findInboundButton().isVisible(),
+                        "no server means nothing to search");
+                assertEquals(0, calls.get());
+            });
+        } finally {
+            runOnFxThread(noServer::close);
+        }
+
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { },
+                entry -> null, null, loadedInbound, null, List.of(), search);
+        try {
+            runOnFxThread(() -> {
+                assertTrue(dialog.findInboundButton().isVisible());
+                assertFalse(dialog.findInboundButton().isDisabled());
+                assertEquals("References to this resource from the server were not checked.",
+                        dialog.inboundNote().getText());
+                assertEquals(0, calls.get(), "the search must not run when the dialog opens");
+                assertEquals(1, dialog.inboundTable().getItems().size());
+                dialog.findInboundButton().fire();
+            });
+            awaitFx(() -> dialog.inboundNote().getText().startsWith("Found 1 reference"));
+            runOnFxThread(() -> {
+                assertEquals(1, calls.get(), "one click runs one search");
+                assertEquals(2, dialog.inboundTable().getItems().size(),
+                        "the server row already listed from the loaded data is not added twice");
+                assertEquals(List.of("Observation/o1", "Encounter/e1"),
+                        dialog.inboundTable().getItems().stream()
+                                .map(Inbound::sourceName).toList());
+                assertFalse(dialog.findInboundButton().isDisabled(),
+                        "the search can be run again");
+            });
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
+    @DisplayName("A server that cannot search gives a clear note and keeps the table empty")
+    void serverInboundSearchCannotDoItShowsTheMessage() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(List.of());
+        String message = "Canned cannot search for references to Patient/p1: it does not"
+                + " advertise search with a reference parameter to Patient.";
+        ReferenceIntegrityDialog.InboundSearch search = () ->
+                new ReferenceIntegrityDialog.InboundResult(List.of(), message);
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { },
+                entry -> null, null, List.of(), null, List.of(), search);
+        try {
+            runOnFxThread(() -> dialog.findInboundButton().fire());
+            awaitFx(() -> dialog.inboundNote().getText().equals(message));
+            runOnFxThread(() -> {
+                assertTrue(dialog.inboundTable().getItems().isEmpty());
+                assertFalse(dialog.findInboundButton().isDisabled());
+                assertTrue(dialog.inboundTable().getPlaceholder() instanceof javafx.scene.control.Label
+                        label && label.getText().contains("on the server"),
+                        "the empty note now mentions the server search");
+            });
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
+    @DisplayName("Clicking a server-found inbound row opens that resource from the server")
+    void clickingAServerFoundInboundRowOpensItFromTheServer() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(List.of());
+        FakeDocument document = new FakeDocument();
+        List<String> statuses = Collections.synchronizedList(new ArrayList<>());
+        List<String> reads = Collections.synchronizedList(new ArrayList<>());
+        String observation = "{ \"resourceType\": \"Observation\", \"id\": \"o1\","
+                + " \"status\": \"final\", \"code\": { \"text\": \"Weight\" },"
+                + " \"subject\": { \"reference\": \"Patient/p1\" } }";
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document, (srv, type, id) -> {
+                    reads.add(srv.name() + " " + type + "/" + id);
+                    return fhirService.openText(observation, "observation.json").getResource();
+                }, null, statuses::add);
+        IBaseResource source = fhirService.openText(observation, "observation.json").getResource();
+        ReferenceIntegrityDialog.InboundSearch search = () ->
+                new ReferenceIntegrityDialog.InboundResult(
+                        List.of(new Inbound(source, null, "Observation/o1",
+                                "Observation.subject", "Patient/p1")),
+                        "Found 1 reference to Patient/p1 on Canned (searched 1 resource type).");
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { },
+                entry -> null, actions, List.of(), null,
+                List.<FhirServerConfiguration>of(definition), search);
+        try {
+            runOnFxThread(() -> dialog.findInboundButton().fire());
+            awaitFx(() -> dialog.inboundTable().getItems().size() == 1);
+            runOnFxThread(() -> dialog.inboundTable().getSelectionModel().select(0));
+            awaitFx(() -> !document.shownOrigins.isEmpty());
+            assertEquals(List.of("Canned Observation/o1"), reads,
+                    "the row is read from the open resource's server");
+            assertEquals(baseUrl, document.shownOrigins.get(0).baseUrl(),
+                    "the opened resource keeps the server as its origin");
+            assertEquals("Observation/o1", document.shownResources.get(0).getDisplayName());
+            assertTrue(last(statuses).startsWith("Opened Observation/o1 from Canned."),
+                    last(statuses));
+            awaitFx(() -> !isShowing(dialog));
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
     private static Entry serverEntry() {
         return new Entry("Patient.generalPractitioner[0]", "Practitioner/found",
                 Status.FOUND_ON_SERVER, "The server has Practitioner/found.",
@@ -1227,10 +1363,22 @@ class ReferenceIntegrityDialogUiTest {
             ReferenceOpenActions openActions, List<Inbound> inbound,
             ReferenceIntegrityDialog.BundleScope bundleScope,
             List<FhirServerConfiguration> servers) throws Exception {
+        return showDialog(report, serverDefinition, locate, openTargets, openActions, inbound,
+                bundleScope, servers, null);
+    }
+
+    private ReferenceIntegrityDialog showDialog(ReferenceIntegrityChecker.Report report,
+            ServerDefinition serverDefinition, java.util.function.Consumer<String> locate,
+            java.util.function.Function<Entry, OpenTarget> openTargets,
+            ReferenceOpenActions openActions, List<Inbound> inbound,
+            ReferenceIntegrityDialog.BundleScope bundleScope,
+            List<FhirServerConfiguration> servers,
+            ReferenceIntegrityDialog.InboundSearch inboundSearch) throws Exception {
         AtomicReference<ReferenceIntegrityDialog> holder = new AtomicReference<>();
         runOnFxThread(() -> {
             ReferenceIntegrityDialog dialog = new ReferenceIntegrityDialog(service, serverDefinition,
-                    report, locate, openTargets, openActions, inbound, bundleScope, servers);
+                    report, locate, openTargets, openActions, inbound, bundleScope, servers,
+                    inboundSearch);
             holder.set(dialog);
             dialog.show();
         });

@@ -66,7 +66,9 @@ public final class ReferenceInboundFinder {
         String targetFullUrl = fullUrlOf(root, target);
         List<Inbound> found = new ArrayList<>();
         for (Candidate candidate : candidates(root)) {
-            if (candidate.resource() == target) {
+            if (candidate.resource() == target
+                    || (targetType.equals(candidate.resource().fhirType())
+                            && targetId != null && targetId.equals(idOf(candidate.resource())))) {
                 continue;
             }
             for (Entry entry : checker.check(candidate.resource(), serverBaseUrl).entries()) {
@@ -74,6 +76,42 @@ public final class ReferenceInboundFinder {
                     found.add(new Inbound(candidate.resource(), candidate.entry(),
                             candidate.name(), entry.path(), entry.target()));
                 }
+            }
+        }
+        return found;
+    }
+
+    /**
+     * Lists the references inside one resource, for example a search result read from a
+     * server, that point to {@code target} by type and id.
+     *
+     * <p>The returned rows have no Bundle entry, so opening them reads the source from
+     * the server instead of showing a loaded entry.</p>
+     *
+     * @param source        the resource to check
+     * @param target        the resource the references should point to
+     * @param serverBaseUrl the base URL of the server the resource came from, or {@code null}
+     * @return the inbound references, never {@code null}; possibly empty
+     */
+    public List<Inbound> findIn(IBaseResource source, IBaseResource target,
+            String serverBaseUrl) {
+        if (source == null || target == null) {
+            return List.of();
+        }
+        String targetType = target.fhirType();
+        String targetId = idOf(target);
+        if (targetType == null || targetType.isBlank() || targetId == null) {
+            return List.of();
+        }
+        if (source == target
+                || (targetType.equals(source.fhirType()) && targetId.equals(idOf(source)))) {
+            return List.of();
+        }
+        String name = source.fhirType() + "/" + idOf(source);
+        List<Inbound> found = new ArrayList<>();
+        for (Entry entry : checker.check(source, serverBaseUrl).entries()) {
+            if (pointsTo(entry, targetType, targetId, null)) {
+                found.add(new Inbound(source, null, name, entry.path(), entry.target()));
             }
         }
         return found;
@@ -113,6 +151,9 @@ public final class ReferenceInboundFinder {
     }
 
     private static String idOf(IBaseResource resource) {
+        if (resource == null) {
+            return null;
+        }
         IIdType id = resource.getIdElement();
         if (id == null || !id.hasIdPart()) {
             return null;
