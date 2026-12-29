@@ -248,14 +248,16 @@ class ReferenceTargetLookupTest {
         Entry external = byPath(report).get("Bundle.entry[1].resource.encounter");
         assertEquals(Status.EXTERNAL, external.status());
 
-        OpenTarget unmatched = fhirService.openTarget(loaded.getResource(), external,
+        IBaseResource bundle = loaded.getResource();
+        OpenTarget unmatched = fhirService.openTarget(bundle, bundle, external,
                 List.of("http://example.org/fhir"));
         assertEquals(OpenKind.UNAVAILABLE, unmatched.kind(),
                 "an external target with no matching configured server cannot open");
         assertTrue(unmatched.reason().contains("another server"), unmatched.reason());
 
-        OpenTarget matched = fhirService.openTarget(loaded.getResource(), external,
-                List.of("http://example.org/fhir", "http://other.example.org/fhir"));
+        List<String> bases = List.of("http://example.org/fhir",
+                "http://other.example.org/fhir");
+        OpenTarget matched = fhirService.openTarget(bundle, bundle, external, bases);
         assertEquals(OpenKind.ON_SERVER, matched.kind(),
                 "an external target on a configured server can be read from that server");
         assertEquals("Encounter", matched.targetType());
@@ -264,18 +266,96 @@ class ReferenceTargetLookupTest {
                 "the open target names the configured server that matched the reference");
         assertNull(matched.reason());
 
-        ReferenceTargetLookup.ExternalTarget versioned = fhirService.matchExternal(
-                "http://other.example.org/fhir/Encounter/e1/_history/2",
-                List.of("http://other.example.org/fhir"));
-        assertNotNull(versioned);
+        List<String> otherBase = List.of("http://other.example.org/fhir");
+        OpenTarget versioned = fhirService.openTarget(bundle, bundle,
+                externalEntry("http://other.example.org/fhir/Encounter/e1/_history/2"), otherBase);
+        assertEquals(OpenKind.ON_SERVER, versioned.kind());
         assertEquals("Encounter", versioned.targetType());
         assertEquals("e1", versioned.targetId(), "the history suffix is not part of the id");
-        assertNull(fhirService.matchExternal("http://other.example.org/fhir/Encounter",
-                List.of("http://other.example.org/fhir")),
+        assertEquals(OpenKind.UNAVAILABLE,
+                fhirService.openTarget(bundle, bundle,
+                        externalEntry("http://other.example.org/fhir/Encounter"), otherBase).kind(),
                 "a target without a resource id cannot be read");
-        assertNull(fhirService.matchExternal("http://other.example.org/fhir/Encounter/e1/extra",
-                List.of("http://other.example.org/fhir")));
-        assertNull(fhirService.matchExternal(null, List.of("http://other.example.org/fhir")));
+        assertEquals(OpenKind.UNAVAILABLE, fhirService.openTarget(bundle, bundle,
+                externalEntry("http://other.example.org/fhir/Encounter/e1/extra"), otherBase).kind());
+        assertEquals(OpenKind.UNAVAILABLE, fhirService.openTarget(bundle, bundle,
+                externalEntry(null), otherBase).kind());
+    }
+
+    @Test
+    void externalMatchingIgnoresUrlCaseDefaultPortsAndTrailingSlash() {
+        LoadedResource loaded = fhirService.openText(BUNDLE, "bundle.json");
+        IBaseResource bundle = loaded.getResource();
+
+        OpenTarget upperTarget = fhirService.openTarget(bundle, bundle,
+                externalEntry("HTTP://OTHER.EXAMPLE.ORG/fhir/Encounter/e1"),
+                List.of("http://other.example.org/fhir"));
+        assertEquals(OpenKind.ON_SERVER, upperTarget.kind(),
+                "the scheme and host ignore case in the target");
+        assertEquals("Encounter", upperTarget.targetType());
+        assertEquals("e1", upperTarget.targetId());
+        assertEquals("http://other.example.org/fhir", upperTarget.serverBaseUrl(),
+                "the configured base is returned as written");
+
+        OpenTarget upperBase = fhirService.openTarget(bundle, bundle,
+                externalEntry("https://other.example.org/fhir/Encounter/e1"),
+                List.of("HTTPS://Other.Example.Org/fhir"));
+        assertEquals(OpenKind.ON_SERVER, upperBase.kind(),
+                "the scheme and host ignore case in the configured base");
+        assertEquals("HTTPS://Other.Example.Org/fhir", upperBase.serverBaseUrl());
+
+        OpenTarget httpDefaultPort = fhirService.openTarget(bundle, bundle,
+                externalEntry("http://other.example.org:80/fhir/Encounter/e1"),
+                List.of("http://other.example.org/fhir"));
+        assertEquals(OpenKind.ON_SERVER, httpDefaultPort.kind(),
+                "port 80 is the default port for http");
+        assertEquals("Encounter", httpDefaultPort.targetType());
+
+        OpenTarget httpsDefaultPort = fhirService.openTarget(bundle, bundle,
+                externalEntry("https://other.example.org/fhir/Encounter/e1"),
+                List.of("https://other.example.org:443/fhir"));
+        assertEquals(OpenKind.ON_SERVER, httpsDefaultPort.kind(),
+                "port 443 is the default port for https");
+        assertEquals("Encounter", httpsDefaultPort.targetType());
+
+        OpenTarget otherPort = fhirService.openTarget(bundle, bundle,
+                externalEntry("http://other.example.org/fhir/Encounter/e1"),
+                List.of("http://other.example.org:8080/fhir"));
+        assertEquals(OpenKind.UNAVAILABLE, otherPort.kind(),
+                "a non-default port is part of the server address");
+        OpenTarget sameOtherPort = fhirService.openTarget(bundle, bundle,
+                externalEntry("http://other.example.org:8080/fhir/Encounter/e1"),
+                List.of("http://other.example.org:8080/fhir"));
+        assertEquals(OpenKind.ON_SERVER, sameOtherPort.kind(),
+                "the same non-default port on both sides still matches");
+
+        OpenTarget trailingSlash = fhirService.openTarget(bundle, bundle,
+                externalEntry("http://other.example.org/fhir/Encounter/e1/"),
+                List.of("http://other.example.org/fhir"));
+        assertEquals(OpenKind.ON_SERVER, trailingSlash.kind(),
+                "a trailing slash on the target URL is ignored");
+        assertEquals("Encounter", trailingSlash.targetType());
+        assertEquals("e1", trailingSlash.targetId());
+
+        OpenTarget versionedSlash = fhirService.openTarget(bundle, bundle,
+                externalEntry("http://other.example.org/fhir/Encounter/e1/_history/2/"),
+                List.of("http://other.example.org/fhir"));
+        assertEquals(OpenKind.ON_SERVER, versionedSlash.kind(),
+                "a trailing slash after the history suffix is ignored too");
+        assertEquals("e1", versionedSlash.targetId());
+
+        OpenTarget allThree = fhirService.openTarget(bundle, bundle,
+                externalEntry("HTTP://Other.Example.Org:80/fhir/Encounter/e1/"),
+                List.of("http://other.example.org/fhir/"));
+        assertEquals(OpenKind.ON_SERVER, allThree.kind(),
+                "case, default port and trailing slash can all differ at once");
+        assertEquals("Encounter", allThree.targetType());
+        assertEquals("e1", allThree.targetId());
+    }
+
+    private static Entry externalEntry(String target) {
+        return new Entry("Encounter.encounter", target, Status.EXTERNAL,
+                "Another server.", null, null);
     }
 
     @Test

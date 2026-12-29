@@ -123,20 +123,8 @@ final class ReferenceOpenActions {
     /**
      * True when a server target may replace the open resource. Asks the same
      * unsaved-changes question as Open and Open from Server; a cancelled prompt keeps the
-     * current resource and stops the read before it starts.
-     */
-    boolean allowServerOpen(Entry entry, FhirServerConfiguration server) {
-        if (server == null || entry == null) {
-            return false;
-        }
-        return document.confirmDiscard("opening " + entry.targetType() + "/" + entry.targetId()
-                + " from " + server.name());
-    }
-
-    /**
-     * True when a server target may replace the open resource. Same question as
-     * {@link #allowServerOpen(Entry, FhirServerConfiguration)}, with the type and id taken
-     * from the open target so an external reference is named as well.
+     * current resource and stops the read before it starts. The type and id come from the
+     * open target, so an external reference is named as well as a server check result.
      */
     boolean allowServerOpen(OpenTarget target, FhirServerConfiguration server) {
         if (server == null || target == null) {

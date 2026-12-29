@@ -95,21 +95,6 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     ReferenceIntegrityDialog(FhirServerService serverService, FhirServerConfiguration server,
             ReferenceIntegrityChecker.Report report, Consumer<String> locate,
             Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions,
-            List<Inbound> inbound) {
-        this(serverService, server, report, locate, openTargets, openActions, inbound, null);
-    }
-
-    ReferenceIntegrityDialog(FhirServerService serverService, FhirServerConfiguration server,
-            ReferenceIntegrityChecker.Report report, Consumer<String> locate,
-            Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions,
-            List<Inbound> inbound, BundleScope bundleScope) {
-        this(serverService, server, report, locate, openTargets, openActions, inbound,
-                bundleScope, List.of());
-    }
-
-    ReferenceIntegrityDialog(FhirServerService serverService, FhirServerConfiguration server,
-            ReferenceIntegrityChecker.Report report, Consumer<String> locate,
-            Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions,
             List<Inbound> inbound, BundleScope bundleScope,
             List<FhirServerConfiguration> configuredServers) {
         this.serverService = serverService;
@@ -469,19 +454,13 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         if (target.serverBaseUrl() == null) {
             return server;
         }
+        String wanted = baseKey(target.serverBaseUrl());
         for (FhirServerConfiguration candidate : servers) {
-            if (sameBase(candidate.baseUrl(), target.serverBaseUrl())) {
+            if (wanted.equals(baseKey(candidate.baseUrl()))) {
                 return candidate;
             }
         }
-        if (server != null && sameBase(server.baseUrl(), target.serverBaseUrl())) {
-            return server;
-        }
-        return null;
-    }
-
-    private static boolean sameBase(String first, String second) {
-        return baseKey(first).equals(baseKey(second));
+        return server != null && wanted.equals(baseKey(server.baseUrl())) ? server : null;
     }
 
     private static String baseKey(String value) {

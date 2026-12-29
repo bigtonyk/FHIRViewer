@@ -251,16 +251,16 @@ class ReferenceOpenActionsTest {
         document.confirmAnswer = false;
         ReferenceOpenActions actions = actions(null,
                 (srv, type, id) -> { throw new AssertionError("no read may start"); });
-        Entry row = serverEntry();
+        OpenTarget target = serverTarget();
 
-        assertFalse(actions.allowServerOpen(row, server),
+        assertFalse(actions.allowServerOpen(target, server),
                 "a cancelled prompt must stop the open");
         assertEquals("opening Practitioner/found from Canned", document.askedAction,
                 "the prompt must use the same wording as Open from Server");
 
         document.confirmAnswer = true;
-        assertTrue(actions.allowServerOpen(row, server));
-        assertFalse(actions.allowServerOpen(row, null),
+        assertTrue(actions.allowServerOpen(target, server));
+        assertFalse(actions.allowServerOpen(target, null),
                 "without a server there is nothing to read from");
     }
 
@@ -311,12 +311,6 @@ class ReferenceOpenActionsTest {
         assertTrue(trail.canGoForward());
         ReferenceTrail.Place forward = trail.forward(embedded, "going forward");
         assertEquals("Observation/o1", forward.entryName());
-    }
-
-    private Entry serverEntry() {
-        return new Entry("Patient.generalPractitioner[0]", "Practitioner/found",
-                com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker.Status.FOUND_ON_SERVER,
-                "The server has Practitioner/found.", "Practitioner", "found");
     }
 
     private OpenTarget serverTarget() {

@@ -3,6 +3,7 @@ package com.spiraleyes.fhirviewer.service;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -68,17 +69,8 @@ public final class ReferenceTargetLookup {
     /**
      * An absolute reference that points into a configured server, split into the server
      * base URL and the resource type and id to read.
-     *
-     * @param serverBaseUrl the configured base URL the target belongs to
-     * @param targetType    the resource type to read
-     * @param targetId      the resource id to read
      */
-    public record ExternalTarget(String serverBaseUrl, String targetType, String targetId) {
-
-        /** The row key, for example {@code Practitioner/found}. */
-        public String label() {
-            return targetType + "/" + targetId;
-        }
+    private record ExternalTarget(String serverBaseUrl, String targetType, String targetId) {
     }
 
     private static final Pattern SEGMENT = Pattern.compile("^([A-Za-z0-9]+)(?:\\[(\\d+)\\])?$");
@@ -146,7 +138,10 @@ public final class ReferenceTargetLookup {
     /**
      * Matches an absolute reference target against the configured server base URLs and
      * reads the resource type and id from the target. The longest matching base URL wins.
-     * A trailing {@code /_history/<version>} is ignored, so the logical resource opens.
+     * The scheme and host ignore case, default ports ({@code :80} for http, {@code :443}
+     * for https) are ignored, and a trailing slash on the target URL is ignored. A trailing
+     * {@code /_history/<version>} is ignored too, so the logical resource opens. The path
+     * itself stays case-sensitive.
      *
      * @param target         the reference value, for example
      *                       {@code http://other.example.org/fhir/Encounter/e1}
@@ -154,27 +149,97 @@ public final class ReferenceTargetLookup {
      * @return the matching server and target, or {@code null} when no configured server
      *         fits or the target names no resource
      */
-    public ExternalTarget matchExternal(String target, List<String> serverBaseUrls) {
+    private ExternalTarget matchExternal(String target, List<String> serverBaseUrls) {
         if (isBlank(target) || serverBaseUrls == null) {
             return null;
         }
-        String trimmed = target.trim();
+        UrlParts wanted = parseUrl(target);
+        if (wanted == null) {
+            return null;
+        }
         ExternalTarget best = null;
+        int bestLength = -1;
         for (String candidate : serverBaseUrls) {
             if (isBlank(candidate)) {
                 continue;
             }
             String base = stripTrailingSlash(candidate.trim());
-            if (base.isEmpty() || !trimmed.startsWith(base + "/")) {
+            UrlParts baseParts = parseUrl(base);
+            if (baseParts == null || !baseParts.scheme().equals(wanted.scheme())
+                    || !baseParts.authority().equals(wanted.authority())) {
                 continue;
             }
-            ExternalTarget parsed = externalFrom(base, trimmed.substring(base.length() + 1));
-            if (parsed != null
-                    && (best == null || base.length() > best.serverBaseUrl().length())) {
+            String relative;
+            if (baseParts.path().isEmpty()) {
+                relative = wanted.path();
+            } else if (wanted.path().startsWith(baseParts.path() + "/")) {
+                relative = wanted.path().substring(baseParts.path().length() + 1);
+            } else {
+                continue;
+            }
+            if (baseParts.path().length() <= bestLength) {
+                continue;
+            }
+            ExternalTarget parsed = externalFrom(base, relative);
+            if (parsed != null) {
                 best = parsed;
+                bestLength = baseParts.path().length();
             }
         }
         return best;
+    }
+
+    /** A URL split into its parts, already normalized for matching. */
+    private record UrlParts(String scheme, String authority, String path) {
+    }
+
+    /**
+     * Reads scheme, authority and path. The scheme and host are lower case, a default port
+     * is dropped, and the query, fragment and trailing slashes are removed.
+     */
+    private static UrlParts parseUrl(String value) {
+        String text = value.trim();
+        int schemeEnd = text.indexOf("://");
+        if (schemeEnd <= 0) {
+            return null;
+        }
+        String scheme = text.substring(0, schemeEnd).toLowerCase(Locale.ROOT);
+        String rest = text.substring(schemeEnd + 3);
+        int end = rest.length();
+        int query = rest.indexOf('?');
+        int fragment = rest.indexOf('#');
+        if (query >= 0 && query < end) {
+            end = query;
+        }
+        if (fragment >= 0 && fragment < end) {
+            end = fragment;
+        }
+        rest = rest.substring(0, end);
+        int slash = rest.indexOf('/');
+        String authority = normalizeAuthority(scheme,
+                slash < 0 ? rest : rest.substring(0, slash));
+        if (authority.isEmpty()) {
+            return null;
+        }
+        String path = slash < 0 ? "" : rest.substring(slash);
+        while (path.endsWith("/")) {
+            path = path.substring(0, path.length() - 1);
+        }
+        return new UrlParts(scheme, authority, path);
+    }
+
+    /** Lower-case host and port, with a default port for the scheme dropped. */
+    private static String normalizeAuthority(String scheme, String authority) {
+        String lower = authority.toLowerCase(Locale.ROOT);
+        int colon = lower.lastIndexOf(':');
+        if (colon < 0 || lower.indexOf(']') > colon) {
+            return lower;
+        }
+        String host = lower.substring(0, colon);
+        String port = lower.substring(colon + 1);
+        boolean defaultPort = ("http".equals(scheme) && "80".equals(port))
+                || ("https".equals(scheme) && "443".equals(port));
+        return defaultPort ? host : lower;
     }
 
     private OpenTarget external(Entry entry, List<String> serverBaseUrls) {
@@ -187,16 +252,7 @@ public final class ReferenceTargetLookup {
     }
 
     private static ExternalTarget externalFrom(String base, String relative) {
-        String path = relative;
-        int query = path.indexOf('?');
-        if (query >= 0) {
-            path = path.substring(0, query);
-        }
-        int fragment = path.indexOf('#');
-        if (fragment >= 0) {
-            path = path.substring(0, fragment);
-        }
-        String[] segments = path.split("/");
+        String[] segments = relative.split("/");
         if (segments.length != 2 && segments.length != 4) {
             return null;
         }
