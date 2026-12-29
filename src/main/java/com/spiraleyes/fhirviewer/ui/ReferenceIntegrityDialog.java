@@ -48,21 +48,43 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     /** Wide enough for both reference tables without cutting their columns. */
     static final double DIALOG_WIDTH = 1040;
 
+    /**
+     * The whole-Bundle view of the dialog, shown when one Bundle entry is open. The scope
+     * toggle is visible only when this is given.
+     */
+    record BundleScope(ReferenceIntegrityChecker.Report report, Consumer<String> locate,
+            Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions) {
+    }
+
     private final FhirServerService serverService;
     private final FhirServerConfiguration server;
-    private final Consumer<String> locate;
-    private final Function<Entry, OpenTarget> openTargets;
-    private final ReferenceOpenActions openActions;
+    /** The configured servers, so an external reference can open on its own server. */
+    private final List<FhirServerConfiguration> servers = new ArrayList<>();
+    private final Consumer<String> resourceLocate;
+    private final Function<Entry, OpenTarget> resourceOpenTargets;
+    private final ReferenceOpenActions resourceOpenActions;
+    private final BundleScope bundleScope;
 
-    private final List<Entry> entries = new ArrayList<>();
+    /** The callbacks of the active scope: the displayed resource or the whole Bundle. */
+    private Consumer<String> locate;
+    private Function<Entry, OpenTarget> openTargets;
+    private ReferenceOpenActions openActions;
+
+    private final List<Entry> resourceEntries = new ArrayList<>();
+    private final List<Entry> bundleEntries = new ArrayList<>();
+    /** The entries of the active scope; server check results stay in each scope's list. */
+    private List<Entry> entries;
     private final List<Inbound> inboundEntries = new ArrayList<>();
     private final TableView<Entry> table = new TableView<>();
     private final TableView<Inbound> inboundTable = new TableView<>();
     private final Label inboundNote = new Label();
+    private final Label fromLabel = new Label("References from this resource");
+    private final Label tablePlaceholder = new Label("No references found in the open resource.");
     private TableColumn<Entry, String> openColumn;
     private final Label summaryLabel = new Label();
     private final Label statusLabel = new Label(" ");
     private final CheckBox problemsOnly = new CheckBox("Show only missing or external references");
+    private final CheckBox scopeToggle = new CheckBox("Check the whole Bundle");
     private final Button checkServerButton = new Button("Check on server");
     private final Button openButton = new Button("Open");
 
@@ -74,12 +96,39 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             ReferenceIntegrityChecker.Report report, Consumer<String> locate,
             Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions,
             List<Inbound> inbound) {
+        this(serverService, server, report, locate, openTargets, openActions, inbound, null);
+    }
+
+    ReferenceIntegrityDialog(FhirServerService serverService, FhirServerConfiguration server,
+            ReferenceIntegrityChecker.Report report, Consumer<String> locate,
+            Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions,
+            List<Inbound> inbound, BundleScope bundleScope) {
+        this(serverService, server, report, locate, openTargets, openActions, inbound,
+                bundleScope, List.of());
+    }
+
+    ReferenceIntegrityDialog(FhirServerService serverService, FhirServerConfiguration server,
+            ReferenceIntegrityChecker.Report report, Consumer<String> locate,
+            Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions,
+            List<Inbound> inbound, BundleScope bundleScope,
+            List<FhirServerConfiguration> configuredServers) {
         this.serverService = serverService;
         this.server = server;
-        this.locate = locate == null ? path -> { } : locate;
-        this.openTargets = openTargets == null ? entry -> null : openTargets;
-        this.openActions = openActions;
-        entries.addAll(report.entries());
+        if (configuredServers != null) {
+            this.servers.addAll(configuredServers);
+        }
+        this.resourceLocate = locate == null ? path -> { } : locate;
+        this.resourceOpenTargets = openTargets == null ? entry -> null : openTargets;
+        this.resourceOpenActions = openActions;
+        this.bundleScope = bundleScope;
+        this.locate = resourceLocate;
+        this.openTargets = resourceOpenTargets;
+        this.openActions = resourceOpenActions;
+        this.resourceEntries.addAll(report.entries());
+        if (bundleScope != null && bundleScope.report() != null) {
+            this.bundleEntries.addAll(bundleScope.report().entries());
+        }
+        this.entries = resourceEntries;
         if (inbound != null) {
             inboundEntries.addAll(inbound);
         }
@@ -93,6 +142,11 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         checkServerButton.setOnAction(event -> checkOnServer());
         openButton.setOnAction(event -> requestOpen());
         openButton.setDisable(true);
+        scopeToggle.setOnAction(event -> switchScope(scopeToggle.isSelected()));
+        if (bundleScope == null) {
+            scopeToggle.setVisible(false);
+            scopeToggle.setManaged(false);
+        }
         HBox controls = new HBox(12, problemsOnly, checkServerButton, openButton);
         controls.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
 
@@ -104,12 +158,13 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             inboundNote.setManaged(false);
         }
 
-        Label fromLabel = new Label("References from this resource");
         Label toLabel = new Label("References to this resource");
         fromLabel.setStyle("-fx-font-weight: bold;");
         toLabel.setStyle("-fx-font-weight: bold;");
+        HBox fromRow = new HBox(16, fromLabel, scopeToggle);
+        fromRow.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
 
-        VBox content = new VBox(8, summaryLabel, controls, fromLabel, table, toLabel, inboundNote,
+        VBox content = new VBox(8, summaryLabel, controls, fromRow, table, toLabel, inboundNote,
                 inboundTable, statusLabel);
         content.setPadding(new Insets(8));
         VBox.setVgrow(table, Priority.ALWAYS);
@@ -162,29 +217,30 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                 }
             }
         });
-        statusColumn.setPrefWidth(160);
+        statusColumn.setPrefWidth(175);
 
         TableColumn<Entry, String> pathColumn = new TableColumn<>("Element");
         pathColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(cell.getValue().path()));
-        pathColumn.setPrefWidth(190);
+        pathColumn.setPrefWidth(230);
 
         TableColumn<Entry, String> targetColumn = new TableColumn<>("Reference");
         targetColumn.setCellValueFactory(cell ->
                 new ReadOnlyStringWrapper(cell.getValue().target()));
-        targetColumn.setPrefWidth(230);
+        targetColumn.setPrefWidth(215);
 
         openColumn = new TableColumn<>("Open");
         openColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(
                 openHint(cell.getValue(), openTargets.apply(cell.getValue()))));
-        openColumn.setPrefWidth(95);
+        openColumn.setPrefWidth(145);
 
         TableColumn<Entry, String> detailColumn = new TableColumn<>("Detail");
         detailColumn.setCellValueFactory(cell -> new ReadOnlyStringWrapper(cell.getValue().detail()));
+        detailColumn.setPrefWidth(205);
 
         table.getColumns().setAll(List.of(statusColumn, pathColumn, targetColumn, openColumn,
                 detailColumn));
-        table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
-        table.setPlaceholder(new Label("No references found in the open resource."));
+        table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
+        table.setPlaceholder(tablePlaceholder);
         table.getSelectionModel().selectedItemProperty().addListener(
                 (observable, previous, selected) -> {
                     if (selected != null) {
@@ -277,6 +333,36 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         OpenTarget target = selected == null ? null : openTargets.apply(selected);
         boolean running = openTask != null && openTask.isRunning();
         openButton.setDisable(running || target == null || !target.canOpen());
+        scopeToggle.setDisable(running);
+    }
+
+    /** Switches the list between the displayed resource and the whole Bundle. */
+    private void switchScope(boolean wholeBundle) {
+        if (bundleScope == null) {
+            return;
+        }
+        if (wholeBundle) {
+            entries = bundleEntries;
+            locate = bundleScope.locate() == null ? path -> { } : bundleScope.locate();
+            openTargets = bundleScope.openTargets() == null ? entry -> null
+                    : bundleScope.openTargets();
+            openActions = bundleScope.openActions();
+            setHeaderText("References in the whole Bundle");
+            fromLabel.setText("References from the whole Bundle");
+            tablePlaceholder.setText("No references found in the whole Bundle.");
+        } else {
+            entries = resourceEntries;
+            locate = resourceLocate;
+            openTargets = resourceOpenTargets;
+            openActions = resourceOpenActions;
+            setHeaderText("References in the open resource");
+            fromLabel.setText("References from this resource");
+            tablePlaceholder.setText("No references found in the open resource.");
+        }
+        table.getSelectionModel().clearSelection();
+        refreshTable();
+        updateSummary();
+        statusLabel.setText(scopeStatus());
     }
 
     /** Opens the target of the selected row: double-click, Enter or the Open button. */
@@ -315,21 +401,22 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     /** Reads a server target off the JavaFX thread, then shows it or explains the failure. */
     private void openOnServer(Entry entry, OpenTarget target) {
         String rowKey = target.targetType() + "/" + target.targetId();
-        if (server == null || serverService == null) {
+        FhirServerConfiguration targetServer = serverFor(target);
+        if (targetServer == null || serverService == null) {
             statusLabel.setText("Cannot open " + rowKey
-                    + ": no server is configured for this resource.");
+                    + ": no configured server matches this target.");
             return;
         }
         // Asked before the read starts: a cancelled prompt must not contact the server.
-        if (!openActions.allowServerOpen(entry, server)) {
+        if (!openActions.allowServerOpen(target, targetServer)) {
             return;
         }
         int index = entries.indexOf(entry);
         openButton.setDisable(true);
         checkServerButton.setDisable(true);
-        statusLabel.setText("Opening " + rowKey + " from " + server.name() + "...");
+        statusLabel.setText("Opening " + rowKey + " from " + targetServer.name() + "...");
         openTask = BackgroundTasks.run("reference-open",
-                () -> openActions.readServerTarget(server, target), attempt -> {
+                () -> openActions.readServerTarget(targetServer, target), attempt -> {
                     openTask = null;
                     if (closed) {
                         return;
@@ -342,7 +429,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                     }
                     if (!attempt.succeeded()) {
                         statusLabel.setText("Could not open " + rowKey + " from "
-                                + server.name() + ": " + attempt.failure());
+                                + targetServer.name() + ": " + attempt.failure());
                         return;
                     }
                     ReferenceOpenActions.ServerRead read = attempt.value();
@@ -363,15 +450,49 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                         String reason = read.failure() != null ? read.failure()
                                 : "the server returned no resource.";
                         statusLabel.setText("Could not open " + rowKey + " from "
-                                + server.name() + ": " + reason);
+                                + targetServer.name() + ": " + reason);
                         return;
                     }
                     ReferenceOpenActions.Result result = openActions.showServerTarget(
-                            target, server, read.resource());
+                            target, targetServer, read.resource());
                     if (result.kind() == ReferenceOpenActions.Kind.OPENED) {
                         close();
                     }
                 });
+    }
+
+    /**
+     * Finds the server a server target belongs to. An external target names its matching
+     * configured server; any other server target belongs to the open resource's server.
+     */
+    private FhirServerConfiguration serverFor(OpenTarget target) {
+        if (target.serverBaseUrl() == null) {
+            return server;
+        }
+        for (FhirServerConfiguration candidate : servers) {
+            if (sameBase(candidate.baseUrl(), target.serverBaseUrl())) {
+                return candidate;
+            }
+        }
+        if (server != null && sameBase(server.baseUrl(), target.serverBaseUrl())) {
+            return server;
+        }
+        return null;
+    }
+
+    private static boolean sameBase(String first, String second) {
+        return baseKey(first).equals(baseKey(second));
+    }
+
+    private static String baseKey(String value) {
+        if (value == null) {
+            return "";
+        }
+        String result = value.trim();
+        while (result.endsWith("/")) {
+            result = result.substring(0, result.length() - 1);
+        }
+        return result;
     }
 
     private boolean hasServerCheckable() {
@@ -416,11 +537,16 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     }
 
     private String initialStatus() {
-        long missing = entries.stream().filter(entry -> entry.status() == Status.MISSING).count();
-        long external = entries.stream().filter(entry -> entry.status() == Status.EXTERNAL).count();
         if (server != null && hasServerCheckable()) {
             return "Checking references on " + server.name() + "...";
         }
+        return scopeStatus();
+    }
+
+    /** The status for the active scope without starting a server check. */
+    private String scopeStatus() {
+        long missing = entries.stream().filter(entry -> entry.status() == Status.MISSING).count();
+        long external = entries.stream().filter(entry -> entry.status() == Status.EXTERNAL).count();
         if (missing > 0) {
             return missing + (missing == 1 ? " reference is" : " references are")
                     + " not in the loaded data."
@@ -531,6 +657,14 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
     CheckBox problemsOnly() {
         return problemsOnly;
+    }
+
+    CheckBox scopeToggle() {
+        return scopeToggle;
+    }
+
+    Label fromLabel() {
+        return fromLabel;
     }
 
     Button checkServerButton() {

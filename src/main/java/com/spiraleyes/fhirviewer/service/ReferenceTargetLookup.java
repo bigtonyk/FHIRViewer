@@ -41,19 +41,43 @@ public final class ReferenceTargetLookup {
     /**
      * What a reference row can open.
      *
-     * @param kind        the action a row offers
-     * @param reason      why the row cannot open, or {@code null} when it can open
-     * @param bundleEntry the Bundle entry to show for {@link OpenKind#LOADED_BUNDLE_ENTRY}
-     * @param targetType  resource type to read for {@link OpenKind#ON_SERVER}
-     * @param targetId    resource id to read for {@link OpenKind#ON_SERVER}
-     * @param containedId contained resource id for {@link OpenKind#CONTAINED}
+     * @param kind          the action a row offers
+     * @param reason        why the row cannot open, or {@code null} when it can open
+     * @param bundleEntry   the Bundle entry to show for {@link OpenKind#LOADED_BUNDLE_ENTRY}
+     * @param targetType    resource type to read for {@link OpenKind#ON_SERVER}
+     * @param targetId      resource id to read for {@link OpenKind#ON_SERVER}
+     * @param containedId   contained resource id for {@link OpenKind#CONTAINED}
+     * @param serverBaseUrl the configured server for an external target, or {@code null}
+     *                      when the target belongs to the open resource's own server
      */
     public record OpenTarget(OpenKind kind, String reason, BundleEntryInfo bundleEntry,
-            String targetType, String targetId, String containedId) {
+            String targetType, String targetId, String containedId, String serverBaseUrl) {
+
+        /** A target without a separate server, for example a Bundle entry or a contained node. */
+        public OpenTarget(OpenKind kind, String reason, BundleEntryInfo bundleEntry,
+                String targetType, String targetId, String containedId) {
+            this(kind, reason, bundleEntry, targetType, targetId, containedId, null);
+        }
 
         /** True when the row has a target that can be opened. */
         public boolean canOpen() {
             return kind != OpenKind.UNAVAILABLE;
+        }
+    }
+
+    /**
+     * An absolute reference that points into a configured server, split into the server
+     * base URL and the resource type and id to read.
+     *
+     * @param serverBaseUrl the configured base URL the target belongs to
+     * @param targetType    the resource type to read
+     * @param targetId      the resource id to read
+     */
+    public record ExternalTarget(String serverBaseUrl, String targetType, String targetId) {
+
+        /** The row key, for example {@code Practitioner/found}. */
+        public String label() {
+            return targetType + "/" + targetId;
         }
     }
 
@@ -88,6 +112,24 @@ public final class ReferenceTargetLookup {
      * @return the open target, never {@code null}
      */
     public OpenTarget openTarget(IBaseResource root, IBaseResource displayed, Entry entry) {
+        return openTarget(root, displayed, entry, List.of());
+    }
+
+    /**
+     * Decides what a reference row can open when the rows belong to a resource displayed
+     * from inside the loaded data, for example one entry of a loaded Bundle. Entry paths
+     * are walked from {@code displayed}, and targets are looked up in {@code root}. An
+     * external reference can open when its target belongs to one of the configured server
+     * base URLs.
+     *
+     * @param root           the loaded data that holds the targets, for example the Bundle
+     * @param displayed      the resource whose references were checked
+     * @param entry          a reference found by {@link ReferenceIntegrityChecker}
+     * @param serverBaseUrls base URLs of the configured servers
+     * @return the open target, never {@code null}
+     */
+    public OpenTarget openTarget(IBaseResource root, IBaseResource displayed, Entry entry,
+            List<String> serverBaseUrls) {
         if (entry == null) {
             return unavailable("No reference is selected.");
         }
@@ -96,9 +138,84 @@ public final class ReferenceTargetLookup {
             case FOUND_ON_SERVER -> onServer(entry);
             case RESOLVED -> resolved(root, displayed, entry);
             case MISSING -> unavailable("The target is not in the loaded data.");
-            case EXTERNAL -> unavailable("The target is on another server.");
+            case EXTERNAL -> external(entry, serverBaseUrls);
             case UNCHECKED -> unavailable("The server check failed for this target.");
         };
+    }
+
+    /**
+     * Matches an absolute reference target against the configured server base URLs and
+     * reads the resource type and id from the target. The longest matching base URL wins.
+     * A trailing {@code /_history/<version>} is ignored, so the logical resource opens.
+     *
+     * @param target         the reference value, for example
+     *                       {@code http://other.example.org/fhir/Encounter/e1}
+     * @param serverBaseUrls base URLs of the configured servers
+     * @return the matching server and target, or {@code null} when no configured server
+     *         fits or the target names no resource
+     */
+    public ExternalTarget matchExternal(String target, List<String> serverBaseUrls) {
+        if (isBlank(target) || serverBaseUrls == null) {
+            return null;
+        }
+        String trimmed = target.trim();
+        ExternalTarget best = null;
+        for (String candidate : serverBaseUrls) {
+            if (isBlank(candidate)) {
+                continue;
+            }
+            String base = stripTrailingSlash(candidate.trim());
+            if (base.isEmpty() || !trimmed.startsWith(base + "/")) {
+                continue;
+            }
+            ExternalTarget parsed = externalFrom(base, trimmed.substring(base.length() + 1));
+            if (parsed != null
+                    && (best == null || base.length() > best.serverBaseUrl().length())) {
+                best = parsed;
+            }
+        }
+        return best;
+    }
+
+    private OpenTarget external(Entry entry, List<String> serverBaseUrls) {
+        ExternalTarget match = matchExternal(entry.target(), serverBaseUrls);
+        if (match == null) {
+            return unavailable("The target is on another server.");
+        }
+        return new OpenTarget(OpenKind.ON_SERVER, null, null, match.targetType(),
+                match.targetId(), null, match.serverBaseUrl());
+    }
+
+    private static ExternalTarget externalFrom(String base, String relative) {
+        String path = relative;
+        int query = path.indexOf('?');
+        if (query >= 0) {
+            path = path.substring(0, query);
+        }
+        int fragment = path.indexOf('#');
+        if (fragment >= 0) {
+            path = path.substring(0, fragment);
+        }
+        String[] segments = path.split("/");
+        if (segments.length != 2 && segments.length != 4) {
+            return null;
+        }
+        if (segments.length == 4
+                && (!"_history".equals(segments[2]) || isBlank(segments[3]))) {
+            return null;
+        }
+        if (isBlank(segments[0]) || isBlank(segments[1])) {
+            return null;
+        }
+        return new ExternalTarget(base, segments[0], segments[1]);
+    }
+
+    private static String stripTrailingSlash(String value) {
+        String result = value;
+        while (result.endsWith("/")) {
+            result = result.substring(0, result.length() - 1);
+        }
+        return result;
     }
 
     /**

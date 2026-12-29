@@ -136,6 +136,54 @@ class ReferenceOpenActionsTest {
     }
 
     @Test
+    @DisplayName("A contained target of a whole-Bundle row shows the whole Bundle when an entry is open")
+    void bundleScopeContainedTargetShowsWholeBundle() {
+        LoadedResource loaded = fhirService.openText(BUNDLE, "bundle.json");
+        IBaseResource bundle = loaded.getResource();
+        Entry row = fhirService.checkReferences(bundle, null).entries().stream()
+                .filter(entry -> entry.path().equals("Bundle.entry[0].resource.managingOrganization"))
+                .findFirst().orElseThrow();
+        OpenTarget target = fhirService.openTarget(bundle, row);
+        document.wholeBundleAvailable = true;
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService, bundle, document,
+                (srv, type, id) -> { throw new AssertionError("no server read expected"); },
+                null, statuses::add);
+
+        ReferenceOpenActions.Result result = actions.open(row, target);
+
+        assertEquals(ReferenceOpenActions.Kind.OPENED, result.kind());
+        assertTrue(document.wholeBundleShown, "the tree must switch to the whole Bundle first");
+        assertEquals("Bundle.entry[0].resource.contained[0]", document.selectedPath);
+        assertEquals("Opened contained resource #org1 in the resource tree.", result.message());
+    }
+
+    @Test
+    @DisplayName("A Bundle issue row opens its entry and selects the reference element")
+    void bundleIssueRowOpensItsEntry() {
+        LoadedResource loaded = fhirService.openText(BUNDLE, "bundle.json");
+        BundleEntryInfo patient = fhirService.bundleEntries(loaded.getResource()).stream()
+                .filter(candidate -> candidate.hasResource()
+                        && "Patient".equals(candidate.resource().fhirType()))
+                .findFirst().orElseThrow();
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService, loaded.getResource(),
+                document, (srv, type, id) -> { throw new AssertionError("no server read expected"); },
+                null, statuses::add);
+
+        ReferenceOpenActions.Result result = actions.openReference(patient,
+                patient.displayName(), "Patient.generalPractitioner[0]");
+
+        assertEquals(ReferenceOpenActions.Kind.OPENED, result.kind());
+        assertEquals(patient, document.shownEntry, "the entry that holds the reference is shown");
+        assertEquals("Patient.generalPractitioner[0]", document.selectedPath,
+                "the reference element is selected inside the entry tree");
+        assertEquals("Opened " + patient.displayName()
+                + " and selected Patient.generalPractitioner[0].", result.message());
+        assertEquals(List.of(result.message()), statuses);
+        assertNull(actions.openReference(null, "x", "y").message(),
+                "no entry means nothing opens");
+    }
+
+    @Test
     @DisplayName("A server target read and shown carries the origin of the right server")
     void serverTargetSetsTheOrigin() {
         String practitioner = "{ \"resourceType\": \"Practitioner\", \"id\": \"found\","
@@ -368,6 +416,8 @@ class ReferenceOpenActionsTest {
         private boolean entryAnswer = true;
         private BundleEntryInfo shownEntry;
         private boolean selectAnswer = true;
+        private boolean wholeBundleAvailable;
+        private boolean wholeBundleShown;
         private String selectedPath;
         private LoadedResource shownResource;
         private ServerOrigin shownOrigin;
@@ -396,8 +446,17 @@ class ReferenceOpenActionsTest {
             if (!selectAnswer) {
                 return false;
             }
+            if (path.startsWith("Bundle.") && wholeBundleAvailable && !wholeBundleShown) {
+                return false;
+            }
             selectedPath = path;
             return true;
+        }
+
+        @Override
+        public boolean showWholeBundle() {
+            wholeBundleShown = true;
+            return wholeBundleAvailable;
         }
 
         @Override

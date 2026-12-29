@@ -26,6 +26,7 @@ import com.spiraleyes.fhirviewer.model.ValidationIssue;
 import com.spiraleyes.fhirviewer.model.ValidationReport;
 import com.spiraleyes.fhirviewer.model.ValidationRunContext;
 import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceBundleIssueFinder;
 import com.spiraleyes.fhirviewer.service.ReferenceInboundFinder;
 import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
 import com.spiraleyes.fhirviewer.service.PackageStorage;
@@ -522,6 +523,11 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                     @Override
                     public void checkReferences() {
                         MainWindow.this.checkReferences();
+                    }
+
+                    @Override
+                    public void checkBundleReferences() {
+                        MainWindow.this.checkBundleReferences();
                     }
 
                     @Override
@@ -1343,8 +1349,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     /**
      * Opens the reference integrity checker for the displayed resource. When a Bundle
      * entry is shown, only that entry is checked and its targets resolve against the
-     * whole Bundle. When the resource came from a configured server, missing targets are
-     * also checked on that server.
+     * whole Bundle; the dialog can also switch to the whole Bundle. When the resource
+     * came from a configured server, missing targets are also checked on that server.
      */
     private void checkReferences() {
         LoadedResource loaded = documentSession.loaded();
@@ -1359,6 +1365,9 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         IBaseResource root = loaded.getResource();
         IBaseResource current = documentSession.resource() == null
                 ? root : documentSession.resource();
+        List<FhirServerConfiguration> configuredServers = serverManager.servers();
+        List<String> configuredBaseUrls = configuredServers.stream()
+                .map(FhirServerConfiguration::baseUrl).toList();
         ReferenceIntegrityChecker.Report report =
                 fhirService.checkReferences(root, current, baseUrl);
         List<ReferenceInboundFinder.Inbound> inbound =
@@ -1366,15 +1375,73 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         ReferenceOpenActions openActions = new ReferenceOpenActions(fhirService, current,
                 documentSession, (target, type, id) -> serverService.read(target, type, id),
                 referenceTrail, this::setStatus);
+        ReferenceIntegrityDialog.BundleScope bundleScope = null;
+        if (current != root && "Bundle".equals(root.fhirType())) {
+            ReferenceIntegrityChecker.Report bundleReport =
+                    fhirService.checkReferences(root, baseUrl);
+            ReferenceOpenActions bundleActions = new ReferenceOpenActions(fhirService, root,
+                    documentSession, (target, type, id) -> serverService.read(target, type, id),
+                    referenceTrail, this::setStatus);
+            bundleScope = new ReferenceIntegrityDialog.BundleScope(bundleReport,
+                    this::locateBundleReference,
+                    entry -> fhirService.openTarget(root, root, entry, configuredBaseUrls),
+                    bundleActions);
+        }
         ReferenceIntegrityDialog dialog = new ReferenceIntegrityDialog(serverService, server,
                 report, path -> {
                     if (documentSession.selectPath(path)) {
                         setStatus("Selected " + path + " in the resource tree.");
                     }
-                }, entry -> fhirService.openTarget(root, current, entry), openActions, inbound);
+                }, entry -> fhirService.openTarget(root, current, entry, configuredBaseUrls),
+                openActions, inbound, bundleScope, configuredServers);
         dialog.initOwner(stage);
         DialogTheme.apply(dialog.getDialogPane(), themeManager);
         // DialogTheme applies the small-dialog width; this table needs room for both tables.
+        dialog.getDialogPane().setPrefWidth(ReferenceIntegrityDialog.DIALOG_WIDTH);
+        dialog.showAndWait();
+        updateReferenceTrailActions();
+    }
+
+    /**
+     * Selects a whole-Bundle reference path in the tree. When a Bundle entry is shown,
+     * the tree has entry paths instead, so there is nothing to select.
+     */
+    private void locateBundleReference(String path) {
+        if (documentSession.showingEntry()) {
+            return;
+        }
+        if (documentSession.selectPath(path)) {
+            setStatus("Selected " + path + " in the resource tree.");
+        }
+    }
+
+    /**
+     * Opens the Bundle reference check: every missing or external reference of every
+     * entry in the loaded Bundle. Clicking a row shows its entry and selects the
+     * reference element.
+     */
+    private void checkBundleReferences() {
+        LoadedResource loaded = documentSession.loaded();
+        IBaseResource root = loaded == null ? null : loaded.getResource();
+        if (root == null || !"Bundle".equals(root.fhirType())) {
+            setStatus("Nothing to check. Open a Bundle first.");
+            return;
+        }
+        ServerOrigin origin = documentSession.origin();
+        FhirServerConfiguration server = serverResourceActions.serverFor(origin);
+        String baseUrl = server != null ? server.baseUrl()
+                : origin != null ? origin.baseUrl() : null;
+        List<ReferenceBundleIssueFinder.Issue> issues =
+                fhirService.bundleReferenceIssues(root, baseUrl);
+        ReferenceOpenActions openActions = new ReferenceOpenActions(fhirService, root,
+                documentSession, (target, type, id) -> serverService.read(target, type, id),
+                referenceTrail, this::setStatus);
+        BundleReferenceIssuesDialog dialog = new BundleReferenceIssuesDialog(
+                loaded.getDisplayName(), issues, issue -> openActions
+                        .openReference(issue.entry(), issue.entryName(), issue.reference().path())
+                        .message());
+        dialog.initOwner(stage);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
         dialog.getDialogPane().setPrefWidth(ReferenceIntegrityDialog.DIALOG_WIDTH);
         dialog.showAndWait();
         updateReferenceTrailActions();

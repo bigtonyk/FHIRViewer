@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 
 import com.spiraleyes.fhirviewer.model.BundleEntryInfo;
 import com.spiraleyes.fhirviewer.model.LoadedResource;
+import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.server.FhirServerPluginRegistry;
 import com.spiraleyes.fhirviewer.server.FhirServerService;
 import com.spiraleyes.fhirviewer.server.ServerDefinition;
@@ -98,6 +99,20 @@ class ReferenceIntegrityDialogUiTest {
                   "link": [ { "other": { "reference": "Observation/o1" } } ] } },
                 { "resource": { "resourceType": "Observation", "id": "o1",
                   "status": "final", "code": { "text": "Weight" } } }
+              ]
+            }
+            """;
+
+    private static final String SCOPE_BUNDLE = """
+            {
+              "resourceType": "Bundle",
+              "type": "collection",
+              "entry": [
+                { "resource": { "resourceType": "Patient", "id": "p1",
+                  "generalPractitioner": [ { "reference": "Practitioner/missing" } ] } },
+                { "resource": { "resourceType": "Observation", "id": "o1",
+                  "status": "final", "code": { "text": "Weight" },
+                  "subject": { "reference": "Patient/p1" } } }
               ]
             }
             """;
@@ -211,6 +226,112 @@ class ReferenceIntegrityDialogUiTest {
                     "selecting a row asks the window to select the element in the tree");
         } finally {
             runOnFxThread(dialog::close);
+        }
+    }
+
+    @Test
+    @DisplayName("The scope toggle is hidden when no Bundle entry is open")
+    void scopeToggleIsHiddenWithoutABundleEntry() throws Exception {
+        LoadedResource loaded = fhirService.openText(SCOPE_BUNDLE, "bundle.json");
+        ReferenceIntegrityChecker.Report report =
+                fhirService.checkReferences(loaded.getResource(), null);
+        ReferenceIntegrityDialog dialog = showDialog(report, null, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), entry), null, List.of());
+        try {
+            runOnFxThread(() -> {
+                assertFalse(dialog.scopeToggle().isVisible(),
+                        "the toggle must not show when the whole Bundle or a single resource is checked");
+                assertFalse(dialog.scopeToggle().isManaged());
+                assertTrue(dialog.table().getItems().stream()
+                        .allMatch(row -> row.path().startsWith("Bundle.")));
+            });
+        } finally {
+            runOnFxThread(dialog::close);
+        }
+    }
+
+    @Test
+    @DisplayName("The scope toggle switches between the displayed entry and the whole Bundle")
+    void scopeToggleSwitchesBetweenEntryAndWholeBundle() throws Exception {
+        LoadedResource loaded = fhirService.openText(SCOPE_BUNDLE, "bundle.json");
+        IBaseResource bundle = loaded.getResource();
+        IBaseResource observation = fhirService.bundleEntries(bundle).stream()
+                .map(BundleEntryInfo::resource)
+                .filter(resource -> "Observation".equals(resource.fhirType()))
+                .findFirst().orElseThrow();
+        ReferenceIntegrityChecker.Report entryReport =
+                fhirService.checkReferences(bundle, observation, null);
+        ReferenceIntegrityChecker.Report bundleReport =
+                fhirService.checkReferences(bundle, bundle, null);
+        List<String> located = Collections.synchronizedList(new ArrayList<>());
+        FakeDocument document = new FakeDocument();
+        ReferenceOpenActions entryActions = new ReferenceOpenActions(fhirService, observation,
+                document, (srv, type, id) -> { throw new AssertionError("no server read"); },
+                null, s -> { });
+        ReferenceOpenActions bundleActions = new ReferenceOpenActions(fhirService, bundle,
+                document, (srv, type, id) -> { throw new AssertionError("no server read"); },
+                null, s -> { });
+        ReferenceIntegrityDialog.BundleScope bundleScope =
+                new ReferenceIntegrityDialog.BundleScope(bundleReport, located::add,
+                        entry -> fhirService.openTarget(bundle, entry), bundleActions);
+        ReferenceIntegrityDialog dialog = showDialog(entryReport, null, located::add,
+                entry -> fhirService.openTarget(bundle, observation, entry), entryActions,
+                List.of(), bundleScope);
+        try {
+            runOnFxThread(() -> {
+                assertTrue(dialog.scopeToggle().isVisible());
+                assertFalse(dialog.scopeToggle().isSelected());
+                assertEquals("References in the open resource", dialog.getHeaderText());
+                assertEquals("References from this resource", dialog.fromLabel().getText());
+                assertEquals(1, dialog.table().getItems().size());
+                assertEquals("Observation.subject", dialog.table().getItems().get(0).path());
+                assertEquals("Open", hint(dialog, "Patient/p1"));
+
+                dialog.table().getSelectionModel().select(0);
+            });
+            assertEquals(List.of("Observation.subject"), located,
+                    "row selection locates the entry path in the displayed resource");
+
+            runOnFxThread(() -> {
+                dialog.scopeToggle().fire();
+                assertTrue(dialog.scopeToggle().isSelected());
+                assertEquals("References in the whole Bundle", dialog.getHeaderText());
+                assertEquals("References from the whole Bundle", dialog.fromLabel().getText());
+                assertEquals(2, dialog.table().getItems().size());
+                assertEquals(List.of("Bundle.entry[0].resource.generalPractitioner[0]",
+                                "Bundle.entry[1].resource.subject"),
+                        dialog.table().getItems().stream().map(Entry::path).toList());
+                assertTrue(dialog.summaryLabel().getText().contains("2 references"),
+                        dialog.summaryLabel().getText());
+                assertEquals("Open", hint(dialog, "Patient/p1"));
+                assertEquals("Not loaded", hint(dialog, "Practitioner/missing"));
+
+                dialog.table().getSelectionModel().select(row(dialog, "Practitioner/missing"));
+                assertTrue(dialog.openButton().isDisabled(),
+                        "a missing target cannot open");
+            });
+            assertEquals(List.of("Observation.subject",
+                            "Bundle.entry[0].resource.generalPractitioner[0]"), located,
+                    "in the whole-Bundle scope the row reports its Bundle path");
+
+            runOnFxThread(() -> {
+                dialog.scopeToggle().fire();
+                assertFalse(dialog.scopeToggle().isSelected());
+                assertEquals("References in the open resource", dialog.getHeaderText());
+                assertEquals(1, dialog.table().getItems().size());
+                assertEquals("Observation.subject", dialog.table().getItems().get(0).path());
+
+                dialog.scopeToggle().fire();
+                dialog.table().getSelectionModel().select(row(dialog, "Patient/p1"));
+                assertFalse(dialog.openButton().isDisabled());
+                dialog.openButton().fire();
+            });
+            assertEquals(1, document.shownEntries.size(),
+                    "Open in the whole-Bundle scope uses the whole-Bundle target lookup");
+            assertEquals("Patient/p1", document.shownEntries.get(0).displayName());
+            assertFalse(showing(dialog), "a successful open closes the dialog");
+        } finally {
+            closeIfShowing(dialog);
         }
     }
 
@@ -490,6 +611,123 @@ class ReferenceIntegrityDialogUiTest {
     }
 
     @Test
+    @DisplayName("An external reference opens on the matching configured server with its origin")
+    void externalReferenceOpensOnMatchingServer() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        String target = baseUrl + "/Practitioner/found";
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(
+                List.of(externalEntry(target)));
+        FakeDocument document = new FakeDocument();
+        List<String> statuses = Collections.synchronizedList(new ArrayList<>());
+        List<String> readServers = Collections.synchronizedList(new ArrayList<>());
+        String practitioner = "{ \"resourceType\": \"Practitioner\", \"id\": \"found\","
+                + " \"meta\": { \"versionId\": \"3\" } }";
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document, (srv, type, id) -> {
+                    readServers.add(srv.name());
+                    return fhirService.openText(practitioner, "practitioner.json").getResource();
+                }, null, statuses::add);
+        ReferenceIntegrityDialog dialog = showDialog(report, null, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), loaded.getResource(), entry,
+                        List.of(baseUrl)),
+                actions, List.of(), null, List.<FhirServerConfiguration>of(definition));
+        try {
+            runOnFxThread(() -> {
+                assertEquals("Open", hint(dialog, target),
+                        "the row opens when a configured server matches its URL");
+                dialog.table().getSelectionModel().select(row(dialog, target));
+                assertFalse(dialog.openButton().isDisabled());
+                dialog.openButton().fire();
+            });
+            awaitFx(() -> !document.shownOrigins.isEmpty());
+            assertEquals(List.of("Canned"), readServers,
+                    "the read must go to the server that matches the reference");
+            assertEquals(List.of("opening Practitioner/found from Canned"), document.askedActions,
+                    "unsaved edits are asked about before the read");
+            assertEquals(ServerOrigin.of(definition.pluginId(), baseUrl, "Practitioner", "found", "3"),
+                    document.shownOrigins.get(0),
+                    "the shown target carries the origin of its own server");
+            assertEquals("Practitioner/found", document.shownResources.get(0).getDisplayName());
+            assertEquals("Opened Practitioner/found from Canned.", last(statuses));
+            awaitFx(() -> !isShowing(dialog));
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
+    @DisplayName("An external reference with no matching configured server cannot open")
+    void externalReferenceWithoutMatchingServerCannotOpen() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        String target = "http://unknown.example.org/fhir/Practitioner/p9";
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(
+                List.of(externalEntry(target)));
+        FakeDocument document = new FakeDocument();
+        AtomicInteger reads = new AtomicInteger();
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document, (srv, type, id) -> {
+                    reads.incrementAndGet();
+                    return fhirService.openText(PRACTITIONER, "practitioner.json").getResource();
+                }, null, message -> { });
+        ReferenceIntegrityDialog dialog = showDialog(report, null, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), loaded.getResource(), entry,
+                        List.of(baseUrl)),
+                actions, List.of(), null, List.<FhirServerConfiguration>of(definition));
+        try {
+            runOnFxThread(() -> {
+                assertEquals("Another server", hint(dialog, target));
+                dialog.table().getSelectionModel().select(row(dialog, target));
+                assertTrue(dialog.openButton().isDisabled(),
+                        "no configured server matches the target URL");
+                dialog.openButton().fire();
+                assertEquals(0, reads.get());
+                assertTrue(document.shownResources.isEmpty());
+                assertTrue(dialog.isShowing());
+            });
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
+    @DisplayName("An external reference asks before unsaved edits are lost and stops when cancelled")
+    void externalReferenceCancelledDirtyCheckStartsNoRead() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        String target = baseUrl + "/Practitioner/found";
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(
+                List.of(externalEntry(target)));
+        FakeDocument document = new FakeDocument();
+        document.confirmAnswer = false;
+        AtomicInteger reads = new AtomicInteger();
+        ReferenceOpenActions actions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document, (srv, type, id) -> {
+                    reads.incrementAndGet();
+                    return fhirService.openText(PRACTITIONER, "practitioner.json").getResource();
+                }, null, message -> { });
+        ReferenceIntegrityDialog dialog = showDialog(report, null, path -> { },
+                entry -> fhirService.openTarget(loaded.getResource(), loaded.getResource(), entry,
+                        List.of(baseUrl)),
+                actions, List.of(), null, List.<FhirServerConfiguration>of(definition));
+        try {
+            runOnFxThread(() -> {
+                dialog.table().getSelectionModel().select(row(dialog, target));
+                dialog.openButton().fire();
+                assertEquals(0, reads.get(), "a cancelled prompt must not start the read");
+                assertTrue(document.shownResources.isEmpty(),
+                        "a cancelled prompt keeps the current resource");
+                assertTrue(dialog.isShowing());
+                assertFalse(dialog.statusLabel().getText().startsWith("Opening"),
+                        dialog.statusLabel().getText());
+            });
+            assertEquals(List.of("opening Practitioner/found from Canned"),
+                    document.askedActions,
+                    "the prompt names the matching server and runs before the read");
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
     @DisplayName("A server target opens with its server origin and closes the dialog")
     void serverTargetOpensWithOrigin() throws Exception {
         LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
@@ -640,6 +878,11 @@ class ReferenceIntegrityDialogUiTest {
                 "Practitioner", "found");
     }
 
+    private static Entry externalEntry(String target) {
+        return new Entry("Patient.generalPractitioner[0]", target, Status.EXTERNAL,
+                "Points to another server, so it was not checked.", null, null);
+    }
+
     private static boolean isShowing(ReferenceIntegrityDialog dialog) {
         return dialog.isShowing();
     }
@@ -702,10 +945,29 @@ class ReferenceIntegrityDialogUiTest {
             ServerDefinition serverDefinition, java.util.function.Consumer<String> locate,
             java.util.function.Function<Entry, OpenTarget> openTargets,
             ReferenceOpenActions openActions, List<Inbound> inbound) throws Exception {
+        return showDialog(report, serverDefinition, locate, openTargets, openActions, inbound,
+                null);
+    }
+
+    private ReferenceIntegrityDialog showDialog(ReferenceIntegrityChecker.Report report,
+            ServerDefinition serverDefinition, java.util.function.Consumer<String> locate,
+            java.util.function.Function<Entry, OpenTarget> openTargets,
+            ReferenceOpenActions openActions, List<Inbound> inbound,
+            ReferenceIntegrityDialog.BundleScope bundleScope) throws Exception {
+        return showDialog(report, serverDefinition, locate, openTargets, openActions, inbound,
+                bundleScope, List.of());
+    }
+
+    private ReferenceIntegrityDialog showDialog(ReferenceIntegrityChecker.Report report,
+            ServerDefinition serverDefinition, java.util.function.Consumer<String> locate,
+            java.util.function.Function<Entry, OpenTarget> openTargets,
+            ReferenceOpenActions openActions, List<Inbound> inbound,
+            ReferenceIntegrityDialog.BundleScope bundleScope,
+            List<FhirServerConfiguration> servers) throws Exception {
         AtomicReference<ReferenceIntegrityDialog> holder = new AtomicReference<>();
         runOnFxThread(() -> {
             ReferenceIntegrityDialog dialog = new ReferenceIntegrityDialog(service, serverDefinition,
-                    report, locate, openTargets, openActions, inbound);
+                    report, locate, openTargets, openActions, inbound, bundleScope, servers);
             holder.set(dialog);
             dialog.show();
         });

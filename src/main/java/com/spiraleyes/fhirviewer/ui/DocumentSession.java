@@ -353,6 +353,14 @@ final class DocumentSession implements DocumentPort, ReferenceOpenActions.Docume
         return views.tree().selectPath(path);
     }
 
+    @Override
+    public boolean showWholeBundle() {
+        if (!showingEntry()) {
+            return false;
+        }
+        return displayBundleEntry(null);
+    }
+
     /**
      * Shows the whole Bundle, or one of its entries, in every view.
      *

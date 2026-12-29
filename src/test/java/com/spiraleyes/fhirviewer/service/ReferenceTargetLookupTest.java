@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -238,6 +239,43 @@ class ReferenceTargetLookupTest {
                 observationRows.get("Observation.basedOn[0]"));
         assertEquals(OpenKind.LOADED_BUNDLE_ENTRY, byTypeId.kind());
         assertEquals("Patient/p1", byTypeId.bundleEntry().displayName());
+    }
+
+    @Test
+    void externalReferencesOpenWhenAConfiguredServerMatches() {
+        LoadedResource loaded = fhirService.openText(BUNDLE, "bundle.json");
+        Report report = fhirService.checkReferences(loaded.getResource(), null);
+        Entry external = byPath(report).get("Bundle.entry[1].resource.encounter");
+        assertEquals(Status.EXTERNAL, external.status());
+
+        OpenTarget unmatched = fhirService.openTarget(loaded.getResource(), external,
+                List.of("http://example.org/fhir"));
+        assertEquals(OpenKind.UNAVAILABLE, unmatched.kind(),
+                "an external target with no matching configured server cannot open");
+        assertTrue(unmatched.reason().contains("another server"), unmatched.reason());
+
+        OpenTarget matched = fhirService.openTarget(loaded.getResource(), external,
+                List.of("http://example.org/fhir", "http://other.example.org/fhir"));
+        assertEquals(OpenKind.ON_SERVER, matched.kind(),
+                "an external target on a configured server can be read from that server");
+        assertEquals("Encounter", matched.targetType());
+        assertEquals("e1", matched.targetId());
+        assertEquals("http://other.example.org/fhir", matched.serverBaseUrl(),
+                "the open target names the configured server that matched the reference");
+        assertNull(matched.reason());
+
+        ReferenceTargetLookup.ExternalTarget versioned = fhirService.matchExternal(
+                "http://other.example.org/fhir/Encounter/e1/_history/2",
+                List.of("http://other.example.org/fhir"));
+        assertNotNull(versioned);
+        assertEquals("Encounter", versioned.targetType());
+        assertEquals("e1", versioned.targetId(), "the history suffix is not part of the id");
+        assertNull(fhirService.matchExternal("http://other.example.org/fhir/Encounter",
+                List.of("http://other.example.org/fhir")),
+                "a target without a resource id cannot be read");
+        assertNull(fhirService.matchExternal("http://other.example.org/fhir/Encounter/e1/extra",
+                List.of("http://other.example.org/fhir")));
+        assertNull(fhirService.matchExternal(null, List.of("http://other.example.org/fhir")));
     }
 
     @Test

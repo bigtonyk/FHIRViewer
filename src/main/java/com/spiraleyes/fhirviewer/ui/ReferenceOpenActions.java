@@ -38,6 +38,15 @@ final class ReferenceOpenActions {
         /** Selects a tree element by its path; {@code false} when the path is not there. */
         boolean selectPath(String path);
 
+        /**
+         * Shows the whole loaded Bundle when one of its entries is displayed.
+         *
+         * @return {@code true} when the whole Bundle is now shown
+         */
+        default boolean showWholeBundle() {
+            return false;
+        }
+
         /** Shows a resource and records where it came from. */
         void show(LoadedResource resource, ServerOrigin origin);
     }
@@ -125,6 +134,19 @@ final class ReferenceOpenActions {
     }
 
     /**
+     * True when a server target may replace the open resource. Same question as
+     * {@link #allowServerOpen(Entry, FhirServerConfiguration)}, with the type and id taken
+     * from the open target so an external reference is named as well.
+     */
+    boolean allowServerOpen(OpenTarget target, FhirServerConfiguration server) {
+        if (server == null || target == null) {
+            return false;
+        }
+        return document.confirmDiscard("opening " + target.targetType() + "/" + target.targetId()
+                + " from " + server.name());
+    }
+
+    /**
      * Opens a target that exists in the loaded data: a Bundle entry or a contained
      * resource node. Call on the JavaFX thread.
      */
@@ -161,27 +183,46 @@ final class ReferenceOpenActions {
      * element in it. Call on the JavaFX thread.
      */
     Result openInbound(Inbound inbound) {
-        if (inbound == null || inbound.sourceEntry() == null) {
+        if (inbound == null) {
+            return Result.cancelled();
+        }
+        return openReference(inbound.sourceEntry(), inbound.sourceName(), inbound.path());
+    }
+
+    /**
+     * Opens a Bundle entry that holds a reference and selects the reference element in
+     * it, for example a row of the Bundle reference check. Call on the JavaFX thread.
+     */
+    Result openReference(BundleEntryInfo sourceEntry, String sourceName, String path) {
+        if (sourceEntry == null) {
             return Result.cancelled();
         }
         ReferenceTrail.Place from = document.place();
-        if (!document.displayBundleEntry(inbound.sourceEntry())) {
+        if (!document.displayBundleEntry(sourceEntry)) {
             return Result.cancelled();
         }
-        boolean selected = document.selectPath(inbound.path());
+        boolean selected = document.selectPath(path);
         if (trail != null) {
             trail.followed(from, document.place());
         }
         String message = selected
-                ? "Opened " + inbound.sourceName() + " and selected " + inbound.path() + "."
-                : "Opened " + inbound.sourceName() + ".";
+                ? "Opened " + sourceName + " and selected " + path + "."
+                : "Opened " + sourceName + ".";
         status.accept(message);
         return Result.opened(message);
     }
 
     private Result openContained(Entry entry, OpenTarget target) {
         String path = fhirService.containedTreePath(root, entry);
-        if (path == null || !document.selectPath(path)) {
+        if (path == null) {
+            return Result.cancelled();
+        }
+        boolean selected = document.selectPath(path);
+        // A whole-Bundle row can point into the Bundle tree while one entry is shown.
+        if (!selected && "Bundle".equals(root.fhirType()) && document.showWholeBundle()) {
+            selected = document.selectPath(path);
+        }
+        if (!selected) {
             return Result.cancelled();
         }
         String message = "Opened contained resource #" + target.containedId()

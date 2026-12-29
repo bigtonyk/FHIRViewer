@@ -44,6 +44,7 @@ public class FhirService {
     private final ReferenceIntegrityChecker referenceChecker;
     private final ReferenceTargetLookup referenceTargetLookup;
     private final ReferenceInboundFinder referenceInboundFinder;
+    private final ReferenceBundleIssueFinder referenceBundleIssueFinder;
 
     /** Creates a service for the default (R4) FHIR version. */
     public FhirService() {
@@ -65,6 +66,7 @@ public class FhirService {
         this.referenceChecker = new ReferenceIntegrityChecker(modelAdapter);
         this.referenceTargetLookup = new ReferenceTargetLookup(modelAdapter);
         this.referenceInboundFinder = new ReferenceInboundFinder(modelAdapter);
+        this.referenceBundleIssueFinder = new ReferenceBundleIssueFinder(referenceChecker);
     }
 
     /** Opens a resource file from disk. */
@@ -225,6 +227,13 @@ public class FhirService {
         return referenceChecker.checkInContext(context, resource, serverBaseUrl);
     }
 
+    /** Missing and external references in every entry of the loaded Bundle. */
+    public List<ReferenceBundleIssueFinder.Issue> bundleReferenceIssues(IBaseResource bundle,
+            String serverBaseUrl) {
+        return referenceBundleIssueFinder.find(bundle,
+                referenceTargetLookup.flattenEntries(bundle), serverBaseUrl);
+    }
+
     /** Returns the entries of a Bundle, or an empty list for other resources. */
     public List<BundleEntryInfo> bundleEntries(IBaseResource resource) {
         return modelAdapter.entriesOf(resource);
@@ -237,6 +246,15 @@ public class FhirService {
     }
 
     /**
+     * Decides what a reference row can open in the loaded data, with external references
+     * resolved against the configured server base URLs.
+     */
+    public ReferenceTargetLookup.OpenTarget openTarget(IBaseResource root,
+            ReferenceIntegrityChecker.Entry entry, List<String> serverBaseUrls) {
+        return referenceTargetLookup.openTarget(root, root, entry, serverBaseUrls);
+    }
+
+    /**
      * Decides what a reference row can open when the rows belong to a resource displayed
      * from inside the loaded data, for example one Bundle entry. Targets are looked up in
      * {@code root}; paths are walked from {@code displayed}.
@@ -244,6 +262,23 @@ public class FhirService {
     public ReferenceTargetLookup.OpenTarget openTarget(IBaseResource root,
             IBaseResource displayed, ReferenceIntegrityChecker.Entry entry) {
         return referenceTargetLookup.openTarget(root, displayed, entry);
+    }
+
+    /**
+     * Decides what a reference row can open when the rows belong to a resource displayed
+     * from inside the loaded data, with external references resolved against the
+     * configured server base URLs.
+     */
+    public ReferenceTargetLookup.OpenTarget openTarget(IBaseResource root,
+            IBaseResource displayed, ReferenceIntegrityChecker.Entry entry,
+            List<String> serverBaseUrls) {
+        return referenceTargetLookup.openTarget(root, displayed, entry, serverBaseUrls);
+    }
+
+    /** Matches an external reference target against the configured server base URLs. */
+    public ReferenceTargetLookup.ExternalTarget matchExternal(String target,
+            List<String> serverBaseUrls) {
+        return referenceTargetLookup.matchExternal(target, serverBaseUrls);
     }
 
     /** The tree path of the contained resource a reference row points to, or null. */

@@ -44,6 +44,8 @@ final class MainMenuFactory {
 
         void checkReferences();
 
+        void checkBundleReferences();
+
         void showUserGuide();
 
         void showSmartGuide();
@@ -261,6 +263,9 @@ final class MainMenuFactory {
         MenuItem checkReferences = new MenuItem("Check References...");
         checkReferences.setOnAction(event -> window.checkReferences());
 
+        MenuItem checkBundleReferences = new MenuItem("Check Bundle References...");
+        checkBundleReferences.setOnAction(event -> window.checkBundleReferences());
+
         // Read-only: compares the resource in the window with another local file or
         // with its copy on a configured server, field by field.
         MenuItem compare = new MenuItem("Compare...");
@@ -316,7 +321,7 @@ final class MainMenuFactory {
         // displayed resource, which is what the File menu is for. What remains here is
         // the server administration, plus the actions on a resource already read from
         // one.
-        return new Menu("Tools", null, validate, workbench, batchValidation, checkReferences, compare, new SeparatorMenuItem(), searchServer,
+        return new Menu("Tools", null, validate, workbench, batchValidation, checkReferences, checkBundleReferences, compare, new SeparatorMenuItem(), searchServer,
                 items.refreshFromServer(), items.history(), items.patchOnServer(),
                 items.deleteFromServer(), new SeparatorMenuItem(), manageServers, managePlugins,
                 new SeparatorMenuItem(), serverStatus, runOperation,
