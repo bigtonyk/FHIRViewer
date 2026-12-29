@@ -224,6 +224,67 @@ public class StandardFhirRestPluginTest {
     }
 
     @Test
+    @DisplayName("The configured server timeout applies to searches and reads")
+    void serverTimeoutAppliesToSearchAndRead() throws Exception {
+        java.util.concurrent.ExecutorService pool =
+                java.util.concurrent.Executors.newCachedThreadPool();
+        HttpServer slow = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        slow.setExecutor(pool);
+        slow.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            try {
+                if (path.endsWith("/metadata")) {
+                    writeJson(exchange, CAPABILITY_JSON);
+                    return;
+                }
+                Thread.sleep(5_000);
+                writeJson(exchange, path.endsWith("/Patient/example-1")
+                        ? PATIENT_JSON : SEARCH_LAST_JSON);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (IOException ignored) {
+                // The client closed the connection after its timeout.
+            }
+        });
+        slow.start();
+        try {
+            String slowUrl = "http://127.0.0.1:" + slow.getAddress().getPort() + "/fhir";
+            ServerDefinition definition = ServerDefinition.named("Slow", slowUrl)
+                    .timeoutMillis(300).build();
+            ServerSession slowSession =
+                    new ServerSession(definition, AnonymousServerAuthentication.INSTANCE);
+            // Warm the metadata check, which is quick. Search and read must still time out.
+            assertEquals("4.0.1", plugin.capabilities(slowSession).fhirVersion());
+
+            long started = System.nanoTime();
+            assertThrows(ServerOperationException.class,
+                    () -> plugin.search(slowSession, new SearchRequest("Patient", List.of(), 20)));
+            long searchMs = (System.nanoTime() - started) / 1_000_000;
+            assertTrue(searchMs < 2_500,
+                    "the server timeout must stop a slow search; took " + searchMs + " ms");
+
+            started = System.nanoTime();
+            assertThrows(ServerOperationException.class,
+                    () -> plugin.read(slowSession, "Patient", "example-1"));
+            long readMs = (System.nanoTime() - started) / 1_000_000;
+            assertTrue(readMs < 2_500,
+                    "the server timeout must stop a slow read; took " + readMs + " ms");
+        } finally {
+            slow.stop(0);
+            pool.shutdownNow();
+        }
+    }
+
+    private static void writeJson(HttpExchange exchange, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/fhir+json");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (java.io.OutputStream out = exchange.getResponseBody()) {
+            out.write(bytes);
+        }
+    }
+
+    @Test
     @DisplayName("A missing resource surfaces as NOT_FOUND and a dead server as UNREACHABLE")
     void mapsErrors() {
         ServerOperationException missing = org.junit.jupiter.api.Assertions.assertThrows(

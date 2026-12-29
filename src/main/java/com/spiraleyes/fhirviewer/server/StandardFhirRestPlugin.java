@@ -26,7 +26,10 @@ import com.spiraleyes.fhirviewer.server.rest.RestResponse;
 import com.spiraleyes.fhirviewer.server.rest.RestUrls;
 
 import ca.uhn.fhir.context.FhirContext;
+import ca.uhn.fhir.rest.api.RequestTypeEnum;
+import ca.uhn.fhir.rest.client.api.Header;
 import ca.uhn.fhir.rest.client.api.IGenericClient;
+import ca.uhn.fhir.rest.client.api.IHttpClient;
 import ca.uhn.fhir.rest.client.api.ServerValidationModeEnum;
 import ca.uhn.fhir.rest.client.apache.ApacheRestfulClientFactory;
 import ca.uhn.fhir.rest.client.exceptions.FhirClientConnectionException;
@@ -314,6 +317,9 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
      */
     private final ConcurrentMap<Integer, ApacheRestfulClientFactory> factories = new ConcurrentHashMap<>();
 
+    /** The timeout for each known server base URL, so HAPI's request factory can pick it. */
+    private final ConcurrentMap<String, Integer> timeoutsByBaseUrl = new ConcurrentHashMap<>();
+
     /** Parses a refused response's {@code OperationOutcome} for its diagnostics. */
     private final RestOutcomeParser outcomeParser;
 
@@ -327,8 +333,9 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
         this.context = Objects.requireNonNull(context, "context");
         this.outcomeParser = new RestOutcomeParser(context);
         // HAPI builds the actual request client from the context's factory, not from the
-        // one passed to newGenericClient, so the redirect guard must sit on the context.
-        this.context.setRestfulClientFactory(noRedirectFactory(context));
+        // one passed to newGenericClient. Route each request URL to the server's factory
+        // so both the redirect guard and its timeout apply to real requests.
+        this.context.setRestfulClientFactory(new RoutingClientFactory(context));
     }
 
     /** HAPI client factory that never follows a redirect carrying session credentials. */
@@ -339,6 +346,26 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
                 return super.getHttpClientBuilder().disableRedirectHandling();
             }
         };
+    }
+
+    /** Sends HAPI's real requests through the factory for the matching server timeout. */
+    private final class RoutingClientFactory extends ApacheRestfulClientFactory {
+        RoutingClientFactory(FhirContext context) {
+            super(context);
+        }
+
+        @Override
+        public synchronized IHttpClient getHttpClient(StringBuilder url,
+                Map<String, List<String>> params, String accept, RequestTypeEnum type,
+                List<Header> headers) {
+            return factoryForUrl(url == null ? "" : url.toString())
+                    .getHttpClient(url, params, accept, type, headers);
+        }
+
+        @Override
+        protected HttpClientBuilder getHttpClientBuilder() {
+            return super.getHttpClientBuilder().disableRedirectHandling();
+        }
     }
 
     @Override
@@ -978,6 +1005,7 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
      */
     protected IGenericClient newClient(ServerSession session) {
         FhirServerConfiguration server = session.server();
+        rememberTimeout(server);
         IGenericClient client = factoryFor(server).newGenericClient(server.baseUrl());
         client.setEncoding(ca.uhn.fhir.rest.api.EncodingEnum.JSON);
         for (Map.Entry<String, String> header : server.extraHeaders().entrySet()) {
@@ -1006,7 +1034,10 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
      * that server shares one deadline and one validation cache.</p>
      */
     private ApacheRestfulClientFactory factoryFor(FhirServerConfiguration server) {
-        int timeout = effectiveTimeoutMillis(server);
+        return factoryForTimeout(effectiveTimeoutMillis(server));
+    }
+
+    private ApacheRestfulClientFactory factoryForTimeout(int timeout) {
         return factories.computeIfAbsent(timeout, millis -> {
             ApacheRestfulClientFactory factory = noRedirectFactory(context);
             factory.setSocketTimeout(millis);
@@ -1018,6 +1049,40 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
             factory.setServerValidationMode(ServerValidationModeEnum.ONCE);
             return factory;
         });
+    }
+
+    private void rememberTimeout(FhirServerConfiguration server) {
+        if (server == null || server.baseUrl() == null) {
+            return;
+        }
+        String base = baseKey(server.baseUrl());
+        if (!base.isEmpty()) {
+            timeoutsByBaseUrl.put(base, effectiveTimeoutMillis(server));
+        }
+    }
+
+    /** Picks the factory whose server base URL is the longest prefix of the request URL. */
+    private ApacheRestfulClientFactory factoryForUrl(String url) {
+        String best = "";
+        Integer timeout = null;
+        for (Map.Entry<String, Integer> entry : timeoutsByBaseUrl.entrySet()) {
+            String base = entry.getKey();
+            if (base.length() >= best.length()
+                    && (url.equals(base) || url.startsWith(base + "/"))) {
+                best = base;
+                timeout = entry.getValue();
+            }
+        }
+        int millis = timeout == null ? JdkHttpRestClient.DEFAULT_TIMEOUT_MILLIS : timeout;
+        return factoryForTimeout(millis);
+    }
+
+    private static String baseKey(String url) {
+        String trimmed = url.trim();
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        return trimmed;
     }
 
     /**
