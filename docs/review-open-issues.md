@@ -120,6 +120,19 @@ Done on 2026-12-25:
 - [x] CI already runs the full suite on Windows and on Ubuntu under Xvfb (`ci.yml`), so
   the UI tests do not silently skip on the Linux leg.
 
+## Recent hardening follow-up
+
+Fixed in commits `5c8a1b2`, `255a73b` and `6f2560f` on `develop`.
+
+- [x] HAPI client redirects carrying credentials: fixed. HAPI builds real requests from the shared `FhirContext` client factory, so that factory and the per-server validation factory both disable redirect handling. Tests: `StandardFhirRestPluginTest`.
+- [x] Cross-origin redirect headers: fixed. `JdkHttpRestClient` keeps only safe headers across an origin change and drops all others, including unknown secret headers. Tests: `JdkHttpRestClientAuthTest`.
+- [x] `SecretBox` without associated data: fixed. New values use `v2$` and bind the ciphertext to the entry key with AES-GCM AAD; legacy `v1$` values still decrypt. Tests: `PluginSettingsStoreTest`, `ServerDefinitionPersistenceTest`.
+- [x] Credential URL-edit conflict: fixed. Renaming a server with the same URL keeps its password. Saving a changed URL under the same server id moves the entry and re-encrypts the secret, while a bare lookup still refuses a changed URL. Tests: `ServerCredentialSaverTest`, `PluginSettingsStoreTest`.
+- [x] Workspace captures and file permissions: fixed. Workspace captures drop secret-like headers and the REST workbench user name. Workspace archives are owner-only and the recovery directory is owner-only on POSIX. Tests: `ConnectionsWorkspaceStateProviderTest`, `RestWorkbenchWorkspaceStateProviderTest`, `WorkspaceArchiveRoundTripTest`, `WorkspaceRecoveryServiceTest`, `SingleInstanceTest`.
+- [x] Server dialog task guards and typed reads: fixed. Dialog work uses a task token that cancels late results, clears stale rows and validates the returned resource type and id. Tests: `ServerUiSmokeTest`.
+- [ ] Manual check still needed: verify owner-only permissions for workspace archives, recovery files and the recovery directory on Linux or macOS. The POSIX permission tests skip on Windows.
+- [ ] Manual check still needed: check a live server redirect with credentials and confirm the client refuses it without sending the credential to the new location.
+
 ## Low / cleanup
 
 - [x] `DataTypeFormatter` repeated `adapter.propertiesOf` walks: fixed. A per-call
@@ -146,8 +159,8 @@ Done on 2026-12-25:
 ## Verification
 
 - `test-compile` passes.
-- Full test suite passes: `./mvnw test` ran 1,384 tests with 0 failures, 0 errors,
-  0 skipped, and `BUILD SUCCESS`.
+- Full test suite passes: `./mvnw test` ran 1,564 tests on 2026-12-29 with 0 failures, 0 errors, 2 skipped (POSIX permission tests on Windows), and `BUILD SUCCESS`.
+- Earlier baseline run: 1,384 tests with 0 failures, 0 errors, 0 skipped, and `BUILD SUCCESS`.
 - Targeted tests pass for workspace recovery, workspace wiring, ZIP round trip,
   FHIRPath, resource tree, server history, scripting, single-instance forwarding queue,
   HTTP and package limits, plugin jar scanning, and SMART URLs.
