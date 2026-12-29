@@ -208,20 +208,17 @@ public final class PluginSettingsStore {
         if (stored == null || stored.isBlank()) {
             return locked.withCredentials(locked.userName(), null);
         }
-        String binding = bindingOf(locked.key(), locked.baseUrl());
         return locked.withCredentials(locked.userName(),
-                secretBox.decrypt(passphrase, stored, binding));
+                secretBox.decrypt(passphrase, stored, bindingOf(locked.key())));
     }
 
     /**
-     * The value a stored password is bound to: the entry key and its normalised URL.
+     * The value a stored password is bound to: the entry key it is filed under.
      *
-     * <p>Copying a ciphertext to another entry, or changing the URL beside it, makes the
-     * value fail to decrypt instead of silently applying to a server it was not saved for.</p>
+     * <p>Copying a ciphertext to another entry makes it fail to decrypt there.</p>
      */
-    private static String bindingOf(String key, String baseUrl) {
-        return (key == null ? "" : key) + "\n"
-                + (baseUrl == null || baseUrl.isBlank() ? "" : normalizeUrl(baseUrl));
+    private static String bindingOf(String key) {
+        return key == null ? "" : key;
     }
 
     /**
@@ -277,8 +274,7 @@ public final class PluginSettingsStore {
         if (stored == null || stored.isBlank()) {
             return locked.withCredentials(locked.userName(), null);
         }
-        String password = secretBox.decrypt(passphrase, stored,
-                bindingOf(locked.key(), locked.baseUrl()));
+        String password = secretBox.decrypt(passphrase, stored, bindingOf(locked.key()));
         return locked.withCredentials(locked.userName(), password);
     }
 
@@ -297,8 +293,7 @@ public final class PluginSettingsStore {
         String password = settings.password();
         String encrypted = password == null || password.isEmpty()
                 ? null
-                : secretBox.encrypt(passphrase, password,
-                        bindingOf(settings.key(), settings.baseUrl()));
+                : secretBox.encrypt(passphrase, password, bindingOf(settings.key()));
         all.put(settings.key(), new PluginSettings(
                 settings.pluginId(),
                 settings.baseUrl(),

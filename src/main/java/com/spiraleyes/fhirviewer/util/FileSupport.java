@@ -7,9 +7,7 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.util.Set;
 
 /**
  * Small helpers for reading and writing resource files.
@@ -95,11 +93,7 @@ public final class FileSupport {
 
     private static void restrictToOwner(Path path, String permissions) {
         try {
-            if (!Files.getFileStore(path).supportsFileAttributeView("posix")) {
-                return;
-            }
-            Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString(permissions);
-            Files.setPosixFilePermissions(path, ownerOnly);
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(permissions));
         } catch (IOException | RuntimeException ignored) {
             // Best effort: a file system without POSIX permissions keeps its defaults.
         }

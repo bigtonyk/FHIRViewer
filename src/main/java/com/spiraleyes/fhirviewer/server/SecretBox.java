@@ -64,33 +64,6 @@ public final class SecretBox {
 
     private final SecureRandom random = new SecureRandom();
 
-    /**
-     * Encrypts a secret under the given passphrase, returning the stored line.
-     *
-     * <p>For callers that only have a {@code String} — a text field's contents, say. The
-     * array it converts to is wiped before this returns. Prefer
-     * {@link #encrypt(char[], String)} when the passphrase already lives in an array.
-     */
-    public String encrypt(String passphrase, String secret) throws SecretBoxException {
-        char[] chars = passphrase == null ? null : passphrase.toCharArray();
-        try {
-            return encrypt(chars, secret);
-        } finally {
-            if (chars != null) Arrays.fill(chars, '\0');
-        }
-    }
-
-    /**
-     * Encrypts a secret under a passphrase held as a wipeable array, returning the stored line.
-     *
-     * <p>The array is read and not modified, so the caller can wipe it when the operation
-     * that needed it is done. {@link PBEKeySpec} keeps its own copy, which is cleared in a
-     * {@code finally} once the key is derived.
-     */
-    public String encrypt(char[] passphrase, String secret) throws SecretBoxException {
-        return encrypt(passphrase, secret, "");
-    }
-
     /** Encrypts a secret bound to a context, such as the entry key it is stored under. */
     public String encrypt(String passphrase, String secret, String context)
             throws SecretBoxException {
@@ -131,33 +104,11 @@ public final class SecretBox {
     }
 
     /**
-     * Decrypts a stored line produced by {@link #encrypt}, for callers that hold the
-     * passphrase as a {@code String}. The array it converts to is wiped before this returns.
+     * Decrypts a stored value bound to a context, rejecting a value from another entry.
      *
      * @throws SecretBoxException when the passphrase is wrong or the value is not a
      *                            well-formed, unmodified value this class produced
      */
-    public String decrypt(String passphrase, String stored) throws SecretBoxException {
-        char[] chars = passphrase == null ? null : passphrase.toCharArray();
-        try {
-            return decrypt(chars, stored);
-        } finally {
-            if (chars != null) Arrays.fill(chars, '\0');
-        }
-    }
-
-    /**
-     * Decrypts a stored line produced by {@link #encrypt}, reading the passphrase from an
-     * array the caller owns and can wipe.
-     *
-     * @throws SecretBoxException when the passphrase is wrong or the value is not a
-     *                            well-formed, unmodified value this class produced
-     */
-    public String decrypt(char[] passphrase, String stored) throws SecretBoxException {
-        return decrypt(passphrase, stored, "");
-    }
-
-    /** Decrypts a stored value bound to a context, rejecting a value from another entry. */
     public String decrypt(String passphrase, String stored, String context)
             throws SecretBoxException {
         char[] chars = passphrase == null ? null : passphrase.toCharArray();
