@@ -317,6 +317,32 @@ class ReferenceOpenActionsTest {
     }
 
     @Test
+    @DisplayName("A server response with the wrong type or id is refused")
+    void mismatchedServerResourceIsRefused() {
+        IBaseResource wrongType = fhirService.openText(
+                "{ \"resourceType\": \"Patient\", \"id\": \"p9\" }", "patient.json")
+                .getResource();
+        OpenTarget target = serverTarget();
+        ReferenceOpenActions wrongTypeActions = actions(null, (srv, type, id) -> wrongType);
+
+        ReferenceOpenActions.ServerRead read =
+                wrongTypeActions.readServerTarget(server, target);
+        assertNull(read.resource());
+        assertFalse(read.notFound());
+        assertTrue(read.failure().contains("Patient/p9"), read.failure());
+        assertTrue(read.failure().contains("instead of Practitioner/found"), read.failure());
+
+        IBaseResource wrongId = fhirService.openText(
+                "{ \"resourceType\": \"Practitioner\", \"id\": \"other\" }",
+                "practitioner.json").getResource();
+        ReferenceOpenActions wrongIdActions = actions(null, (srv, type, id) -> wrongId);
+        ReferenceOpenActions.ServerRead idRead =
+                wrongIdActions.readServerTarget(server, target);
+        assertNull(idRead.resource());
+        assertTrue(idRead.failure().contains("Practitioner/other"), idRead.failure());
+    }
+
+    @Test
     @DisplayName("A missing server target is reported as not found, not as an error")
     void serverNotFoundIsItsOwnOutcome() {
         ReferenceOpenActions actions = actions(null, (srv, type, id) -> {

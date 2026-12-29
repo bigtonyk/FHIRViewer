@@ -145,7 +145,9 @@ public final class PluginSettingsStore {
         }
         Map<String, PluginSettings> all = readAll();
         PluginSettings keyed = all.get(credentialKeyOf(server));
-        if (keyed != null) {
+        // The key survives a URL edit, so the URL must still match before a saved
+        // password is sent to the server now at that address.
+        if (describesSameServer(keyed, server)) {
             return keyed;
         }
         // Nothing under the server's own key: accept a plugin-keyed entry only when its

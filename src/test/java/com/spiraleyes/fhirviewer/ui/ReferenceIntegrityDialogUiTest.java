@@ -1351,6 +1351,130 @@ class ReferenceIntegrityDialogUiTest {
         }
     }
 
+    @Test
+    @DisplayName("Switching scope while a server check runs writes results to the right scope")
+    void switchingScopeDuringServerCheckKeepsBothScopesIntact() throws Exception {
+        LoadedResource loaded = fhirService.openText(SCOPE_BUNDLE, "bundle.json");
+        ReferenceIntegrityChecker.Report entryReport = new ReferenceIntegrityChecker.Report(List.of(
+                new Entry("Patient.generalPractitioner[0]", "Practitioner/missing",
+                        Status.MISSING, "Not in the loaded data.", "Practitioner", "missing")));
+        ReferenceIntegrityChecker.Report bundleReport = new ReferenceIntegrityChecker.Report(List.of(
+                new Entry("Bundle.entry[0].resource.generalPractitioner[0]",
+                        "Practitioner/found", Status.MISSING, "Not in the loaded data.",
+                        "Practitioner", "found")));
+        FakeDocument document = new FakeDocument();
+        ReferenceOpenActions entryActions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document,
+                (srv, type, id) -> { throw new AssertionError("no open read expected"); },
+                null, message -> { });
+        ReferenceOpenActions bundleActions = new ReferenceOpenActions(fhirService,
+                loaded.getResource(), document,
+                (srv, type, id) -> { throw new AssertionError("no open read expected"); },
+                null, message -> { });
+        ReferenceIntegrityDialog.BundleScope bundleScope = new ReferenceIntegrityDialog.BundleScope(
+                bundleReport, path -> { }, entry -> null, bundleActions);
+        holdPath = "/Practitioner/missing";
+        holdGate = new CountDownLatch(1);
+        ReferenceIntegrityDialog dialog = showDialog(entryReport, definition, path -> { },
+                entry -> null, entryActions, List.of(), bundleScope, List.of(definition));
+        try {
+            awaitFx(() -> dialog.statusLabel().getText().startsWith("Checking 1 reference"));
+            runOnFxThread(() -> {
+                dialog.scopeToggle().fire();
+                assertTrue(dialog.scopeToggle().isSelected());
+                assertEquals("Bundle.entry[0].resource.generalPractitioner[0]",
+                        dialog.table().getItems().get(0).path());
+            });
+            holdGate.countDown();
+            awaitFx(() -> dialog.statusLabel().getText().startsWith("Checked 1 reference"));
+            runOnFxThread(() -> {
+                Entry bundleRow = dialog.table().getItems().get(0);
+                assertEquals("Bundle.entry[0].resource.generalPractitioner[0]", bundleRow.path(),
+                        "the check result must not overwrite the other scope's row");
+                assertEquals(Status.MISSING, bundleRow.status());
+                assertFalse(bundleRow.detail().contains("Practitioner/missing"),
+                        "the Bundle row must not get the other scope's detail: "
+                                + bundleRow.detail());
+
+                dialog.scopeToggle().fire();
+                assertFalse(dialog.scopeToggle().isSelected());
+                Entry entryRow = dialog.table().getItems().get(0);
+                assertEquals("Patient.generalPractitioner[0]", entryRow.path());
+                assertEquals(Status.MISSING, entryRow.status());
+                assertTrue(entryRow.detail().contains(
+                                "Neither the loaded data nor the server has Practitioner/missing."),
+                        "the check result belongs to the scope it was started in: "
+                                + entryRow.detail());
+            });
+        } finally {
+            holdGate.countDown();
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
+    @DisplayName("A fresh Find on server drops earlier server rows and keeps loaded rows")
+    void freshInboundSearchReplacesEarlierServerRows() throws Exception {
+        LoadedResource loaded = fhirService.openText(SCOPE_BUNDLE, "bundle.json");
+        IBaseResource patient = fhirService.findBundleEntry(loaded.getResource(), "Patient", "p1",
+                null).resource();
+        List<Inbound> loadedInbound = fhirService.inboundReferences(loaded.getResource(),
+                patient, null);
+        assertEquals(1, loadedInbound.size(), "the loaded Bundle has one reference to p1");
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(List.of());
+        AtomicInteger calls = new AtomicInteger();
+        AtomicInteger resets = new AtomicInteger();
+        IBaseResource observation = fhirService.openText("""
+                { "resourceType": "Observation", "id": "o2", "status": "final",
+                  "code": { "text": "Weight" },
+                  "subject": { "reference": "Patient/p1" } }
+                """, "observation.json").getResource();
+        ReferenceIntegrityDialog.InboundSearch search =
+                new ReferenceIntegrityDialog.InboundSearch() {
+                    @Override
+                    public void reset() {
+                        resets.incrementAndGet();
+                    }
+
+                    @Override
+                    public ReferenceIntegrityDialog.InboundResult search() {
+                        if (calls.incrementAndGet() == 1) {
+                            return new ReferenceIntegrityDialog.InboundResult(List.of(
+                                    new Inbound(observation, null, "Observation/o2",
+                                            "Observation.subject", "Patient/p1"),
+                                    new Inbound(observation, null, "Encounter/e1",
+                                            "Encounter.subject", "Patient/p1")),
+                                    "Found 2 references to Patient/p1 on Canned.");
+                        }
+                        return new ReferenceIntegrityDialog.InboundResult(List.of(
+                                new Inbound(observation, null, "Observation/o3",
+                                        "Observation.subject", "Patient/p1")),
+                                "Found 1 reference to Patient/p1 on Canned.");
+                    }
+                };
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { },
+                entry -> null, null, loadedInbound, null, List.of(definition), search);
+        try {
+            runOnFxThread(() -> dialog.findInboundButton().fire());
+            awaitFx(() -> dialog.inboundTable().getItems().size() == 3);
+            runOnFxThread(() -> assertEquals(
+                    List.of("Observation/o1", "Observation/o2", "Encounter/e1"),
+                    dialog.inboundTable().getItems().stream().map(Inbound::sourceName).toList()));
+
+            runOnFxThread(() -> dialog.findInboundButton().fire());
+            awaitFx(() -> dialog.inboundNote().getText().startsWith("Found 1 reference"));
+            runOnFxThread(() -> {
+                assertEquals(2, resets.get(), "a fresh click starts from the beginning");
+                assertEquals(List.of("Observation/o1", "Observation/o3"),
+                        dialog.inboundTable().getItems().stream()
+                                .map(Inbound::sourceName).toList(),
+                        "rows from the earlier server search are replaced; loaded rows stay");
+            });
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
     private static Entry serverEntry() {
         return new Entry("Patient.generalPractitioner[0]", "Practitioner/found",
                 Status.FOUND_ON_SERVER, "The server has Practitioner/found.",

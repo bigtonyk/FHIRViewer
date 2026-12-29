@@ -417,6 +417,14 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         }
         if (fresh) {
             inboundSearch.reset();
+            // Rows found on the server by an earlier search no longer apply; rows from
+            // the loaded data stay.
+            inboundEntries.removeIf(row -> row.sourceEntry() == null);
+            inboundTable.getItems().setAll(inboundEntries);
+            if (inboundEntries.isEmpty()) {
+                inboundTable.setPlaceholder(new Label(
+                        "No other resource in the loaded data points to this resource."));
+            }
         }
         findInboundButton.setDisable(true);
         moreInboundButton.setDisable(true);
@@ -723,7 +731,8 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     /** Reads a server target off the JavaFX thread, then shows it or explains the failure. */
     private void openOnServer(Entry entry, OpenTarget target) {
         String rowKey = target.targetType() + "/" + target.targetId();
-        int index = entries.indexOf(entry);
+        final List<Entry> targetEntries = entries;
+        int index = targetEntries.indexOf(entry);
         openTask = openActions.openServerTarget(target, openFallback(entry), servers,
                 new ReferenceOpenActions.ServerOpenListener() {
                     @Override
@@ -755,11 +764,13 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                         }
                         String detail = "Neither the loaded data nor the server has "
                                 + missingKey + ".";
-                        if (index >= 0 && index < entries.size()) {
-                            entries.set(index, entries.get(index)
+                        if (index >= 0 && index < targetEntries.size()) {
+                            targetEntries.set(index, targetEntries.get(index)
                                     .withStatus(Status.MISSING, detail));
-                            refreshTable();
-                            updateSummary();
+                            if (entries == targetEntries) {
+                                refreshTable();
+                                updateSummary();
+                            }
                         }
                         statusLabel.setText("Cannot open " + missingKey
                                 + ": the server does not have it. The row is now marked missing.");
@@ -892,10 +903,13 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         if (serverService == null) {
             return;
         }
+        // The scope can be switched while the check runs, so keep the list this check
+        // belongs to instead of reading the active scope when the results come back.
+        final List<Entry> targetEntries = entries;
         List<RowCheck> checks = new ArrayList<>();
         List<String> serverNames = new ArrayList<>();
-        for (int index = 0; index < entries.size(); index++) {
-            Entry entry = entries.get(index);
+        for (int index = 0; index < targetEntries.size(); index++) {
+            Entry entry = targetEntries.get(index);
             FhirServerConfiguration rowServer = checkServerFor(entry);
             if (rowServer == null) {
                 continue;
@@ -936,15 +950,15 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                 if (outcome.server() != null && !usedNames.contains(outcome.server().name())) {
                     usedNames.add(outcome.server().name());
                 }
-                if (outcome.index() >= 0 && outcome.index() < entries.size()) {
-                    Entry current = entries.get(outcome.index());
+                if (outcome.index() >= 0 && outcome.index() < targetEntries.size()) {
+                    Entry current = targetEntries.get(outcome.index());
                     // An external row has no type or id until its URL is read, so keep the
                     // ones the check used: the row can then open from that server.
                     Entry updated = new Entry(current.path(), current.target(),
                             outcome.status(), outcome.detail(),
                             outcome.type() != null ? outcome.type() : current.targetType(),
                             outcome.id() != null ? outcome.id() : current.targetId());
-                    entries.set(outcome.index(), updated);
+                    targetEntries.set(outcome.index(), updated);
                     checkedOn.put(updated.path(), outcome.server());
                 }
             }

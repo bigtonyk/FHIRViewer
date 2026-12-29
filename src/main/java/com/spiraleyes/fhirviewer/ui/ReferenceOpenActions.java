@@ -1,6 +1,7 @@
 package com.spiraleyes.fhirviewer.ui;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 import org.hl7.fhir.instance.model.api.IBaseResource;
@@ -407,6 +408,14 @@ final class ReferenceOpenActions {
             if (resource == null) {
                 return ServerRead.failed("The server returned no resource for "
                         + target.targetType() + "/" + target.targetId() + ".");
+            }
+            String actualType = resource.fhirType();
+            String actualId = resource.getIdElement() == null ? null
+                    : resource.getIdElement().getIdPart();
+            if (!Objects.equals(target.targetType(), actualType)
+                    || !Objects.equals(target.targetId(), actualId)) {
+                return ServerRead.failed("The server returned " + actualType + "/" + actualId
+                        + " instead of " + target.targetType() + "/" + target.targetId() + ".");
             }
             return ServerRead.found(resource);
         } catch (ServerOperationException failure) {

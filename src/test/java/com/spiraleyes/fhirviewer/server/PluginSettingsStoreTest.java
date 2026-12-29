@@ -165,6 +165,30 @@ public class PluginSettingsStoreTest {
                 "a second start must not duplicate the server");
     }
 
+    @Test
+    @DisplayName("A saved password is not used after the server URL changes")
+    void passwordDoesNotFollowAChangedServerUrl() throws Exception {
+        Path file = tempSettings();
+        PluginSettingsStore store = new PluginSettingsStore(file);
+        FhirServerConfiguration original = ServerDefinition.named("Canned", URL).build();
+        String key = original.credentialKey();
+        store.save(new PluginSettings(FIRELY, URL, "alice", "s3cret", key), "pass phrase");
+
+        PluginSettings same = store.readForServer(original);
+        assertEquals("alice", same.userName());
+        assertEquals(URL, same.baseUrl());
+
+        FhirServerConfiguration moved = ServerDefinition.named("Moved",
+                "https://other.example.com/fhir").id(key).build();
+        assertEquals(key, moved.credentialKey(), "the key stays the same after a URL edit");
+        assertNull(store.readForServer(moved),
+                "a saved password must not follow the server to another URL");
+        assertNull(store.unlockForServer(moved, "pass phrase"),
+                "the password must not be decrypted for a server at another URL");
+        assertEquals("alice", store.readForServer(original).userName(),
+                "the original server keeps its settings");
+    }
+
     @TempDir
     Path tempDir;
 
