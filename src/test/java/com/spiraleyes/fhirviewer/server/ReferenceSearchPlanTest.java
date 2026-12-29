@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -54,8 +55,8 @@ class ReferenceSearchPlanTest {
     }
 
     @Test
-    @DisplayName("The most specific reference parameter is picked for each advertised type")
-    void picksMostSpecificParameterPerType() {
+    @DisplayName("Every reference parameter that can point at the target gets its own query")
+    void searchesEveryUsableParameterPerType() {
         ServerCapabilities server = typed(ordered(
                 resource("Observation", Set.of(ServerInteraction.SEARCH),
                         List.of("subject", "patient")),
@@ -67,14 +68,27 @@ class ReferenceSearchPlanTest {
 
         assertTrue(plan.canSearch());
         assertEquals(ReferenceSearchPlan.Reason.NONE, plan.reason());
-        assertEquals(0, plan.skippedTypes());
+        assertEquals(0, plan.skippedSearches());
         assertEquals(List.of(
                         new ReferenceSearchPlan.Query("Observation", "patient"),
+                        new ReferenceSearchPlan.Query("Observation", "subject")),
+                plan.queries().subList(0, 2),
+                "both advertised Observation parameters run, most specific first");
+        assertTrue(plan.queries().stream().allMatch(query ->
+                        query.resourceType().equals("Observation")
+                                || query.resourceType().equals("Condition")),
+                "a type without search is not planned: " + plan.queries());
+        assertTrue(plan.queries().contains(
                         new ReferenceSearchPlan.Query("Condition", "patient")),
-                plan.queries(),
-                "patient points only at Patient, so it wins over subject; Encounter has no search");
-        assertEquals(List.of("Observation", "Condition"), plan.partialTypes(),
-                "types with another usable reference parameter are listed as only partly searched");
+                "an empty advertised list allows every reference parameter: " + plan.queries());
+        assertTrue(plan.queries().contains(
+                        new ReferenceSearchPlan.Query("Condition", "subject")),
+                "the broad subject parameter is planned too: " + plan.queries());
+        assertTrue(plan.queries().contains(
+                        new ReferenceSearchPlan.Query("Condition", "asserter")),
+                "asserter can also point at a Patient: " + plan.queries());
+        assertEquals(plan.queries().size(), new HashSet<>(plan.queries()).size(),
+                "no query is planned twice");
     }
 
     @Test
@@ -89,9 +103,8 @@ class ReferenceSearchPlanTest {
 
         assertEquals(List.of(new ReferenceSearchPlan.Query("Observation", "subject")),
                 plan.queries(),
-                "patient is not advertised for this server, so subject is chosen");
-        assertTrue(plan.partialTypes().isEmpty(),
-                "only one usable parameter means nothing was left out for that type");
+                "patient is not advertised for this server, so only subject is planned");
+        assertEquals(0, plan.skippedSearches());
     }
 
     @Test
@@ -126,7 +139,7 @@ class ReferenceSearchPlanTest {
     }
 
     @Test
-    @DisplayName("The plan is capped, and says how many resource types were left out")
+    @DisplayName("The plan is capped, and says how many searches were left out")
     void queryCountIsCapped() {
         List<String> types = List.of("Observation", "Condition", "Encounter", "Procedure",
                 "DiagnosticReport", "DocumentReference", "AllergyIntolerance", "Immunization",
@@ -146,6 +159,9 @@ class ReferenceSearchPlanTest {
 
         assertTrue(plan.canSearch());
         assertEquals(ReferenceSearchPlan.MAX_QUERIES, plan.queries().size());
-        assertEquals(types.size() - ReferenceSearchPlan.MAX_QUERIES, plan.skippedTypes());
+        assertEquals(plan.queries().size(), new HashSet<>(plan.queries()).size());
+        assertTrue(plan.skippedSearches() > 0,
+                "more types than the cap allow means searches are left out");
+        assertEquals(ReferenceSearchPlan.Reason.NONE, plan.reason());
     }
 }

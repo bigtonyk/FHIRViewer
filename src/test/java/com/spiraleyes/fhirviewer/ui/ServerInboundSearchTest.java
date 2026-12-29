@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import com.spiraleyes.fhirviewer.model.LoadedResource;
 import com.spiraleyes.fhirviewer.server.FhirServerPluginRegistry;
 import com.spiraleyes.fhirviewer.server.FhirServerService;
+import com.spiraleyes.fhirviewer.server.ReferenceSearchPlan;
 import com.spiraleyes.fhirviewer.server.ServerDefinition;
 import com.spiraleyes.fhirviewer.server.StandardFhirRestPlugin;
 import com.spiraleyes.fhirviewer.service.FhirService;
@@ -130,14 +131,15 @@ class ServerInboundSearchTest {
         assertEquals("Patient/p1", row.target());
         assertTrue(row.sourceEntry() == null,
                 "a server row has no loaded Bundle entry, so opening it reads from the server");
-        assertEquals("Found 2 references to Patient/p1 on Canned (searched 2 resource types)."
-                        + " Only one reference parameter was searched for 1 resource type;"
-                        + " references through other reference parameters of that type were not searched.",
+        assertEquals("Found 2 references to Patient/p1 on Canned (3 searches on 2 resource types).",
                 result.message(),
-                "Observation has several usable reference parameters, and the note says so");
+                "both Observation parameters and the Encounter parameter are searched, no search is left out");
         assertTrue(requested.stream().anyMatch(path ->
                         path.startsWith("/fhir/Observation?") && path.contains("patient=Patient")),
                 "paths: " + requested);
+        assertTrue(requested.stream().anyMatch(path ->
+                        path.startsWith("/fhir/Observation?") && path.contains("subject=Patient")),
+                "every advertised reference parameter of the type is searched: " + requested);
         assertTrue(requested.stream().anyMatch(path ->
                         path.startsWith("/fhir/Encounter?") && path.contains("patient=Patient")),
                 "paths: " + requested);
@@ -199,10 +201,14 @@ class ServerInboundSearchTest {
         assertEquals(List.of("Encounter/e1"), result.rows().stream()
                 .map(Inbound::sourceName).toList());
         assertTrue(result.message().startsWith(
-                        "Found 1 reference to Patient/p1 on Canned (searched 1 resource type)."),
+                        "Found 1 reference to Patient/p1 on Canned (1 search on 1 resource type)."),
                 result.message());
-        assertTrue(result.message().contains("Could not search Observation:"),
+        assertTrue(result.message().contains("Could not search Observation by patient:"),
                 result.message());
+        assertTrue(result.message().contains("Observation by subject:"),
+                "each failed search is named: " + result.message());
+        assertTrue(!result.message().contains("planned search"),
+                "nothing was left out by the cap: " + result.message());
     }
 
     @Test
@@ -224,6 +230,46 @@ class ServerInboundSearchTest {
         List<String> secondRun = requested.subList(before, requested.size());
         assertTrue(secondRun.stream().noneMatch(path -> path.endsWith("/metadata")),
                 "the second search uses the cached capabilities: " + secondRun);
+    }
+
+    @Test
+    @DisplayName("The note says when the cap left planned searches out")
+    void skippedSearchesAreNoted() {
+        StringBuilder resources = new StringBuilder();
+        List<String> types = List.of("Observation", "Condition", "Encounter", "Procedure",
+                "DiagnosticReport", "DocumentReference", "AllergyIntolerance", "Immunization",
+                "MedicationRequest", "MedicationStatement", "CarePlan", "CareTeam", "Goal",
+                "Appointment", "ServiceRequest", "Specimen", "ImagingStudy",
+                "QuestionnaireResponse", "Consent", "DeviceRequest", "NutritionOrder",
+                "RiskAssessment", "Flag", "Composition", "AuditEvent", "Claim",
+                "ExplanationOfBenefit", "Coverage", "DetectedIssue", "VisionPrescription");
+        for (String type : types) {
+            if (resources.length() > 0) {
+                resources.append(',');
+            }
+            resources.append("{ \"type\": \"").append(type)
+                    .append("\", \"interaction\": [ { \"code\": \"search-type\" } ] }");
+        }
+        capabilitiesBody = "{ \"resourceType\": \"CapabilityStatement\", \"status\": \"active\","
+                + " \"date\": \"2024-01-01\", \"kind\": \"instance\", \"fhirVersion\": \"4.0.1\","
+                + " \"format\": [ \"json\" ], \"rest\": [ { \"mode\": \"server\","
+                + " \"resource\": [ " + resources + " ] } ] }";
+        LoadedResource loaded = fhirService.openText(
+                "{ \"resourceType\": \"Patient\", \"id\": \"p1\" }", "Patient/p1");
+        ReferenceIntegrityDialog.InboundResult result = new ServerInboundSearch(
+                fhirService, service, definition, loaded.getResource(),
+                new ServerCapabilitiesCache()).search();
+
+        long searches = requested.stream().filter(path -> !path.contains("/metadata"))
+                .count();
+        assertTrue(searches <= ReferenceSearchPlan.MAX_QUERIES,
+                "the cap holds: " + searches + " searches, paths: " + requested);
+        assertTrue(result.message().contains("planned search"),
+                "the note says that planned searches were left out: " + result.message());
+        assertTrue(result.message().contains(
+                        "because one lookup runs at most " + ReferenceSearchPlan.MAX_QUERIES
+                                + " searches."),
+                result.message());
     }
 
     @Test
