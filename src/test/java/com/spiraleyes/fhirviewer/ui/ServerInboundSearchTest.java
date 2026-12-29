@@ -1,6 +1,7 @@
 package com.spiraleyes.fhirviewer.ui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -19,7 +20,6 @@ import org.junit.jupiter.api.Test;
 import com.spiraleyes.fhirviewer.model.LoadedResource;
 import com.spiraleyes.fhirviewer.server.FhirServerPluginRegistry;
 import com.spiraleyes.fhirviewer.server.FhirServerService;
-import com.spiraleyes.fhirviewer.server.ReferenceSearchPlan;
 import com.spiraleyes.fhirviewer.server.ServerDefinition;
 import com.spiraleyes.fhirviewer.server.StandardFhirRestPlugin;
 import com.spiraleyes.fhirviewer.service.FhirService;
@@ -207,6 +207,7 @@ class ServerInboundSearchTest {
                 result.message());
         assertTrue(result.message().contains("Observation by subject:"),
                 "each failed search is named: " + result.message());
+        assertEquals(0, result.remaining(), "nothing was left out by the cap");
         assertTrue(!result.message().contains("planned search"),
                 "nothing was left out by the cap: " + result.message());
     }
@@ -233,8 +234,8 @@ class ServerInboundSearchTest {
     }
 
     @Test
-    @DisplayName("The note says when the cap left planned searches out")
-    void skippedSearchesAreNoted() {
+    @DisplayName("A capped search notes the searches left and the next call runs them")
+    void leftOutSearchesAreNotedAndRunNext() {
         StringBuilder resources = new StringBuilder();
         List<String> types = List.of("Observation", "Condition", "Encounter", "Procedure",
                 "DiagnosticReport", "DocumentReference", "AllergyIntolerance", "Immunization",
@@ -256,20 +257,50 @@ class ServerInboundSearchTest {
                 + " \"resource\": [ " + resources + " ] } ] }";
         LoadedResource loaded = fhirService.openText(
                 "{ \"resourceType\": \"Patient\", \"id\": \"p1\" }", "Patient/p1");
-        ReferenceIntegrityDialog.InboundResult result = new ServerInboundSearch(
-                fhirService, service, definition, loaded.getResource(),
-                new ServerCapabilitiesCache()).search();
+        ServerInboundSearch search = new ServerInboundSearch(fhirService, service, definition,
+                loaded.getResource(), new ServerCapabilitiesCache());
+        ReferenceIntegrityDialog.InboundResult result = search.search();
 
         long searches = requested.stream().filter(path -> !path.contains("/metadata"))
                 .count();
-        assertTrue(searches <= ReferenceSearchPlan.MAX_QUERIES,
-                "the cap holds: " + searches + " searches, paths: " + requested);
-        assertTrue(result.message().contains("planned search"),
-                "the note says that planned searches were left out: " + result.message());
-        assertTrue(result.message().contains(
-                        "because one lookup runs at most " + ReferenceSearchPlan.MAX_QUERIES
-                                + " searches."),
-                result.message());
+        assertTrue(searches <= ServerInboundSearch.MAX_SEARCHES_PER_RUN,
+                "one run stays within the cap: " + searches + " searches, paths: " + requested);
+        assertTrue(result.remaining() > 0,
+                "more searches are planned than one run allows");
+        assertTrue(result.message().contains(result.remaining()
+                        + " planned searches are left to run."),
+                "the note says how many searches are left: " + result.message());
+
+        long metadataReads = requested.stream()
+                .filter(path -> path.contains("/metadata")).count();
+        int runs = 1;
+        while (result.remaining() > 0) {
+            int before = requested.size();
+            ReferenceIntegrityDialog.InboundResult next = search.search();
+            long ran = requested.subList(before, requested.size()).stream()
+                    .filter(path -> !path.contains("/metadata")).count();
+            assertTrue(ran <= ServerInboundSearch.MAX_SEARCHES_PER_RUN,
+                    "each run stays within the cap: " + ran);
+            assertTrue(next.remaining() < result.remaining(),
+                    "the next run leaves fewer searches: " + next.message());
+            result = next;
+            runs++;
+            assertTrue(runs < 20, "the run loop must end");
+        }
+        assertEquals(0, result.remaining());
+        assertFalse(result.message().contains("planned search"),
+                "once every search ran, the note no longer mentions searches left: "
+                        + result.message());
+        assertTrue(runs > 1, "the whole plan needs more than one run");
+        long total = requested.stream().filter(path -> !path.contains("/metadata")).count();
+        assertTrue(total > ServerInboundSearch.MAX_SEARCHES_PER_RUN,
+                "all planned searches ran across runs: " + total);
+        assertEquals(total, new java.util.HashSet<>(requested.stream()
+                        .filter(path -> !path.contains("/metadata")).toList()).size(),
+                "no search is sent twice: " + requested);
+        assertEquals(metadataReads, requested.stream()
+                        .filter(path -> path.contains("/metadata")).count(),
+                "later runs use the cached capabilities");
     }
 
     @Test

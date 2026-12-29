@@ -68,7 +68,6 @@ class ReferenceSearchPlanTest {
 
         assertTrue(plan.canSearch());
         assertEquals(ReferenceSearchPlan.Reason.NONE, plan.reason());
-        assertEquals(0, plan.skippedSearches());
         assertEquals(List.of(
                         new ReferenceSearchPlan.Query("Observation", "patient"),
                         new ReferenceSearchPlan.Query("Observation", "subject")),
@@ -104,7 +103,6 @@ class ReferenceSearchPlanTest {
         assertEquals(List.of(new ReferenceSearchPlan.Query("Observation", "subject")),
                 plan.queries(),
                 "patient is not advertised for this server, so only subject is planned");
-        assertEquals(0, plan.skippedSearches());
     }
 
     @Test
@@ -139,8 +137,8 @@ class ReferenceSearchPlanTest {
     }
 
     @Test
-    @DisplayName("The plan is capped, and says how many searches were left out")
-    void queryCountIsCapped() {
+    @DisplayName("The plan lists every usable search, beyond one run's limit")
+    void queryListIsComplete() {
         List<String> types = List.of("Observation", "Condition", "Encounter", "Procedure",
                 "DiagnosticReport", "DocumentReference", "AllergyIntolerance", "Immunization",
                 "MedicationRequest", "MedicationStatement", "CarePlan", "CareTeam", "Goal",
@@ -158,10 +156,14 @@ class ReferenceSearchPlanTest {
                 FhirContextFactory.r4(), "Patient", typed(resources));
 
         assertTrue(plan.canSearch());
-        assertEquals(ReferenceSearchPlan.MAX_QUERIES, plan.queries().size());
-        assertEquals(plan.queries().size(), new HashSet<>(plan.queries()).size());
-        assertTrue(plan.skippedSearches() > 0,
-                "more types than the cap allow means searches are left out");
         assertEquals(ReferenceSearchPlan.Reason.NONE, plan.reason());
+        assertTrue(plan.queries().size() > 25,
+                "many types with several parameters give more than 25 searches: "
+                        + plan.queries().size());
+        assertEquals(plan.queries().size(), new HashSet<>(plan.queries()).size(),
+                "no query is planned twice");
+        assertTrue(plan.queries().contains(
+                        new ReferenceSearchPlan.Query("VisionPrescription", "patient")),
+                "the last advertised type is planned too: " + plan.queries());
     }
 }

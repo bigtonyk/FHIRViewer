@@ -1203,6 +1203,86 @@ class ReferenceIntegrityDialogUiTest {
     }
 
     @Test
+    @DisplayName("A capped search shows a button that runs the searches left")
+    void moreInboundSearchesCanBeRunFromTheNote() throws Exception {
+        LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");
+        IBaseResource patient = loaded.getResource();
+        ReferenceIntegrityChecker.Report report = new ReferenceIntegrityChecker.Report(List.of());
+        AtomicInteger calls = new AtomicInteger();
+        AtomicInteger resets = new AtomicInteger();
+        ReferenceIntegrityDialog.InboundSearch search =
+                new ReferenceIntegrityDialog.InboundSearch() {
+                    @Override
+                    public void reset() {
+                        resets.incrementAndGet();
+                    }
+
+                    @Override
+                    public ReferenceIntegrityDialog.InboundResult search() {
+                        int call = calls.incrementAndGet();
+                        if (call % 2 == 1) {
+                            // A fresh search starts capped; the one after it runs the rest.
+                            return new ReferenceIntegrityDialog.InboundResult(
+                                    List.of(new Inbound(patient, null, "Observation/o1",
+                                            "Observation.subject", "Patient/p1")),
+                                    "Found 1 reference to Patient/p1 on Canned"
+                                            + " (25 searches on 10 resource types)."
+                                            + " 7 planned searches are left to run.",
+                                    7);
+                        }
+                        return new ReferenceIntegrityDialog.InboundResult(
+                                List.of(new Inbound(patient, null, "Encounter/e1",
+                                        "Encounter.subject", "Patient/p1")),
+                                "Found 2 references to Patient/p1 on Canned"
+                                        + " (32 searches on 14 resource types).");
+                    }
+                };
+        ReferenceIntegrityDialog dialog = showDialog(report, definition, path -> { },
+                entry -> null, null, List.of(), null, List.of(), search);
+        try {
+            runOnFxThread(() -> {
+                assertFalse(dialog.moreInboundButton().isVisible(),
+                        "no continuation button before a search runs");
+                assertFalse(dialog.moreInboundButton().isManaged());
+                dialog.findInboundButton().fire();
+            });
+            awaitFx(() -> dialog.inboundNote().getText().contains("7 planned searches are left"));
+            runOnFxThread(() -> {
+                assertEquals(1, calls.get());
+                assertEquals(1, resets.get(), "a fresh click starts from the beginning");
+                assertTrue(dialog.moreInboundButton().isVisible(),
+                        "the button appears when searches are left");
+                assertTrue(dialog.moreInboundButton().isManaged());
+                assertEquals("Run 7 more searches", dialog.moreInboundButton().getText());
+                assertFalse(dialog.moreInboundButton().isDisabled());
+                assertEquals(1, dialog.inboundTable().getItems().size());
+                dialog.moreInboundButton().fire();
+            });
+            awaitFx(() -> dialog.inboundNote().getText().startsWith("Found 2 references"));
+            runOnFxThread(() -> {
+                assertEquals(2, calls.get(), "the button runs the searches left");
+                assertEquals(1, resets.get(), "continuing does not start from the beginning");
+                assertFalse(dialog.moreInboundButton().isVisible(),
+                        "the button hides when no searches are left");
+                assertFalse(dialog.moreInboundButton().isManaged());
+                assertEquals(List.of("Observation/o1", "Encounter/e1"),
+                        dialog.inboundTable().getItems().stream()
+                                .map(Inbound::sourceName).toList(),
+                        "rows from both runs are shown");
+                dialog.findInboundButton().fire();
+            });
+            awaitFx(() -> dialog.inboundNote().getText().contains("7 planned searches are left"));
+            runOnFxThread(() -> {
+                assertEquals(2, resets.get(), "Find on server starts again from the beginning");
+                assertTrue(dialog.moreInboundButton().isVisible());
+                assertEquals("Run 7 more searches", dialog.moreInboundButton().getText());
+            });
+        } finally {
+            closeIfShowing(dialog);
+        }
+    }
+
+    @Test
     @DisplayName("A server that cannot search gives a clear note and keeps the table empty")
     void serverInboundSearchCannotDoItShowsTheMessage() throws Exception {
         LoadedResource loaded = fhirService.openText(PATIENT, "Patient/p1");

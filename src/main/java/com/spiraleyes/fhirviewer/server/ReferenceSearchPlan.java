@@ -26,14 +26,10 @@ import ca.uhn.fhir.rest.api.RestSearchParameterTypeEnum;
  * any parameter that can point at the target are found. Within a type, queries run in
  * preference order: a parameter that points only at the target's type first (such as
  * {@code patient} for a Patient, before a broad one such as {@code subject}), then the
- * one with fewer targets, then by name. The number of queries is capped so one click
- * cannot send an unbounded set of requests, and the plan reports how many planned
- * searches were left out for that reason.</p>
+ * one with fewer targets, then by name. The plan lists every planned search; the caller
+ * decides how many to run at a time.</p>
  */
 public final class ReferenceSearchPlan {
-
-    /** The most searches one server lookup runs. */
-    public static final int MAX_QUERIES = 25;
 
     /** Why a plan has no queries: the server cannot do this search. */
     public enum Reason {
@@ -54,12 +50,10 @@ public final class ReferenceSearchPlan {
     /**
      * What can be searched.
      *
-     * @param queries         the searches to run, in server order; never {@code null}
-     * @param reason          why the plan is empty, or {@link Reason#NONE} when it has queries
-     * @param skippedSearches how many more searches had a usable parameter but were left
-     *                        out because of {@link #MAX_QUERIES}
+     * @param queries the searches to run, in server order; never {@code null}
+     * @param reason  why the plan is empty, or {@link Reason#NONE} when it has queries
      */
-    public record Plan(List<Query> queries, Reason reason, int skippedSearches) {
+    public record Plan(List<Query> queries, Reason reason) {
 
         /** True when at least one search can run. */
         public boolean canSearch() {
@@ -75,13 +69,13 @@ public final class ReferenceSearchPlan {
             ServerCapabilities capabilities) {
         String target = targetType == null ? "" : targetType.trim();
         if (target.isEmpty()) {
-            return new Plan(List.of(), Reason.NO_TARGET_TYPE, 0);
+            return new Plan(List.of(), Reason.NO_TARGET_TYPE);
         }
         if (capabilities == null || capabilities.resourceTypes().isEmpty()) {
-            return new Plan(List.of(), Reason.NO_RESOURCE_TYPES, 0);
+            return new Plan(List.of(), Reason.NO_RESOURCE_TYPES);
         }
         if (context == null) {
-            return new Plan(List.of(), Reason.NO_REFERENCE_SEARCH, 0);
+            return new Plan(List.of(), Reason.NO_REFERENCE_SEARCH);
         }
         List<Query> candidates = new ArrayList<>();
         Set<Query> seenQueries = new LinkedHashSet<>();
@@ -131,11 +125,9 @@ public final class ReferenceSearchPlan {
             }
         }
         if (candidates.isEmpty()) {
-            return new Plan(List.of(), Reason.NO_REFERENCE_SEARCH, 0);
+            return new Plan(List.of(), Reason.NO_REFERENCE_SEARCH);
         }
-        int kept = Math.min(candidates.size(), MAX_QUERIES);
-        return new Plan(List.copyOf(candidates.subList(0, kept)), Reason.NONE,
-                candidates.size() - kept);
+        return new Plan(List.copyOf(candidates), Reason.NONE);
     }
 
     /** True when the parameter's targets can hold the target type. */

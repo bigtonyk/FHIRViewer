@@ -62,14 +62,34 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             Function<Entry, OpenTarget> openTargets, ReferenceOpenActions openActions) {
     }
 
-    /** Searches the server for resources that refer to the open resource. Runs off the FX thread. */
+    /**
+     * Searches the server for resources that refer to the open resource. Runs off the FX
+     * thread. Each call continues where the last one stopped, so a capped search can run
+     * its remaining searches later; {@link #reset()} starts again from the beginning.
+     */
     @FunctionalInterface
     interface InboundSearch {
         InboundResult search();
+
+        /** Forgets the progress of an earlier search. Does nothing by default. */
+        default void reset() {
+        }
     }
 
-    /** The rows a server inbound search found, and the one-line outcome to show. */
-    record InboundResult(List<Inbound> rows, String message) {
+    /**
+     * The rows a server inbound search found, the one-line outcome to show, and how many
+     * planned searches are left to run.
+     */
+    record InboundResult(List<Inbound> rows, String message, int remaining) {
+
+        InboundResult(List<Inbound> rows, String message) {
+            this(rows, message, 0);
+        }
+
+        /** True when more planned searches are left to run. */
+        boolean hasMore() {
+            return remaining > 0;
+        }
     }
 
     /** One entry of the server picker; a null server means automatic URL matching. */
@@ -115,6 +135,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
     private final Button checkServerButton = new Button("Check on server");
     private final Button openButton = new Button("Open");
     private final Button findInboundButton = new Button("Find on server");
+    private final Button moreInboundButton = new Button("Run more searches");
     private final Label serverLabel = new Label("Server:");
     private final ComboBox<ServerChoice> serverChoice = new ComboBox<>();
     /**
@@ -199,10 +220,15 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
             inboundNote.setVisible(false);
             inboundNote.setManaged(false);
         }
-        findInboundButton.setOnAction(event -> findInboundOnServer());
+        findInboundButton.setOnAction(event -> findInboundOnServer(true));
         findInboundButton.setTooltip(new Tooltip(
                 "Search the server for resources that refer to this resource."
                         + " The search runs only when you click this button."));
+        moreInboundButton.setOnAction(event -> findInboundOnServer(false));
+        moreInboundButton.setTooltip(new Tooltip(
+                "Run the searches that the limit of " + ServerInboundSearch.MAX_SEARCHES_PER_RUN
+                        + " searches per run left out."));
+        hideMoreInboundButton();
         if (server == null || inboundSearch == null) {
             findInboundButton.setVisible(false);
             findInboundButton.setManaged(false);
@@ -215,9 +241,11 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         fromRow.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
         HBox toRow = new HBox(16, toLabel, findInboundButton);
         toRow.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+        HBox inboundNoteRow = new HBox(8, inboundNote, moreInboundButton);
+        inboundNoteRow.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
 
-        VBox content = new VBox(8, summaryLabel, controls, fromRow, table, toRow, inboundNote,
-                inboundTable, statusLabel);
+        VBox content = new VBox(8, summaryLabel, controls, fromRow, table, toRow,
+                inboundNoteRow, inboundTable, statusLabel);
         content.setPadding(new Insets(8));
         VBox.setVgrow(table, Priority.ALWAYS);
         content.setPrefWidth(980);
@@ -376,17 +404,28 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
         }
     }
 
-    /** Runs the server search for references to the open resource, only when asked. */
-    private void findInboundOnServer() {
+    /**
+     * Runs the server search for references to the open resource, only when asked. A
+     * fresh run starts from the beginning; a continued run picks up the searches left.
+     */
+    private void findInboundOnServer(boolean fresh) {
         if (inboundSearch == null || server == null) {
             return;
         }
         if (inboundTask != null && inboundTask.isRunning()) {
             return;
         }
+        if (fresh) {
+            inboundSearch.reset();
+        }
         findInboundButton.setDisable(true);
-        inboundNote.setText("Searching " + server.name()
-                + " for references to this resource...");
+        moreInboundButton.setDisable(true);
+        if (fresh) {
+            hideMoreInboundButton();
+        }
+        inboundNote.setText(fresh
+                ? "Searching " + server.name() + " for references to this resource..."
+                : "Running the searches left for references to this resource...");
         inboundTask = BackgroundTasks.run("reference-inbound-search",
                 () -> inboundSearch.search(), attempt -> {
                     if (closed) {
@@ -394,6 +433,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                     }
                     findInboundButton.setDisable(false);
                     if (!attempt.succeeded()) {
+                        hideMoreInboundButton();
                         inboundNote.setText("Could not search " + server.name()
                                 + " for references: " + (attempt.cancelled()
                                         ? "the search was cancelled." : attempt.failure()));
@@ -404,12 +444,36 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                             ? List.of() : result.rows());
                     inboundNote.setText(result == null || result.message() == null
                             ? " " : result.message());
+                    if (result != null && result.hasMore()) {
+                        moreInboundButton.setText(result.remaining() == 1
+                                ? "Run 1 more search"
+                                : "Run " + result.remaining() + " more searches");
+                        moreInboundButton.setVisible(true);
+                        moreInboundButton.setManaged(true);
+                        moreInboundButton.setDisable(false);
+                    } else {
+                        hideMoreInboundButton();
+                    }
                     if (inboundEntries.isEmpty()) {
                         inboundTable.setPlaceholder(new Label(
                                 "No references to this resource were found in the loaded data"
                                         + " or on the server."));
                     }
                 });
+    }
+
+    /** Hides and disables the button that runs the searches left after the limit. */
+    private void hideMoreInboundButton() {
+        moreInboundButton.setVisible(false);
+        moreInboundButton.setManaged(false);
+        moreInboundButton.setDisable(true);
+    }
+
+    /** Sets the inbound buttons back after another task that disabled them has ended. */
+    private void restoreInboundActions() {
+        boolean running = inboundTask != null && inboundTask.isRunning();
+        findInboundButton.setDisable(running);
+        moreInboundButton.setDisable(running || !moreInboundButton.isVisible());
     }
 
     /** Adds server-found rows the loaded data does not already list. */
@@ -457,6 +521,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                         openButton.setDisable(true);
                         checkServerButton.setDisable(true);
                         findInboundButton.setDisable(true);
+                        moreInboundButton.setDisable(true);
                         statusLabel.setText("Opening " + rowKey + " from "
                                 + targetServer.name() + "...");
                     }
@@ -469,8 +534,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                         }
                         updateCheckAction();
                         updateOpenAction();
-                        findInboundButton.setDisable(inboundTask != null
-                                && inboundTask.isRunning());
+                        restoreInboundActions();
                         if (message != null) {
                             statusLabel.setText(message);
                         }
@@ -484,8 +548,7 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
                         }
                         statusLabel.setText("Cannot open " + missingKey
                                 + ": the server does not have it.");
-                        findInboundButton.setDisable(inboundTask != null
-                                && inboundTask.isRunning());
+                        restoreInboundActions();
                     }
 
                     @Override
@@ -993,5 +1056,9 @@ final class ReferenceIntegrityDialog extends Dialog<Void> {
 
     Button findInboundButton() {
         return findInboundButton;
+    }
+
+    Button moreInboundButton() {
+        return moreInboundButton;
     }
 }
