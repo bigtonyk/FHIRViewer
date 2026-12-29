@@ -87,7 +87,7 @@ class ServerCredentialSaverTest {
 
         // What the form does on Save: rebuild the definition, carrying the id across.
         ServerDefinition edited = ServerDefinition.named("Production",
-                        "https://new.example.org/fhir")
+                        "https://old.example.org/fhir")
                 .pluginId(StandardFhirRestPlugin.PLUGIN_ID)
                 .id(original.id())
                 .build();
@@ -95,7 +95,30 @@ class ServerCredentialSaverTest {
         assertEquals(original.id(), edited.id(),
                 "an edit must not change the server's identity, or its credentials are lost");
         assertEquals("prod-password", store.unlockForServer(edited, "a passphrase").password(),
-                "renaming and re-pointing a server must not sign the user out of it");
+                "renaming a server must not sign the user out of it");
+    }
+
+    @Test
+    @DisplayName("Changing a server's URL and saving keeps its credentials under the same id")
+    void changingUrlAndSavingKeepsItsCredentials() throws Exception {
+        PluginSettingsStore store = store();
+        ServerCredentialSaver saver = new ServerCredentialSaver(store, unlocked());
+        ServerDefinition original = ServerDefinition.named("Prod",
+                "https://old.example.org/fhir")
+                .pluginId(StandardFhirRestPlugin.PLUGIN_ID).build();
+        saver.save(original, ServerAuthKind.BASIC, "alice", "prod-password");
+
+        ServerDefinition edited = ServerDefinition.named("Prod",
+                        "https://new.example.org/fhir")
+                .pluginId(StandardFhirRestPlugin.PLUGIN_ID)
+                .id(original.id())
+                .build();
+
+        assertEquals(ServerCredentialSaver.Outcome.SAVED,
+                saver.save(edited, ServerAuthKind.BASIC, "alice", null),
+                "saving a URL edit must succeed");
+        assertEquals("prod-password", store.unlockForServer(edited, "a passphrase").password(),
+                "a URL edit under the same id must keep the saved password");
     }
 
     @Test
