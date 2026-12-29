@@ -1,4 +1,19 @@
-# Next release
+# FHIR Viewer 2.1
+
+The third numbered release. It adds server writes in the Scripting Console,
+SMART launch refinements, a reference explorer, a Validation Workbench, and
+faster startup with more review hardening.
+
+## Getting it
+
+Download **FHIRViewer-2.1-windows.zip**, unzip it, and double-click
+`FHIRViewer.exe`.
+
+**You do not need Java, Maven or anything else installed.** The download
+contains the application and its own copy of the Java runtime.
+
+This release attaches a **Windows** build. `jpackage` cannot cross-compile, so
+macOS and Linux builds have to be produced on those platforms.
 
 ## Scripting server writes
 
@@ -41,6 +56,53 @@
   both APIs; a SMART attempt is journalled as `SMART session`, and an update,
   patch or delete through the session captures the prior resource so Undo Last
   Write can restore it through the same bearer.
+
+## Reference explorer
+
+- Open loaded, contained and server reference targets from the reference dialog.
+- Search the server for inbound references on request, across the reference
+  parameters for each resource type, with a note when the search is capped.
+- Follow references with a back and forward trail, check references across a
+  Bundle, see tree marks, and open external reference URLs.
+
+## Validation Workbench
+
+- Validate one resource or a batch, with grouped reports and rerun support.
+
+## Viewing and workflow
+
+- Find in document views.
+- Drag and drop, recent files, and resource comparison.
+- Faster startup: hidden tab views are created lazily and the window appears
+  early. The loading screen follows the saved theme.
+- Hardened large-file and edit handling.
+
+## SMART on FHIR
+
+- Choose scopes from the server's advertised scope catalog, with Launch-time
+  warnings and a requested-versus-granted comparison.
+- Use a registered redirect URI on its fixed port, refresh tokens, federated
+  identity-provider and login-hint launch parameters, and a fresh login after
+  logout.
+
+## Reliability and security
+
+- Hardened URL, redirect, token, credential, archive and file-size handling.
+- Saved credentials survive a server URL edit by moving and re-encrypting the
+  entry, and the secret ciphertext is bound to its entry key.
+- Workspace recovery snapshots and archives are protected, and recovery restores
+  reliably after an unexpected exit.
+- Server timeouts now apply to HAPI searches and reads, and plugins on one FHIR
+  context share their timeout routes.
+
+## Known gaps
+
+- **Windows-only attachment.** Packaged macOS and Linux builds have not been
+  produced for this release.
+- **Unsigned.** Windows will warn about an unknown publisher, and antivirus may
+  quarantine the executable. There is no code-signing certificate.
+- **No installer.** The zip is the deliverable; there is no `.msi`.
+- **Very large responses are held in memory.**
 
 # FHIR Viewer 2.0
 
