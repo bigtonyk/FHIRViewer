@@ -130,8 +130,11 @@ class ServerInboundSearchTest {
         assertEquals("Patient/p1", row.target());
         assertTrue(row.sourceEntry() == null,
                 "a server row has no loaded Bundle entry, so opening it reads from the server");
-        assertEquals("Found 2 references to Patient/p1 on Canned (searched 2 resource types).",
-                result.message());
+        assertEquals("Found 2 references to Patient/p1 on Canned (searched 2 resource types)."
+                        + " Only one reference parameter was searched for 1 resource type;"
+                        + " references through other reference parameters of that type were not searched.",
+                result.message(),
+                "Observation has several usable reference parameters, and the note says so");
         assertTrue(requested.stream().anyMatch(path ->
                         path.startsWith("/fhir/Observation?") && path.contains("patient=Patient")),
                 "paths: " + requested);

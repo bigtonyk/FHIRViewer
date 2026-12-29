@@ -27,7 +27,8 @@ import com.spiraleyes.fhirviewer.service.ReferenceInboundFinder.Inbound;
  * <p>Runs only when the user asks for it, on a background thread, and touches no UI. It
  * reads what the server advertises (through the shared cache when it can), plans one
  * search per resource type, and keeps only references that really point at the target.
- * When the server cannot do the search, the message says why in plain words.</p>
+ * When the server cannot do the search, the message says why in plain words. When a type
+ * has more than one reference parameter, the message says that only one was searched.</p>
  */
 final class ServerInboundSearch implements ReferenceIntegrityDialog.InboundSearch {
 
@@ -124,11 +125,12 @@ final class ServerInboundSearch implements ReferenceIntegrityDialog.InboundSearc
             }
         }
         return new ReferenceIntegrityDialog.InboundResult(rows,
-                message(key, searched, rows.size(), failures, morePages, plan.skippedTypes()));
+                message(key, searched, rows.size(), failures, morePages, plan.skippedTypes(),
+                        plan.partialTypes().size()));
     }
 
     private String message(String key, int searched, int found, List<String> failures,
-            List<String> morePages, int skippedTypes) {
+            List<String> morePages, int skippedTypes, int partialTypes) {
         StringBuilder text = new StringBuilder();
         if (searched == 0 && !failures.isEmpty()) {
             text.append("Could not search ").append(server.name()).append(" for references to ")
@@ -147,6 +149,14 @@ final class ServerInboundSearch implements ReferenceIntegrityDialog.InboundSearc
                 .append(searched == 1 ? " resource type" : " resource types").append(").");
         if (!failures.isEmpty()) {
             text.append(" Could not search ").append(String.join("; ", failures)).append('.');
+        }
+        if (partialTypes > 0) {
+            text.append(" Only one reference parameter was searched for ")
+                    .append(partialTypes)
+                    .append(partialTypes == 1 ? " resource type" : " resource types")
+                    .append("; references through other reference parameters of ")
+                    .append(partialTypes == 1 ? "that type were" : "those types were")
+                    .append(" not searched.");
         }
         if (skippedTypes > 0) {
             text.append(' ').append(skippedTypes)

@@ -73,6 +73,8 @@ class ReferenceSearchPlanTest {
                         new ReferenceSearchPlan.Query("Condition", "patient")),
                 plan.queries(),
                 "patient points only at Patient, so it wins over subject; Encounter has no search");
+        assertEquals(List.of("Observation", "Condition"), plan.partialTypes(),
+                "types with another usable reference parameter are listed as only partly searched");
     }
 
     @Test
@@ -88,6 +90,8 @@ class ReferenceSearchPlanTest {
         assertEquals(List.of(new ReferenceSearchPlan.Query("Observation", "subject")),
                 plan.queries(),
                 "patient is not advertised for this server, so subject is chosen");
+        assertTrue(plan.partialTypes().isEmpty(),
+                "only one usable parameter means nothing was left out for that type");
     }
 
     @Test

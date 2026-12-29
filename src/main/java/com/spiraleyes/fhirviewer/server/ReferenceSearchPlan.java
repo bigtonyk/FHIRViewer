@@ -22,9 +22,11 @@ import ca.uhn.fhir.rest.api.RestSearchParameterTypeEnum;
  *
  * <p>One query is planned per resource type, using the most specific reference parameter
  * (one that points only at the target's type, such as {@code patient} for a Patient, is
- * preferred over a broad one such as {@code subject}). The number of queries is capped so
- * one click cannot send an unbounded set of requests, and the plan reports how many
- * resource types were left out for that reason.</p>
+ * preferred over a broad one such as {@code subject}). A type with more than one usable
+ * reference parameter is listed in {@link Plan#partialTypes()}, so the caller can say that
+ * references through the other parameters were not searched. The number of queries is
+ * capped so one click cannot send an unbounded set of requests, and the plan reports how
+ * many resource types were left out for that reason.</p>
  */
 public final class ReferenceSearchPlan {
 
@@ -54,8 +56,11 @@ public final class ReferenceSearchPlan {
      * @param reason       why the plan is empty, or {@link Reason#NONE} when it has queries
      * @param skippedTypes how many more resource types had a usable query but were left
      *                     out because of {@link #MAX_QUERIES}
+     * @param partialTypes the searched resource types that have another usable reference
+     *                     parameter which this plan does not query; never {@code null}
      */
-    public record Plan(List<Query> queries, Reason reason, int skippedTypes) {
+    public record Plan(List<Query> queries, Reason reason, int skippedTypes,
+            List<String> partialTypes) {
 
         /** True when at least one search can run. */
         public boolean canSearch() {
@@ -71,15 +76,16 @@ public final class ReferenceSearchPlan {
             ServerCapabilities capabilities) {
         String target = targetType == null ? "" : targetType.trim();
         if (target.isEmpty()) {
-            return new Plan(List.of(), Reason.NO_TARGET_TYPE, 0);
+            return new Plan(List.of(), Reason.NO_TARGET_TYPE, 0, List.of());
         }
         if (capabilities == null || capabilities.resourceTypes().isEmpty()) {
-            return new Plan(List.of(), Reason.NO_RESOURCE_TYPES, 0);
+            return new Plan(List.of(), Reason.NO_RESOURCE_TYPES, 0, List.of());
         }
         if (context == null) {
-            return new Plan(List.of(), Reason.NO_REFERENCE_SEARCH, 0);
+            return new Plan(List.of(), Reason.NO_REFERENCE_SEARCH, 0, List.of());
         }
         List<Query> candidates = new ArrayList<>();
+        List<String> partialTypes = new ArrayList<>();
         Set<String> visited = new LinkedHashSet<>();
         for (String listed : capabilities.resourceTypes()) {
             String resourceType = listed == null ? "" : listed.trim();
@@ -98,6 +104,7 @@ public final class ReferenceSearchPlan {
                     .map(ServerResourceCapabilities::searchParameters)
                     .orElse(List.of());
             RuntimeSearchParam best = null;
+            int usable = 0;
             for (RuntimeSearchParam parameter : definition.getSearchParams()) {
                 if (parameter.getParamType() != RestSearchParameterTypeEnum.REFERENCE) {
                     continue;
@@ -112,20 +119,28 @@ public final class ReferenceSearchPlan {
                 if (!advertised.isEmpty() && !listed(advertised, name)) {
                     continue;
                 }
+                usable++;
                 if (best == null || better(parameter, best, target)) {
                     best = parameter;
                 }
             }
             if (best != null) {
                 candidates.add(new Query(resourceType, best.getName()));
+                if (usable > 1) {
+                    partialTypes.add(resourceType);
+                }
             }
         }
         if (candidates.isEmpty()) {
-            return new Plan(List.of(), Reason.NO_REFERENCE_SEARCH, 0);
+            return new Plan(List.of(), Reason.NO_REFERENCE_SEARCH, 0, List.of());
         }
         int kept = Math.min(candidates.size(), MAX_QUERIES);
+        List<String> keptPartial = partialTypes.stream()
+                .filter(type -> candidates.subList(0, kept).stream()
+                        .anyMatch(query -> query.resourceType().equals(type)))
+                .toList();
         return new Plan(List.copyOf(candidates.subList(0, kept)), Reason.NONE,
-                candidates.size() - kept);
+                candidates.size() - kept, keptPartial);
     }
 
     /** True when the parameter's targets can hold the target type. */
