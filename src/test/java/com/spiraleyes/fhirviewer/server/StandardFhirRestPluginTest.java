@@ -228,25 +228,7 @@ public class StandardFhirRestPluginTest {
     void serverTimeoutAppliesToSearchAndRead() throws Exception {
         java.util.concurrent.ExecutorService pool =
                 java.util.concurrent.Executors.newCachedThreadPool();
-        HttpServer slow = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        slow.setExecutor(pool);
-        slow.createContext("/", exchange -> {
-            String path = exchange.getRequestURI().getPath();
-            try {
-                if (path.endsWith("/metadata")) {
-                    writeJson(exchange, CAPABILITY_JSON);
-                    return;
-                }
-                Thread.sleep(5_000);
-                writeJson(exchange, path.endsWith("/Patient/example-1")
-                        ? PATIENT_JSON : SEARCH_LAST_JSON);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-            } catch (IOException ignored) {
-                // The client closed the connection after its timeout.
-            }
-        });
-        slow.start();
+        HttpServer slow = startSlowServer(pool);
         try {
             String slowUrl = "http://127.0.0.1:" + slow.getAddress().getPort() + "/fhir";
             ServerDefinition definition = ServerDefinition.named("Slow", slowUrl)
@@ -273,6 +255,62 @@ public class StandardFhirRestPluginTest {
             slow.stop(0);
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    @DisplayName("Two plugin instances on one context share their timeout routes")
+    void timeoutRoutingIsSharedPerContext() throws Exception {
+        FhirContext sharedContext = FhirContext.forR4();
+        StandardFhirRestPlugin first = new StandardFhirRestPlugin(sharedContext);
+        StandardFhirRestPlugin second = new StandardFhirRestPlugin(sharedContext);
+        assertNotNull(second);
+
+        java.util.concurrent.ExecutorService pool =
+                java.util.concurrent.Executors.newCachedThreadPool();
+        HttpServer slow = startSlowServer(pool);
+        try {
+            String slowUrl = "http://127.0.0.1:" + slow.getAddress().getPort() + "/fhir";
+            ServerDefinition definition = ServerDefinition.named("SlowShared", slowUrl)
+                    .timeoutMillis(300).build();
+            ServerSession slowSession =
+                    new ServerSession(definition, AnonymousServerAuthentication.INSTANCE);
+            assertEquals("4.0.1", first.capabilities(slowSession).fhirVersion());
+
+            long started = System.nanoTime();
+            assertThrows(ServerOperationException.class,
+                    () -> first.search(slowSession, new SearchRequest("Patient", List.of(), 20)));
+            long searchMs = (System.nanoTime() - started) / 1_000_000;
+            assertTrue(searchMs < 2_500,
+                    "the second plugin must not lose the first plugin's timeout; took "
+                            + searchMs + " ms");
+        } finally {
+            slow.stop(0);
+            pool.shutdownNow();
+        }
+    }
+
+    private static HttpServer startSlowServer(java.util.concurrent.ExecutorService pool)
+            throws IOException {
+        HttpServer slow = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        slow.setExecutor(pool);
+        slow.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            try {
+                if (path.endsWith("/metadata")) {
+                    writeJson(exchange, CAPABILITY_JSON);
+                    return;
+                }
+                Thread.sleep(5_000);
+                writeJson(exchange, path.endsWith("/Patient/example-1")
+                        ? PATIENT_JSON : SEARCH_LAST_JSON);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (IOException ignored) {
+                // The client closed the connection after its timeout.
+            }
+        });
+        slow.start();
+        return slow;
     }
 
     private static void writeJson(HttpExchange exchange, String body) throws IOException {
