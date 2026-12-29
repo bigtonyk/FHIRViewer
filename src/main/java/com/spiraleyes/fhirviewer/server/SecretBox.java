@@ -20,7 +20,12 @@ import javax.crypto.spec.SecretKeySpec;
  * 256-bit key) and AES-GCM (per-encryption random 96-bit IV), then written as one
  * self-describing line so a later version can still read older files:</p>
  *
- * <pre>v1$&lt;base64 salt&gt;$&lt;base64 iv&gt;$&lt;base64 ciphertext&gt;</pre>
+ * <pre>v2$&lt;base64 salt&gt;$&lt;base64 iv&gt;$&lt;base64 ciphertext&gt;</pre>
+ *
+ * <p>The older {@code v1} form, encrypted without a binding context, is still read so
+ * existing settings files keep working. New values use {@code v2} and bind the ciphertext
+ * to the entry it belongs to through AES-GCM associated data, so copying a stored value
+ * to another entry cannot make it decrypt there.</p>
  *
  * <p><b>What this protects against:</b> someone reading the settings file without the
  * passphrase. <b>What it does not:</b> it cannot stop a user who has the passphrase, and
@@ -41,7 +46,10 @@ import javax.crypto.spec.SecretKeySpec;
 public final class SecretBox {
 
     /** The format marker written at the start of every stored value. */
-    public static final String VERSION = "v1";
+    public static final String VERSION = "v2";
+
+    /** The earlier marker, read but no longer written. */
+    private static final String LEGACY_VERSION = "v1";
 
     /** PBKDF2 rounds. High enough to be slow, low enough to keep start-up responsive. */
     private static final int ITERATIONS = 210_000;
@@ -80,6 +88,28 @@ public final class SecretBox {
      * {@code finally} once the key is derived.
      */
     public String encrypt(char[] passphrase, String secret) throws SecretBoxException {
+        return encrypt(passphrase, secret, "");
+    }
+
+    /** Encrypts a secret bound to a context, such as the entry key it is stored under. */
+    public String encrypt(String passphrase, String secret, String context)
+            throws SecretBoxException {
+        char[] chars = passphrase == null ? null : passphrase.toCharArray();
+        try {
+            return encrypt(chars, secret, context);
+        } finally {
+            if (chars != null) Arrays.fill(chars, '\0');
+        }
+    }
+
+    /**
+     * Encrypts a secret bound to a context, such as the entry key it is stored under.
+     *
+     * <p>The context is authenticated but not stored: a value moved to another entry has a
+     * different context and fails to decrypt.</p>
+     */
+    public String encrypt(char[] passphrase, String secret, String context)
+            throws SecretBoxException {
         requirePassphrase(passphrase);
         if (secret == null) {
             throw new SecretBoxException("There is no secret to encrypt.");
@@ -92,6 +122,7 @@ public final class SecretBox {
             SecretKey key = deriveKey(passphrase, salt);
             Cipher cipher = Cipher.getInstance(CIPHER);
             cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, iv));
+            cipher.updateAAD(contextBytes(context));
             byte[] ciphertext = cipher.doFinal(secret.getBytes(StandardCharsets.UTF_8));
             return VERSION + '$' + encode(salt) + '$' + encode(iv) + '$' + encode(ciphertext);
         } catch (GeneralSecurityException e) {
@@ -123,12 +154,33 @@ public final class SecretBox {
      *                            well-formed, unmodified value this class produced
      */
     public String decrypt(char[] passphrase, String stored) throws SecretBoxException {
+        return decrypt(passphrase, stored, "");
+    }
+
+    /** Decrypts a stored value bound to a context, rejecting a value from another entry. */
+    public String decrypt(String passphrase, String stored, String context)
+            throws SecretBoxException {
+        char[] chars = passphrase == null ? null : passphrase.toCharArray();
+        try {
+            return decrypt(chars, stored, context);
+        } finally {
+            if (chars != null) Arrays.fill(chars, '\0');
+        }
+    }
+
+    /**
+     * Decrypts a stored value bound to a context. A {@code v1} value carries no binding and
+     * still decrypts so old files keep working.
+     */
+    public String decrypt(char[] passphrase, String stored, String context)
+            throws SecretBoxException {
         requirePassphrase(passphrase);
         if (stored == null || stored.isBlank()) {
             throw new SecretBoxException("There is no stored secret to decrypt.");
         }
         String[] parts = stored.trim().split("\\$", -1);
-        if (parts.length != 4 || !VERSION.equals(parts[0])) {
+        if (parts.length != 4
+                || !(VERSION.equals(parts[0]) || LEGACY_VERSION.equals(parts[0]))) {
             throw new SecretBoxException("The stored secret is not in a format this build understands.");
         }
         try {
@@ -138,6 +190,9 @@ public final class SecretBox {
             SecretKey key = deriveKey(passphrase, salt);
             Cipher cipher = Cipher.getInstance(CIPHER);
             cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, iv));
+            if (VERSION.equals(parts[0])) {
+                cipher.updateAAD(contextBytes(context));
+            }
             return new String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8);
         } catch (GeneralSecurityException | IllegalArgumentException e) {
             // Deliberately the same message for a wrong passphrase and a corrupt value.
@@ -148,7 +203,14 @@ public final class SecretBox {
 
     /** True when the value looks like something this class wrote. */
     public static boolean isEncrypted(String value) {
-        return value != null && value.startsWith(VERSION + '$') && value.split("\\$", -1).length == 4;
+        if (value == null || value.split("\\$", -1).length != 4) {
+            return false;
+        }
+        return value.startsWith(VERSION + '$') || value.startsWith(LEGACY_VERSION + '$');
+    }
+
+    private static byte[] contextBytes(String context) {
+        return (context == null ? "" : context).getBytes(StandardCharsets.UTF_8);
     }
 
     private static SecretKey deriveKey(char[] passphrase, byte[] salt) throws GeneralSecurityException {

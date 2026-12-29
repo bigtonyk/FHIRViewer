@@ -33,6 +33,7 @@ import com.spiraleyes.fhirviewer.server.PluginLoader;
 import com.spiraleyes.fhirviewer.server.PluginSettingsStore;
 import com.spiraleyes.fhirviewer.server.FhirServerService;
 import com.spiraleyes.fhirviewer.server.ServerAuthKind;
+import com.spiraleyes.fhirviewer.server.ServerCapabilities;
 import com.spiraleyes.fhirviewer.server.SearchCriterion;
 import com.spiraleyes.fhirviewer.server.SearchRequest;
 import com.spiraleyes.fhirviewer.server.ServerDefinition;
@@ -886,15 +887,17 @@ class ServerUiSmokeTest {
         rest.add(ServerDefinition.named("Rest", server.baseUrl()).build());
         FhirServerService restService = new FhirServerService(standardRegistry());
 
+        AtomicReference<ServerSearchDialog> ref = new AtomicReference<>();
         runOnFxThread(() -> {
             ServerSearchDialog reopened = new ServerSearchDialog(restService, rest, null,
                     themeManager, memory);
+            ref.set(reopened);
             assertEquals("Account", reopened.typeBoxValue(),
                     "the type should still be restored for an unparameterised search");
-            reopened.close();
         });
 
         waitUntil("reopening sent no request at all", () -> requests.get() >= 2);
+        runOnFxThread(() -> ref.get().close());
         assertTrue(requests.get() >= 2,
                 "reopening a search with no parameters sent " + requests.get()
                         + " request(s); an empty criteria list must not skip the re-read, "
@@ -925,14 +928,16 @@ class ServerUiSmokeTest {
         rest.add(ServerDefinition.named("Rest", server.baseUrl()).build());
         FhirServerService restService = new FhirServerService(standardRegistry());
 
+        AtomicReference<ServerSearchDialog> ref = new AtomicReference<>();
         runOnFxThread(() -> {
             ServerSearchDialog reopened = new ServerSearchDialog(restService, rest, null,
                     themeManager, memory);
-            reopened.close();
+            ref.set(reopened);
         });
 
         // Two requests: the CapabilityStatement, then the search.
         waitUntil("reopening sent no request at all", () -> requests.get() >= 2);
+        runOnFxThread(() -> ref.get().close());
 
         assertTrue(requests.get() >= 2,
                 "reopening sent " + requests.get() + " request(s); the capabilities and the "
@@ -1032,30 +1037,294 @@ class ServerUiSmokeTest {
         memory.remember(new SearchMemory.Search("Rest", "Patient",
                 List.of(new SearchCriterion("family", "Smith")), 20));
 
+        AtomicReference<ServerSearchDialog> ref = new AtomicReference<>();
         runOnFxThread(() -> {
             ServerSearchDialog first = new ServerSearchDialog(restService, rest, null,
                     themeManager, memory, cache);
+            ref.set(first);
             first.setRememberedTypeForTest("Patient");
-            first.close();
         });
         waitUntil("the first dialog made no request", () -> requests.get() >= 2);
         int afterFirst = requests.get();
         assertTrue(afterFirst >= 2,
                 "the first dialog should have read the CapabilityStatement and searched; sent "
                         + afterFirst + " request(s)");
+        runOnFxThread(() -> ref.get().close());
 
         // Second dialog, same session and the same cache: the types are already known, so
         // only the search is re-run - one request, not two.
         runOnFxThread(() -> {
             ServerSearchDialog second = new ServerSearchDialog(restService, rest, null,
                     themeManager, memory, cache);
+            ref.set(second);
             second.setRememberedTypeForTest("Patient");
-            second.close();
         });
         waitUntil("the second dialog sent no request", () -> requests.get() > afterFirst);
+        runOnFxThread(() -> ref.get().close());
         assertEquals(1, requests.get() - afterFirst,
                 "reopening with the types already known should spend one request on the "
                         + "search, not a second one re-reading the CapabilityStatement");
+    }
+
+    @Test
+    @DisplayName("Load capabilities in Search always reads the server, even with a cached list")
+    void searchLoadCapabilitiesBypassesTheCache() throws Exception {
+        Fanout fan = new Fanout();
+        FhirServerManager one = new FhirServerManager();
+        one.add(ServerDefinition.named("Cached", "https://cached.example.org/fhir").build());
+        ServerCapabilitiesCache cache = new ServerCapabilitiesCache();
+        cache.put(one.servers().get(0).baseUrl(),
+                new ServerCapabilities("4.0.1", List.of("Old"), false));
+
+        AtomicReference<ServerSearchDialog> ref = new AtomicReference<>();
+        runOnFxThread(() -> {
+            ServerSearchDialog dialog = new ServerSearchDialog(fan.service(), one, null,
+                    themeManager, new SearchMemory(), cache);
+            ref.set(dialog);
+            assertEquals(List.of("Old"), cache.get(one.servers().get(0).baseUrl())
+                    .resourceTypes());
+            dialog.connectButton().fire();
+        });
+        awaitCapabilityRead(fan, 1, () -> ref.get().connectButton());
+        runOnFxThread(() -> {
+            assertEquals(List.of("Patient"), cache.get(one.servers().get(0).baseUrl())
+                    .resourceTypes(), "the click must replace the cached list with a fresh read");
+            ref.get().connectButton().fire();
+        });
+        awaitCapabilityRead(fan, 2, () -> ref.get().connectButton());
+        runOnFxThread(() -> ref.get().close());
+    }
+
+    @Test
+    @DisplayName("Load capabilities in Open always reads the server, even with a cached list")
+    void openLoadCapabilitiesBypassesTheCache() throws Exception {
+        Fanout fan = new Fanout();
+        FhirServerManager one = new FhirServerManager();
+        one.add(ServerDefinition.named("Cached", "https://cached.example.org/fhir").build());
+        ServerCapabilitiesCache cache = new ServerCapabilitiesCache();
+        cache.put(one.servers().get(0).baseUrl(),
+                new ServerCapabilities("4.0.1", List.of("Old"), false));
+
+        AtomicReference<OpenFromServerDialog> ref = new AtomicReference<>();
+        runOnFxThread(() -> {
+            OpenFromServerDialog dialog = new OpenFromServerDialog(fan.service(), one, null,
+                    new SearchMemory(), cache);
+            ref.set(dialog);
+            dialog.loadCapabilitiesButton().fire();
+        });
+        awaitCapabilityRead(fan, 1, () -> ref.get().loadCapabilitiesButton());
+        runOnFxThread(() -> {
+            assertEquals(List.of("Patient"), ref.get().typeBox().getItems(),
+                    "the fresh list must replace the cached types in the type box");
+            ref.get().loadCapabilitiesButton().fire();
+        });
+        awaitCapabilityRead(fan, 2, () -> ref.get().loadCapabilitiesButton());
+        runOnFxThread(() -> ref.get().close());
+    }
+
+    @Test
+    @DisplayName("A failed search from the old server does not warn after the server changed")
+    void staleSearchFailureIsIgnored() throws Exception {
+        FhirServerManager two = new FhirServerManager();
+        two.add(ServerDefinition.named("First", "https://first.example.org/fhir").build());
+        two.add(ServerDefinition.named("Second", "https://second.example.org/fhir").build());
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        FhirServerService stubService = new FhirServerService(new FhirServerPluginRegistry()) {
+            @Override
+            public com.spiraleyes.fhirviewer.server.SearchResultPage search(
+                    FhirServerConfiguration ignored, SearchRequest request) {
+                started.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IllegalStateException("old server failed");
+            }
+        };
+        AtomicReference<ServerSearchDialog> ref = new AtomicReference<>();
+        runOnFxThread(() -> {
+            ServerSearchDialog dialog = new ServerSearchDialog(stubService, two, null,
+                    themeManager, new SearchMemory());
+            ref.set(dialog);
+            dialog.simulateCapabilitiesArriving(List.of("Patient"));
+            dialog.searchButton().fire();
+        });
+        assertTrue(started.await(10, TimeUnit.SECONDS), "the search never started");
+        runOnFxThread(() -> ref.get().serverBox().getSelectionModel().select(1));
+        release.countDown();
+        Thread.sleep(300);
+        runOnFxThread(() -> {
+            assertEquals(" ", ref.get().statusText(),
+                    "a failure from the server left behind must not become the new server's warning");
+            assertFalse(ref.get().searchButton().isDisabled(),
+                    "the new server's Search button must stay usable after the old answer arrives");
+            ref.get().close();
+        });
+    }
+
+    @Test
+    @DisplayName("A new search clears old rows, and a failed search leaves none to open")
+    void newSearchClearsStaleRows() throws Exception {
+        CountDownLatch secondStarted = new CountDownLatch(1);
+        CountDownLatch releaseSecond = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        FhirServerService stubService = new FhirServerService(new FhirServerPluginRegistry()) {
+            @Override
+            public com.spiraleyes.fhirviewer.server.SearchResultPage search(
+                    FhirServerConfiguration ignored, SearchRequest request) {
+                if (calls.getAndIncrement() == 0) {
+                    Patient patient = new Patient();
+                    patient.setId("Patient/1");
+                    return new com.spiraleyes.fhirviewer.server.SearchResultPage(List.of(patient), 1,
+                            new com.spiraleyes.fhirviewer.server.SearchPageLinks(
+                                    null, null, null, null, null));
+                }
+                secondStarted.countDown();
+                try {
+                    releaseSecond.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IllegalStateException("second search failed");
+            }
+        };
+        AtomicReference<OpenFromServerDialog> ref = new AtomicReference<>();
+        runOnFxThread(() -> {
+            OpenFromServerDialog dialog = new OpenFromServerDialog(stubService, manager, null,
+                    new SearchMemory());
+            ref.set(dialog);
+            dialog.typeBox().setValue("Patient");
+            dialog.searchButtonForTest().fire();
+        });
+        waitUntil("the first search results never arrived", () -> {
+            AtomicInteger rows = new AtomicInteger();
+            try {
+                runOnFxThread(() -> {
+                    rows.set(ref.get().resultsForTest().getItems().size());
+                    if (rows.get() == 1) {
+                        ref.get().resultsForTest().getSelectionModel().select(0);
+                    }
+                });
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            return rows.get() == 1;
+        });
+        runOnFxThread(() -> ref.get().searchButtonForTest().fire());
+        assertTrue(secondStarted.await(10, TimeUnit.SECONDS), "the second search never started");
+        runOnFxThread(() -> {
+            assertTrue(ref.get().resultsForTest().getItems().isEmpty(),
+                    "old rows must be cleared as soon as a new search starts");
+            assertNull(ref.get().resultsForTest().getSelectionModel().getSelectedItem(),
+                    "the old row selection must not survive into the new search");
+        });
+        releaseSecond.countDown();
+        waitUntil("the second search failure never arrived",
+                () -> ref.get().statusText().contains("second search failed"));
+        runOnFxThread(() -> {
+            assertTrue(ref.get().resultsForTest().getItems().isEmpty(),
+                    "a failed search must not leave old rows openable");
+            ref.get().close();
+        });
+    }
+
+    @Test
+    @DisplayName("Typing an id clears the stale row selection and opens the typed resource")
+    void typingAnIdClearsStaleSelection() throws Exception {
+        FhirServerService stubService = new FhirServerService(new FhirServerPluginRegistry()) {
+            @Override
+            public org.hl7.fhir.instance.model.api.IBaseResource read(
+                    FhirServerConfiguration ignored, String type, String id) {
+                Patient patient = new Patient();
+                patient.setId(type + "/" + id);
+                return patient;
+            }
+        };
+        AtomicReference<OpenFromServerDialog> ref = new AtomicReference<>();
+        runOnFxThread(() -> {
+            OpenFromServerDialog dialog = new OpenFromServerDialog(stubService, manager, null,
+                    new SearchMemory());
+            ref.set(dialog);
+            dialog.typeBox().setValue("Patient");
+            Patient row = new Patient();
+            row.setId("Patient/123");
+            dialog.resultsForTest().getItems().setAll(List.of(row));
+            dialog.resultsForTest().getSelectionModel().select(0);
+            assertNotNull(dialog.resultsForTest().getSelectionModel().getSelectedItem());
+            dialog.idFieldForTest().setText("456");
+            assertNull(dialog.resultsForTest().getSelectionModel().getSelectedItem(),
+                    "typing an id must drop the stale row selection so Open reads what was typed");
+            assertFalse(dialog.openButtonForTest().isDisabled(),
+                    "a typed type and id must enable Open");
+            dialog.openButtonForTest().fire();
+        });
+        waitUntil("the typed read never returned", () -> ref.get().getResult() != null);
+        OpenFromServerDialog.Outcome outcome = ref.get().getResult();
+        assertEquals("Patient", outcome.resourceType());
+        assertEquals("456", outcome.resourceId());
+    }
+
+    @Test
+    @DisplayName("A typed read refuses a resource that does not match the requested target")
+    void typedReadRejectsMismatchedResource() throws Exception {
+        FhirServerService stubService = new FhirServerService(new FhirServerPluginRegistry()) {
+            @Override
+            public org.hl7.fhir.instance.model.api.IBaseResource read(
+                    FhirServerConfiguration ignored, String type, String id) {
+                Patient patient = new Patient();
+                patient.setId("Patient/999");
+                return patient;
+            }
+        };
+        AtomicReference<OpenFromServerDialog> ref = new AtomicReference<>();
+        runOnFxThread(() -> {
+            OpenFromServerDialog dialog = new OpenFromServerDialog(stubService, manager, null,
+                    new SearchMemory());
+            ref.set(dialog);
+            dialog.typeBox().setValue("Patient");
+            dialog.idFieldForTest().setText("123");
+            dialog.openButtonForTest().fire();
+        });
+        waitUntil("the mismatch was never reported", () -> ref.get().statusText().contains("Patient/999"));
+        runOnFxThread(() -> {
+            assertNull(ref.get().getResult(),
+                    "a resource that does not match the request must not open, or Save writes to the wrong URL");
+            ref.get().close();
+        });
+    }
+
+    /** A stub service that counts capability reads and answers with one fixed list. */
+    private static final class Fanout {
+        private final AtomicInteger reads = new AtomicInteger();
+
+        FhirServerService service() {
+            return new FhirServerService(new FhirServerPluginRegistry()) {
+                @Override
+                public ServerCapabilities capabilities(FhirServerConfiguration ignored) {
+                    reads.incrementAndGet();
+                    return new ServerCapabilities("4.0.1", List.of("Patient"), false);
+                }
+            };
+        }
+    }
+
+    private static void awaitCapabilityRead(Fanout fan, int expected,
+            java.util.function.Supplier<Button> button) throws Exception {
+        waitUntil("capability read did not finish", () -> {
+            if (fan.reads.get() < expected) {
+                return false;
+            }
+            boolean[] enabled = {false};
+            try {
+                runOnFxThread(() -> enabled[0] = !button.get().isDisabled());
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            return enabled[0];
+        });
+        assertEquals(expected, fan.reads.get());
     }
 
     /**

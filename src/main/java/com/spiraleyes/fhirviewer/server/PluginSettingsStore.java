@@ -208,7 +208,20 @@ public final class PluginSettingsStore {
         if (stored == null || stored.isBlank()) {
             return locked.withCredentials(locked.userName(), null);
         }
-        return locked.withCredentials(locked.userName(), secretBox.decrypt(passphrase, stored));
+        String binding = bindingOf(locked.key(), locked.baseUrl());
+        return locked.withCredentials(locked.userName(),
+                secretBox.decrypt(passphrase, stored, binding));
+    }
+
+    /**
+     * The value a stored password is bound to: the entry key and its normalised URL.
+     *
+     * <p>Copying a ciphertext to another entry, or changing the URL beside it, makes the
+     * value fail to decrypt instead of silently applying to a server it was not saved for.</p>
+     */
+    private static String bindingOf(String key, String baseUrl) {
+        return (key == null ? "" : key) + "\n"
+                + (baseUrl == null || baseUrl.isBlank() ? "" : normalizeUrl(baseUrl));
     }
 
     /**
@@ -264,7 +277,8 @@ public final class PluginSettingsStore {
         if (stored == null || stored.isBlank()) {
             return locked.withCredentials(locked.userName(), null);
         }
-        String password = secretBox.decrypt(passphrase, stored);
+        String password = secretBox.decrypt(passphrase, stored,
+                bindingOf(locked.key(), locked.baseUrl()));
         return locked.withCredentials(locked.userName(), password);
     }
 
@@ -283,7 +297,8 @@ public final class PluginSettingsStore {
         String password = settings.password();
         String encrypted = password == null || password.isEmpty()
                 ? null
-                : secretBox.encrypt(passphrase, password);
+                : secretBox.encrypt(passphrase, password,
+                        bindingOf(settings.key(), settings.baseUrl()));
         all.put(settings.key(), new PluginSettings(
                 settings.pluginId(),
                 settings.baseUrl(),

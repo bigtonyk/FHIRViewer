@@ -19,6 +19,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
+import com.spiraleyes.fhirviewer.util.FileSupport;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 /**
@@ -84,6 +86,7 @@ public class WorkspaceRecoveryService {
         this.recoveryDir = userHome.resolve(".fhirviewer-recovery");
         try {
             Files.createDirectories(recoveryDir);
+            FileSupport.restrictDirectoryToOwner(recoveryDir);
         } catch (IOException e) {
             LOG.warn("Could not create the recovery directory {}: {}", recoveryDir, e.getMessage());
         }

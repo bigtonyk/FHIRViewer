@@ -1,5 +1,6 @@
 package com.spiraleyes.fhirviewer.workspace;
 
+import com.spiraleyes.fhirviewer.server.RequestHeaders;
 import com.spiraleyes.fhirviewer.server.ServerAuthKind;
 import com.spiraleyes.fhirviewer.server.rest.RestMethod;
 import com.spiraleyes.fhirviewer.ui.RestConsoleState;
@@ -35,12 +36,11 @@ public class RestWorkbenchWorkspaceStateProvider implements WorkspaceStateProvid
             out.put("baseUrl", state.baseUrl());
             out.put("path", state.path());
             out.put("parameters", toList(state.parameters()));
-            out.put("headers", toList(state.headers()));
+            out.put("headers", toList(safeHeaders(state.headers())));
             out.put("contentType", state.contentType());
             out.put("authKind", state.authKind() == null ? null : state.authKind().name());
-            out.put("userName", state.userName());
-            // Deliberately NOT captured: password, token (the remembered console
-            // password field is also a credential), and the request body.
+            // Deliberately NOT captured: the user name, password, token (the remembered
+            // console password field is also a credential), and the request body.
         } catch (Exception ignored) {
             // Preferences unavailable — workspace still opens
         }
@@ -90,6 +90,18 @@ public class RestWorkbenchWorkspaceStateProvider implements WorkspaceStateProvid
 
     private static String asString(Object o) {
         return o == null ? null : String.valueOf(o);
+    }
+
+    /** Drops header rows whose name could carry a credential. */
+    private static List<RestParameterList.Parameter> safeHeaders(
+            List<RestParameterList.Parameter> headers) {
+        List<RestParameterList.Parameter> safe = new java.util.ArrayList<>();
+        for (RestParameterList.Parameter header : headers) {
+            if (!RequestHeaders.isSecretLike(header.name())) {
+                safe.add(header);
+            }
+        }
+        return safe;
     }
 
     @SuppressWarnings("unchecked")

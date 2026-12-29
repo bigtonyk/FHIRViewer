@@ -63,6 +63,19 @@ class ConnectionsWorkspaceStateProviderTest {
     }
 
     @Test
+    void extraHeadersDropSecretLikeNames() {
+        Map<String, String> safe = ConnectionsWorkspaceStateProvider.safeExtraHeaders(Map.of(
+                "Accept", "application/fhir+json",
+                "X-Custom", "kept",
+                "Authorization", "Bearer secret",
+                "X-Api-Key", "key-value",
+                "X-Vendor-Token", "token-value",
+                "Ocp-Apim-Subscription-Key", "subscription-key"));
+        assertEquals(Map.of("Accept", "application/fhir+json", "X-Custom", "kept"), safe,
+                "a header that could carry a credential must not reach a workspace archive");
+    }
+
+    @Test
     void captureWithMissingPluginStillReturnsServerData() {
         FhirServerManager manager = new FhirServerManager();
         ServerDefinition def = ServerDefinition.named("Orphaned", "https://gone.example.org/fhir")

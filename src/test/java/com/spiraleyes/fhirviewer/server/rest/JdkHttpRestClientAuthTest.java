@@ -226,10 +226,14 @@ public class JdkHttpRestClientAuthTest {
     void crossOriginRedirectDropsCredentials() throws Exception {
         AtomicReference<String> targetAuth = new AtomicReference<>();
         AtomicReference<String> targetApiKey = new AtomicReference<>();
+        AtomicReference<String> targetVendorKey = new AtomicReference<>();
+        AtomicReference<String> targetAccept = new AtomicReference<>();
         HttpServer target = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         target.createContext("/target", exchange -> {
             targetAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
             targetApiKey.set(exchange.getRequestHeaders().getFirst("X-Api-Key"));
+            targetVendorKey.set(exchange.getRequestHeaders().getFirst("X-Vendor-Key"));
+            targetAccept.set(exchange.getRequestHeaders().getFirst("Accept"));
             respondOk(exchange);
         });
         target.start();
@@ -250,6 +254,8 @@ public class JdkHttpRestClientAuthTest {
             RestResponse response = client.execute(RestRequest
                     .builder(RestMethod.GET, "redirect")
                     .header("X-Api-Key", "key-123")
+                    .header("X-Vendor-Key", "vendor-key-456")
+                    .header("Accept", "application/fhir+json")
                     .build());
             assertTrue(response.isSuccess(), "HTTP " + response.statusCode());
         } finally {
@@ -262,6 +268,10 @@ public class JdkHttpRestClientAuthTest {
         assertNull(targetAuth.get(), "a cross-origin redirect must not carry the bearer token");
         assertNull(targetApiKey.get(),
                 "credential-like request headers must not follow a cross-origin redirect");
+        assertNull(targetVendorKey.get(),
+                "a header outside the secret-name list must not follow a cross-origin redirect");
+        assertEquals("application/fhir+json", targetAccept.get(),
+                "a safe standard header still follows a cross-origin redirect");
     }
 
     @Test

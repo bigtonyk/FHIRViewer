@@ -3,6 +3,7 @@ package com.spiraleyes.fhirviewer.workspace;
 import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.server.FhirServerManager;
 import com.spiraleyes.fhirviewer.server.FhirServerPluginRegistry;
+import com.spiraleyes.fhirviewer.server.RequestHeaders;
 import com.spiraleyes.fhirviewer.server.ServerDefinition;
 import com.spiraleyes.fhirviewer.server.StandardFhirRestPlugin;
 
@@ -58,7 +59,7 @@ public class ConnectionsWorkspaceStateProvider implements WorkspaceStateProvider
             entry.put("fhirVersion", s.fhirVersion());
             entry.put("pluginId", s.pluginId());
             entry.put("timeoutMillis", s.timeoutMillis());
-            entry.put("extraHeaders", s.extraHeaders());
+            entry.put("extraHeaders", safeExtraHeaders(s.extraHeaders()));
             entry.put("writeProtected", s.writeProtected());
             entry.put("credentialKey", s.credentialKey());
             String key = entry.get("name") == null
@@ -120,6 +121,20 @@ public class ConnectionsWorkspaceStateProvider implements WorkspaceStateProvider
             // Added to the list only: no connection is opened and nothing is saved.
             LOG.info("Workspace restore: added " + added + " configured server(s)");
         }
+    }
+
+    /** Extra headers without any name that could carry a credential. */
+    static Map<String, String> safeExtraHeaders(Map<String, String> headers) {
+        Map<String, String> safe = new LinkedHashMap<>();
+        if (headers == null) {
+            return safe;
+        }
+        for (Map.Entry<String, String> header : headers.entrySet()) {
+            if (header.getKey() != null && !RequestHeaders.isSecretLike(header.getKey())) {
+                safe.put(header.getKey(), header.getValue());
+            }
+        }
+        return safe;
     }
 
     private static String text(Object value, String fallback) {

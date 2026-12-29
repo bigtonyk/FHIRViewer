@@ -185,6 +185,45 @@ public class StandardFhirRestPluginTest {
     }
 
     @Test
+    @DisplayName("The HAPI client does not follow a redirect with the session's credentials")
+    void hApiClientDoesNotFollowRedirectsWithCredentials() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger reached =
+                new java.util.concurrent.atomic.AtomicInteger();
+        HttpServer target = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        target.createContext("/", exchange -> {
+            reached.incrementAndGet();
+            byte[] bytes = PATIENT_JSON.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/fhir+json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (java.io.OutputStream out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+        target.start();
+        HttpServer source = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        source.createContext("/", exchange -> {
+            exchange.getResponseHeaders().set("Location", "http://127.0.0.1:"
+                    + target.getAddress().getPort() + "/fhir/Patient/example-1");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        source.start();
+        try {
+            String sourceUrl = "http://127.0.0.1:" + source.getAddress().getPort() + "/fhir";
+            ServerDefinition definition = ServerDefinition.named("Redirects", sourceUrl).build();
+            ServerSession authenticated = new ServerSession(definition,
+                    new BearerServerAuthentication("tok-secret"));
+            assertThrows(ServerOperationException.class,
+                    () -> plugin.read(authenticated, "Patient", "example-1"));
+            assertEquals(0, reached.get(),
+                    "a redirect must not be followed with the bearer token");
+        } finally {
+            source.stop(0);
+            target.stop(0);
+        }
+    }
+
+    @Test
     @DisplayName("A missing resource surfaces as NOT_FOUND and a dead server as UNREACHABLE")
     void mapsErrors() {
         ServerOperationException missing = org.junit.jupiter.api.Assertions.assertThrows(

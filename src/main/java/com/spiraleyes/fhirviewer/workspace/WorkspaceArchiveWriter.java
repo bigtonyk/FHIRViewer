@@ -1,6 +1,7 @@
 package com.spiraleyes.fhirviewer.workspace;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.spiraleyes.fhirviewer.util.FileSupport;
 
 import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -31,6 +32,9 @@ public final class WorkspaceArchiveWriter {
                 writeEntry(zos, "manifest.json", MAPPER.writeValueAsBytes(new Manifest(metadata.schemaVersion())));
                 writeEntry(zos, "workspace.json", MAPPER.writeValueAsBytes(metadata));
             }
+            // Workspace state can include server names, user names and paths, so the file
+            // is readable by its owner only where the file system supports it.
+            FileSupport.restrictFileToOwner(tmp);
             try {
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING,
                         StandardCopyOption.ATOMIC_MOVE);

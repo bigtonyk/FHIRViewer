@@ -18,10 +18,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
-import java.util.Set;
 import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
@@ -34,6 +31,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
+import com.spiraleyes.fhirviewer.util.FileSupport;
 
 /**
  * Lets a running FHIRViewer window receive a start request from a second process, so the
@@ -303,7 +301,7 @@ public final class SingleInstance implements AutoCloseable {
         Path lockFile = lockFileFor(instanceFile);
         lockChannel = FileChannel.open(lockFile,
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-        restrictToOwner(lockFile);
+        FileSupport.restrictFileToOwner(lockFile);
         try {
             fileLock = lockChannel.tryLock();
         } catch (OverlappingFileLockException heldByThisJvm) {
@@ -320,7 +318,7 @@ public final class SingleInstance implements AutoCloseable {
             Files.writeString(temporary, content, StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
                     StandardOpenOption.WRITE);
-            restrictToOwner(temporary);
+            FileSupport.restrictFileToOwner(temporary);
             try {
                 Files.move(temporary, instanceFile, StandardCopyOption.REPLACE_EXISTING,
                         StandardCopyOption.ATOMIC_MOVE);
@@ -533,22 +531,6 @@ public final class SingleInstance implements AutoCloseable {
                 // Closing is best effort.
             }
             lockChannel = null;
-        }
-    }
-
-    /**
-     * Makes the instance file readable and writable by this user only, where the file system
-     * supports POSIX permissions. The file holds the token that authorizes forwarded opens.
-     */
-    private static void restrictToOwner(Path path) {
-        try {
-            if (!Files.getFileStore(path).supportsFileAttributeView("posix")) {
-                return;
-            }
-            Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString("rw-------");
-            Files.setPosixFilePermissions(path, ownerOnly);
-        } catch (IOException | RuntimeException ignored) {
-            // Best effort: a file system without POSIX permissions keeps its defaults.
         }
     }
 

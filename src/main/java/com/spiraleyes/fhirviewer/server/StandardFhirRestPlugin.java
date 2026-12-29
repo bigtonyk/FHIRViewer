@@ -34,6 +34,8 @@ import ca.uhn.fhir.rest.gclient.ICriterion;
 import ca.uhn.fhir.rest.gclient.StringClientParam;
 import ca.uhn.fhir.rest.server.exceptions.BaseServerResponseException;
 
+import org.apache.http.impl.client.HttpClientBuilder;
+
 /**
  * The standard FHIR REST plugin: metadata, search, read and the write verbs over plain
  * FHIR REST, plus PATCH and {@code $}-operations.
@@ -324,6 +326,19 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
     public StandardFhirRestPlugin(FhirContext context) {
         this.context = Objects.requireNonNull(context, "context");
         this.outcomeParser = new RestOutcomeParser(context);
+        // HAPI builds the actual request client from the context's factory, not from the
+        // one passed to newGenericClient, so the redirect guard must sit on the context.
+        this.context.setRestfulClientFactory(noRedirectFactory(context));
+    }
+
+    /** HAPI client factory that never follows a redirect carrying session credentials. */
+    private static ApacheRestfulClientFactory noRedirectFactory(FhirContext context) {
+        return new ApacheRestfulClientFactory(context) {
+            @Override
+            protected HttpClientBuilder getHttpClientBuilder() {
+                return super.getHttpClientBuilder().disableRedirectHandling();
+            }
+        };
     }
 
     @Override
@@ -993,7 +1008,7 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
     private ApacheRestfulClientFactory factoryFor(FhirServerConfiguration server) {
         int timeout = effectiveTimeoutMillis(server);
         return factories.computeIfAbsent(timeout, millis -> {
-            ApacheRestfulClientFactory factory = new ApacheRestfulClientFactory(context);
+            ApacheRestfulClientFactory factory = noRedirectFactory(context);
             factory.setSocketTimeout(millis);
             factory.setConnectTimeout(millis);
             // Stated rather than left to the library default: ONCE means the factory

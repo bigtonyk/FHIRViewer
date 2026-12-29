@@ -7,7 +7,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Base64;
+import java.util.Properties;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -86,6 +92,80 @@ public class PluginSettingsStoreTest {
         store.save(new PluginSettings(FIRELY, URL, "alice", "s3cret"), "right");
 
         assertThrows(SecretBoxException.class, () -> store.unlock(FIRELY, "wrong"));
+    }
+
+    @Test
+    @DisplayName("A stored password only decrypts for the entry it was saved under")
+    void storedPasswordIsBoundToItsEntry() throws Exception {
+        Path file = tempSettings();
+        PluginSettingsStore store = new PluginSettingsStore(file);
+        FhirServerConfiguration first = ServerDefinition.named("First", URL).build();
+        FhirServerConfiguration second = ServerDefinition.named("Second", URL).build();
+        store.save(new PluginSettings(FIRELY, URL, "alice", "s3cret",
+                first.credentialKey()), "pass phrase");
+        store.save(new PluginSettings(FIRELY, URL, "bob", "hunter2",
+                second.credentialKey()), "pass phrase");
+
+        assertTrue(Files.readString(file).contains("v2$"),
+                "new values must be bound to their entry");
+        Properties properties = new Properties();
+        try (Reader in = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            properties.load(in);
+        }
+        String firstSecret = properties.getProperty(first.credentialKey() + ".password");
+        properties.setProperty(second.credentialKey() + ".password", firstSecret);
+        try (Writer out = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
+            properties.store(out, null);
+        }
+
+        assertThrows(SecretBoxException.class,
+                () -> store.unlockForServer(second, "pass phrase"),
+                "a ciphertext moved to another entry must not decrypt there");
+        assertEquals("s3cret", store.unlockForServer(first, "pass phrase").password(),
+                "the entry it was saved under still decrypts");
+    }
+
+    @Test
+    @DisplayName("A password saved in the older unbound format still decrypts")
+    void legacyV1PasswordStillDecrypts() throws Exception {
+        Path file = tempSettings();
+        Properties properties = new Properties();
+        properties.setProperty(FIRELY + ".baseUrl", URL);
+        properties.setProperty(FIRELY + ".userName", "alice");
+        properties.setProperty(FIRELY + ".password", legacyV1("pass phrase", "old-secret"));
+        try (Writer out = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
+            properties.store(out, null);
+        }
+
+        PluginSettingsStore store = new PluginSettingsStore(file);
+        assertEquals("old-secret", store.unlock(FIRELY, "pass phrase").password(),
+                "an existing v1 value must keep working after the upgrade");
+    }
+
+    /** Builds a v1 value the way the older SecretBox did, without the entry binding. */
+    private static String legacyV1(String passphrase, String secret) throws Exception {
+        byte[] salt = new byte[16];
+        byte[] iv = new byte[12];
+        java.security.SecureRandom random = new java.security.SecureRandom();
+        random.nextBytes(salt);
+        random.nextBytes(iv);
+        javax.crypto.spec.PBEKeySpec spec =
+                new javax.crypto.spec.PBEKeySpec(passphrase.toCharArray(), salt, 210_000, 256);
+        byte[] derived;
+        try {
+            derived = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                    .generateSecret(spec).getEncoded();
+        } finally {
+            spec.clearPassword();
+        }
+        javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,
+                new javax.crypto.spec.SecretKeySpec(derived, "AES"),
+                new javax.crypto.spec.GCMParameterSpec(128, iv));
+        byte[] ciphertext = cipher.doFinal(secret.getBytes(StandardCharsets.UTF_8));
+        Base64.Encoder base64 = Base64.getEncoder();
+        return "v1$" + base64.encodeToString(salt) + '$' + base64.encodeToString(iv) + '$'
+                + base64.encodeToString(ciphertext);
     }
 
     @Test

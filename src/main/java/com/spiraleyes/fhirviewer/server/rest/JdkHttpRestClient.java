@@ -12,8 +12,10 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -63,6 +65,14 @@ public final class JdkHttpRestClient implements RestClient {
 
     /** How many redirect hops one request may follow before the last answer is returned. */
     private static final int MAX_REDIRECTS = 5;
+
+    /**
+     * Request headers that may follow a cross-origin redirect. Every other caller
+     * header is dropped, because a vendor mechanism can put a secret in any header
+     * name and a fixed list of secret names cannot know them all.
+     */
+    private static final Set<String> CROSS_ORIGIN_SAFE_HEADERS = Set.of(
+            "accept", "accept-language", "accept-encoding", "content-type", "user-agent");
 
     /** Largest response body this client will read, enforced while streaming. */
     public static final long MAX_RESPONSE_BYTES = 32L * 1024 * 1024;
@@ -308,11 +318,11 @@ public final class JdkHttpRestClient implements RestClient {
         // administration URL on another origin does not receive them, and a cross-host
         // redirect cannot carry them away either.
         boolean includeAuthentication = sameOrigin(base, current);
-        boolean stripRequestSecrets = false;
+        boolean crossOrigin = false;
         RestMethod method = request.method();
         String body = request.body();
         HttpRequest httpRequest = toHttpRequest(request, current, method, body,
-                includeAuthentication, stripRequestSecrets);
+                includeAuthentication, crossOrigin);
         long started = System.currentTimeMillis();
         try {
             HttpResponse<InputStream> response =
@@ -345,7 +355,7 @@ public final class JdkHttpRestClient implements RestClient {
                     }
                     // A redirect to another origin must not receive credentials.
                     includeAuthentication = false;
-                    stripRequestSecrets = true;
+                    crossOrigin = true;
                 }
                 if (response.statusCode() == 303
                         || ((response.statusCode() == 301 || response.statusCode() == 302)
@@ -357,7 +367,7 @@ public final class JdkHttpRestClient implements RestClient {
                 response.body().close();
                 current = next;
                 httpRequest = toHttpRequest(request, current, method, body,
-                        includeAuthentication, stripRequestSecrets);
+                        includeAuthentication, crossOrigin);
                 response = httpClient.send(httpRequest,
                         HttpResponse.BodyHandlers.ofInputStream());
                 redirects++;
@@ -439,7 +449,7 @@ public final class JdkHttpRestClient implements RestClient {
      * be silently overruled by the session's credentials.
      */
     private HttpRequest toHttpRequest(RestRequest request, URI uri, RestMethod method,
-            String body, boolean includeAuthentication, boolean stripRequestSecrets) {
+            String body, boolean includeAuthentication, boolean crossOrigin) {
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(uri)
                 .timeout(timeout);
@@ -448,7 +458,8 @@ public final class JdkHttpRestClient implements RestClient {
                     values.forEach(value -> builder.header(name, value)));
         }
         request.headers().asMap().forEach((name, values) -> {
-            if (stripRequestSecrets && RequestHeaders.isSecret(name)) {
+            if (crossOrigin
+                    && !CROSS_ORIGIN_SAFE_HEADERS.contains(name.toLowerCase(Locale.ROOT))) {
                 return;
             }
             // setHeader once to clear whatever the client applied under this name, then

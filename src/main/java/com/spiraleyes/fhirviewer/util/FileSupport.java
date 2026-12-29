@@ -7,6 +7,9 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Set;
 
 /**
  * Small helpers for reading and writing resource files.
@@ -71,6 +74,34 @@ public final class FileSupport {
                 // Best effort cleanup; the original failure is the one to report.
             }
             throw failure;
+        }
+    }
+
+    /**
+     * Makes a file readable and writable by its owner only, where the file system supports
+     * POSIX permissions. Best effort on other systems.
+     */
+    public static void restrictFileToOwner(Path path) {
+        restrictToOwner(path, "rw-------");
+    }
+
+    /**
+     * Makes a directory usable by its owner only, where the file system supports POSIX
+     * permissions. Best effort on other systems.
+     */
+    public static void restrictDirectoryToOwner(Path path) {
+        restrictToOwner(path, "rwx------");
+    }
+
+    private static void restrictToOwner(Path path, String permissions) {
+        try {
+            if (!Files.getFileStore(path).supportsFileAttributeView("posix")) {
+                return;
+            }
+            Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString(permissions);
+            Files.setPosixFilePermissions(path, ownerOnly);
+        } catch (IOException | RuntimeException ignored) {
+            // Best effort: a file system without POSIX permissions keeps its defaults.
         }
     }
 

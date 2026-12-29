@@ -136,6 +136,8 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
     /** The call in flight, and whether the dialog has already closed. */
     private BackgroundTasks.Running running;
     private boolean closed;
+    /** Increases for every new request, so a late answer cannot touch the dialog. */
+    private long operationId;
 
     /** Holds the status label and the spinner; assigned while the content is built. */
     private Region busyRegion;
@@ -148,8 +150,9 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
     /**
      * Creates the dialog with a cache of what servers advertise.
      *
-     * <p>Shared with the search screen through {@code MainWindow}, so the two do not each
-     * re-read a CapabilityStatement the other has already read.</p>
+     * <p>Shared with the search screen through {@code MainWindow}, so a screen that
+     * restores its last search can reuse a list already read. This screen's Load
+     * capabilities button still reads the server and updates the cache.</p>
      */
     public OpenFromServerDialog(FhirServerService serverService, FhirServerManager serverManager,
             FhirServerConfiguration preselected, SearchMemory memory,
@@ -197,9 +200,7 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         restoreLastSearch();
         setOnHidden(event -> {
             closed = true;
-            if (running != null) {
-                running.cancel();
-            }
+            cancelRunning();
         });
     }
 
@@ -288,6 +289,8 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
             // The advertised types and results belong to the server selected before, so they
             // are dropped when it changes. The type itself is kept: it is usually the same
             // on the new server, and clearing it would silently change what is searched.
+            cancelRunning();
+            setBusy(false, null);
             typeBox.getItems().clear();
             results.getItems().clear();
             results.getSelectionModel().clearSelection();
@@ -361,8 +364,22 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
 
         // Search can only be offered once there is a type to search, whether it was
         // typed or picked from the list. An editable combo's editor is the text field.
-        typeBox.valueProperty().addListener((obs, old, text) -> searchButton.setDisable(
-                busy || text == null || text.isBlank()));
+        typeBox.valueProperty().addListener((obs, old, text) -> {
+            searchButton.setDisable(busy || text == null || text.isBlank());
+            if (!Objects.equals(old, text)) {
+                results.getSelectionModel().clearSelection();
+            }
+            updateOpenButton();
+        });
+        // Typing a type or an id asks for that resource, not the row selected before.
+        typeBox.getEditor().textProperty().addListener((obs, old, text) -> {
+            results.getSelectionModel().clearSelection();
+            updateOpenButton();
+        });
+        idField.textProperty().addListener((obs, old, text) -> {
+            results.getSelectionModel().clearSelection();
+            updateOpenButton();
+        });
 
         HBox statusBar = new HBox(8, progress, status);
         statusBar.setPadding(new Insets(6, 12, 6, 12));
@@ -438,6 +455,21 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         return serverBox;
     }
 
+    /** The id field, for tests. */
+    TextField idFieldForTest() {
+        return idField;
+    }
+
+    /** The Search button, for tests. */
+    Button searchButtonForTest() {
+        return searchButton;
+    }
+
+    /** The status line, for tests. */
+    String statusText() {
+        return status.getText();
+    }
+
     /** Enables Open when a row is chosen or both a type and an id are given. */
     private void updateOpenButton() {
         if (openButton == null) {
@@ -474,14 +506,17 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
 
         StackPane stack = new StackPane(table, hint);
         stack.setAlignment(Pos.CENTER);
-        table.itemsProperty().addListener(
-                (obs, old, items) -> hint.setVisible(items == null || items.isEmpty()));
-        hint.setVisible(true);
+        table.getItems().addListener((javafx.collections.ListChangeListener<IBaseResource>) change ->
+                hint.setVisible(table.getItems().isEmpty()));
+        hint.setVisible(table.getItems().isEmpty());
         return stack;
     }
 
     /** Reads the typed type/id, so a user who knows the id never needs to search. */
     private void readTypedResource() {
+        if (busy) {
+            return;
+        }
         FhirServerConfiguration server = serverBox.getValue();
         IBaseResource selected = results.getSelectionModel().getSelectedItem();
         String type = currentType();
@@ -501,15 +536,27 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         setBusy(true, "Reading " + type + "/" + id + " ...");
         run(() -> new Attempt<>(serverService.read(server, type, id), null), attempt -> {
             setBusy(false, null);
+            if (serverBox.getValue() != server) {
+                return;
+            }
             if (!attempt.succeeded()) {
                 reportFailure(attempt.failure());
                 return;
             }
-            if (attempt.value() == null) {
+            IBaseResource resource = attempt.value();
+            if (resource == null) {
                 reportFailure("The server returned nothing for " + type + "/" + id + ".");
                 return;
             }
-            setResult(new Outcome(server, type, id, attempt.value()));
+            // The origin a later save writes to must name the resource the server sent.
+            String returnedType = resource.fhirType();
+            String returnedId = idOf(resource);
+            if (!type.equals(returnedType) || !id.equals(returnedId)) {
+                reportFailure("The server returned " + returnedType + "/" + returnedId
+                        + " for " + type + "/" + id + ".");
+                return;
+            }
+            setResult(new Outcome(server, returnedType, returnedId, resource));
             close();
         });
     }
@@ -555,6 +602,12 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         SearchRequest request = new SearchRequest(type, criteria, PAGE_SIZE);
         // So reopening this screen after opening a result shows the same search again.
         memory.remember(new SearchMemory.Search(server.name(), type, criteria, PAGE_SIZE));
+        // Rows from the last query belong to that query; a failed search must not leave
+        // them openable as though they answered this one.
+        results.getSelectionModel().clearSelection();
+        results.getItems().clear();
+        resultsServer = null;
+        updateOpenButton();
         setBusy(true, "Searching " + type + " ...");
         run(() -> new Attempt<>(serverService.search(server, request), null), attempt -> {
             setBusy(false, null);
@@ -577,17 +630,15 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         });
     }
 
-    /** Loads the resource types the selected server advertises into the type box. */
+    /**
+     * Loads the resource types the selected server advertises into the type box.
+     *
+     * <p>The button is an explicit request for the advertised types, so it always reads
+     * the server, even when the cache already holds a list for it.</p>
+     */
     private void loadCapabilities() {
         FhirServerConfiguration server = serverBox.getValue();
         if (server == null) {
-            return;
-        }
-        ServerCapabilities cached = capabilitiesCache.get(server.baseUrl());
-        if (cached != null) {
-            // Already known from the search screen or an earlier visit; see
-            // ServerCapabilitiesCache for why a capability statement is not re-read.
-            applyCapabilities(server, cached);
             return;
         }
         setBusy(true, "Reading capabilities of " + server.name() + " ...");
@@ -647,21 +698,25 @@ public class OpenFromServerDialog extends Dialog<OpenFromServerDialog.Outcome> {
         // One shared implementation; see BackgroundTasks for why this is not written out
         // per dialog any more. The local Attempt is bridged to the shared one in both
         // directions so this dialog's own call sites are unchanged by the refactor.
+        long token = ++operationId;
         running = BackgroundTasks.runAttempt("fhir-open-from-server",
                 () -> work.call().toShared(),
                 shared -> {
-                    if (closed) {
+                    if (closed || token != operationId) {
                         return;
                     }
                     running = null;
-                    Attempt<T> result = Attempt.from(shared);
-                    if (result.succeeded()) {
-                        done.accept(result);
-                    } else {
-                        setBusy(false, null);
-                        reportFailure(result.failure());
-                    }
+                    done.accept(Attempt.from(shared));
                 });
+    }
+
+    /** Stops the call in flight so its late answer cannot change the dialog. */
+    private void cancelRunning() {
+        operationId++;
+        if (running != null) {
+            running.cancel();
+            running = null;
+        }
     }
 
     /**

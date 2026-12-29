@@ -270,18 +270,25 @@ final class ServerScreens {
                         capabilitiesCache);
         dialog.initOwner(owner);
         dialog.showAndWait().ifPresent(outcome -> {
-            ServerOrigin origin = ServerOrigin.of(
-                    outcome.server().pluginId(),
-                    outcome.server().baseUrl(),
-                    outcome.resourceType(),
-                    outcome.resourceId(),
-                    ServerResourceActions.versionOf(outcome.resource()));
+            String resourceType = outcome.resourceType();
+            String resourceId = outcome.resourceId();
+            boolean hasId = resourceId != null && !resourceId.isBlank();
+            // No id means the server sent no address to write back to: an origin with an
+            // empty id would let a later save create a copy by accident.
+            ServerOrigin origin = hasId
+                    ? ServerOrigin.of(
+                            outcome.server().pluginId(),
+                            outcome.server().baseUrl(),
+                            resourceType,
+                            resourceId,
+                            ServerResourceActions.versionOf(outcome.resource()))
+                    : null;
             // No raw text: what the server sent is not kept, and the server's name is not
             // resource text - passing it here is what put a label where FHIR text belongs.
             LoadedResource loaded = new LoadedResource(
                     outcome.resource(),
                     ResourceFormat.JSON,
-                    outcome.resourceType() + "/" + outcome.resourceId(),
+                    hasId ? resourceType + "/" + resourceId : resourceType,
                     null);
             document.show(loaded, origin);
         });

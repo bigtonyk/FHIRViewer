@@ -42,6 +42,28 @@ class RestWorkbenchWorkspaceStateProviderTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void captureExcludesUserNameAndSecretLikeHeaders() {
+        RestConsoleState state = new RestConsoleState(
+                "", RestMethod.GET, "https://example.org/fhir", "Patient",
+                List.of(),
+                List.of(new RestParameterList.Parameter("Authorization", "Bearer secret"),
+                        new RestParameterList.Parameter("X-Api-Key", "key-value"),
+                        new RestParameterList.Parameter("Accept", "application/fhir+json")),
+                "application/fhir+json", ServerAuthKind.BASIC, "alice", 0, 0, 0);
+        state.save();
+
+        Map<String, Object> out =
+                (Map<String, Object>) new RestWorkbenchWorkspaceStateProvider().capture();
+        assertFalse(out.containsKey("userName"),
+                "the user name is not needed in a workspace archive");
+        List<Map<String, String>> headers = (List<Map<String, String>>) out.get("headers");
+        assertEquals(1, headers.size(),
+                "a header that could carry a credential must be dropped: " + headers);
+        assertEquals("Accept", headers.get(0).get("name"));
+    }
+
+    @Test
     void restoreWithNonMapIsNoOp() {
         RestWorkbenchWorkspaceStateProvider p = new RestWorkbenchWorkspaceStateProvider();
         p.restore("not a map"); // should not throw

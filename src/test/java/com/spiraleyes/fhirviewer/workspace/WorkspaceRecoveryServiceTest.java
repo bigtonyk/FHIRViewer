@@ -38,6 +38,32 @@ class WorkspaceRecoveryServiceTest {
     }
 
     @Test
+    @DisplayName("Recovery files are readable by the owner only")
+    void recoveryFilesAreOwnerOnly() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                Files.getFileStore(dir).supportsFileAttributeView("posix"),
+                "POSIX permissions are not available on this file system");
+        WorkspaceService workspace = new WorkspaceService();
+        workspace.newWorkspace("Private");
+        WorkspaceRecoveryService recovery = recovery(workspace,
+                WorkspaceRecoveryService.CloseDecision.PROCEED, new AtomicBoolean());
+        recovery.takeSnapshotNow();
+        recovery.close();
+
+        Path recoveryDir = dir.resolve(".fhirviewer-recovery");
+        assertEquals("rwx------",
+                java.nio.file.attribute.PosixFilePermissions.toString(
+                        Files.getPosixFilePermissions(recoveryDir)),
+                "the recovery directory must not be listed by other local users");
+        List<Path> snapshots = snapshotFiles();
+        assertEquals(1, snapshots.size());
+        assertEquals("rw-------",
+                java.nio.file.attribute.PosixFilePermissions.toString(
+                        Files.getPosixFilePermissions(snapshots.get(0))),
+                "a recovery snapshot must not be readable by other local users");
+    }
+
+    @Test
     @DisplayName("A clean workspace closes without asking")
     void cleanWorkspaceDoesNotAsk() {
         AtomicBoolean asked = new AtomicBoolean();
