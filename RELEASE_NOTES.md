@@ -1,8 +1,8 @@
-# FHIR Viewer 2.1
+# FHIR Viewer 2.2
 
-The third numbered release. It adds server writes in the Scripting Console,
-SMART launch refinements, a reference explorer, a Validation Workbench, and
-faster startup with more review hardening.
+The fourth numbered release. It adds macOS downloads next to the Windows
+download: one zip for Apple silicon Macs and one for Intel Macs. The features
+are the same as in 2.1.
 
 ## Getting it
 
@@ -10,9 +10,9 @@ Download one zip for your computer, unzip it, and start the app:
 
 | Computer | Download | Start |
 |----------|----------|-------|
-| Windows | **FHIRViewer-2.1-windows.zip** | Double-click `FHIRViewer.exe`. |
-| Mac with Apple silicon (arm64) | **FHIRViewer-2.1-macos-arm64.zip** | Open `FHIRViewer.app`. |
-| Mac with Intel (x64) | **FHIRViewer-2.1-macos-x64.zip** | Open `FHIRViewer.app`. |
+| Windows | **FHIRViewer-2.2-windows.zip** | Double-click `FHIRViewer.exe`. |
+| Mac with Apple silicon (arm64) | **FHIRViewer-2.2-macos-arm64.zip** | Open `FHIRViewer.app`. |
+| Mac with Intel (x64) | **FHIRViewer-2.2-macos-x64.zip** | Open `FHIRViewer.app`. |
 
 **You do not need Java, Maven or anything else installed.** Each download
 contains the application and its own copy of the Java runtime.
@@ -22,6 +22,51 @@ cross-compile. There is still no Linux build.
 
 On macOS, the app is unsigned. macOS may refuse to open it on the first try.
 Open System Settings, then Privacy & Security, and choose **Open Anyway**.
+
+## Changes in 2.2
+
+- The release pipeline now builds the macOS app for Apple silicon (arm64) and
+  for Intel (x64), next to the Windows build, and attaches all three zips to
+  one release.
+- The macOS zip is made with `ditto`, so the symlinks and file permissions
+  inside `FHIRViewer.app` stay intact when you unzip it.
+- The macOS app has its own `.icns` icon.
+- The tests also run on macOS in CI, on the same runners as the release build.
+
+## Everything in 2.1
+
+This release has the same features as 2.1: server writes in the Scripting
+Console, SMART launch refinements, the reference explorer, the Validation
+Workbench, and faster startup with more review hardening. The details are in
+the 2.1 section below.
+
+## Known gaps
+
+- **Windows and macOS only.** There is no packaged Linux build for this
+  release.
+- **Unsigned.** Windows will warn about an unknown publisher, and antivirus may
+  quarantine the executable. macOS may refuse to open the app until you allow
+  it in Privacy & Security. There is no code-signing certificate for either
+  platform.
+- **No installer.** The zip is the deliverable; there is no `.msi`.
+- **Very large responses are held in memory.**
+
+# FHIR Viewer 2.1
+
+The third numbered release. It adds server writes in the Scripting Console,
+SMART launch refinements, a reference explorer, a Validation Workbench, and
+faster startup with more review hardening.
+
+## Getting it
+
+Download **FHIRViewer-2.1-windows.zip**, unzip it, and double-click
+`FHIRViewer.exe`.
+
+**You do not need Java, Maven or anything else installed.** The download
+contains the application and its own copy of the Java runtime.
+
+This release attaches a **Windows** build. `jpackage` cannot cross-compile, so
+macOS and Linux builds have to be produced on those platforms.
 
 ## Scripting server writes
 
@@ -105,12 +150,10 @@ Open System Settings, then Privacy & Security, and choose **Open Anyway**.
 
 ## Known gaps
 
-- **Windows and macOS only.** There is no packaged Linux build for this
-  release.
+- **Windows-only attachment.** Packaged macOS and Linux builds have not been
+  produced for this release.
 - **Unsigned.** Windows will warn about an unknown publisher, and antivirus may
-  quarantine the executable. macOS may refuse to open the app until you allow
-  it in Privacy & Security. There is no code-signing certificate for either
-  platform.
+  quarantine the executable. There is no code-signing certificate.
 - **No installer.** The zip is the deliverable; there is no `.msi`.
 - **Very large responses are held in memory.**
 
