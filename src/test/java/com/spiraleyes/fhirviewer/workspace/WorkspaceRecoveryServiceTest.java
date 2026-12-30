@@ -59,7 +59,7 @@ class WorkspaceRecoveryServiceTest {
         assertEquals(1, snapshots.size());
         assertEquals("rw-------",
                 java.nio.file.attribute.PosixFilePermissions.toString(
-                        Files.getPosixFilePermissions(snapshots.get(0))),
+                        Files.getPosixFilePermissions(recoveryDir.resolve(snapshots.get(0)))),
                 "a recovery snapshot must not be readable by other local users");
     }
 
