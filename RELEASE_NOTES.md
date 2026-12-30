@@ -10,9 +10,9 @@ Download one zip for your computer, unzip it, and start the app:
 
 | Computer | Download | Start |
 |----------|----------|-------|
-| Windows | **FHIRViewer-2.2-windows.zip** | Double-click `FHIRViewer.exe`. |
-| Mac with Apple silicon (arm64) | **FHIRViewer-2.2-macos-arm64.zip** | Open `FHIRViewer.app`. |
-| Mac with Intel (x64) | **FHIRViewer-2.2-macos-x64.zip** | Open `FHIRViewer.app`. |
+| Windows | **FHIRViewer-2.2.0-windows.zip** | Double-click `FHIRViewer.exe`. |
+| Mac with Apple silicon (arm64) | **FHIRViewer-2.2.0-macos-arm64.zip** | Open `FHIRViewer.app`. |
+| Mac with Intel (x64) | **FHIRViewer-2.2.0-macos-x64.zip** | Open `FHIRViewer.app`. |
 
 **You do not need Java, Maven or anything else installed.** Each download
 contains the application and its own copy of the Java runtime.
