@@ -22,12 +22,12 @@ concurrency:
 
 permissions:
   # Required to create the release and upload the launcher. Least privilege
-  # for it: the release job needs write, nothing else does.
+  # for it: the publish job needs write, nothing else does.
   contents: write
 
 jobs:
-  build:
-    name: Build and publish ${{ inputs.version || github.ref_name }}
+  build-windows:
+    name: Build and publish ${{ inputs.version || github.ref_name }} (Windows)
     runs-on: windows-latest
 
     steps:
@@ -126,6 +126,140 @@ jobs:
           Write-Host "created $name.zip"
         shell: pwsh
 
+      - name: Upload the launcher
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: FHIRViewer-windows
+          path: FHIRViewer-*-windows.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Build ${{ inputs.version || github.ref_name }} (macOS ${{ matrix.arch }})
+    # jpackage cannot cross-compile, and a Mac build carries the JavaFX and
+    # runtime binaries for one processor type only, so both Mac processors are
+    # built: macos-15 runs on Apple silicon (arm64), macos-15-intel on Intel
+    # (x64).
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: maven
+
+      - name: Work out the version
+        id: version
+        run: |
+          raw="${{ inputs.version || github.ref_name }}"
+          v="${raw#v}"
+          if ! printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?([-+][0-9A-Za-z.-]+)?$'; then
+            echo "'$raw' is not a version like 0.1 or 0.1.0" >&2
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+
+      # Same dist build as Windows. The macOS-activated profile in pom.xml
+      # switches the jpackage icon from the Windows .ico to FHIRViewer.icns,
+      # because jpackage on macOS accepts only .icns.
+      - name: Build the launcher
+        env:
+          DIST_VERSION: ${{ steps.version.outputs.version }}
+        run: ./mvnw --batch-mode --no-transfer-progress -Pdist -DskipTests "-Ddist.version=$DIST_VERSION" package
+        shell: bash
+
+      # Proves the bundle starts, for the same reason as the Windows check:
+      # a complete-looking image can still fail at startup. A macOS app-image
+      # is FHIRViewer.app/Contents/MacOS/FHIRViewer. No window handle is
+      # checked here; the process must stay alive for ten seconds and then it
+      # is stopped.
+      - name: Check the launcher actually starts
+        run: |
+          bin='target/dist-image/FHIRViewer.app/Contents/MacOS/FHIRViewer'
+          if [ ! -x "$bin" ]; then
+            echo "no launcher at $bin" >&2
+            exit 1
+          fi
+          "$bin" > launch.log 2>&1 &
+          pid=$!
+          sleep 10
+          if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid"
+            code=$?
+            echo "the launcher exited with code $code and did not stay running - it cannot start on this platform" >&2
+            cat launch.log >&2
+            exit 1
+          fi
+          echo "launcher started and stayed running (pid $pid)"
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          pkill -f 'target/dist-image/FHIRViewer.app' 2>/dev/null || true
+        shell: bash
+
+      # ditto, not zip: a .app bundle contains symlinks in its runtime, and
+      # ditto -c -k --keepParent stores them as symlinks and the executable
+      # bits as they are, so the unzipped bundle still runs.
+      - name: Zip the launcher
+        env:
+          DIST_VERSION: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          name="FHIRViewer-$DIST_VERSION-macos-$ARCH"
+          ditto -c -k --keepParent target/dist-image/FHIRViewer.app "$name.zip"
+          echo "created $name.zip"
+        shell: bash
+
+      - name: Upload the launcher
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: FHIRViewer-macos-${{ matrix.arch }}
+          path: FHIRViewer-*-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [ build-windows, build-macos ]
+    # A manual run only builds the launchers, as the workflow comment says:
+    # it uploads the artifacts and does not touch any release or tag.
+    if: github.event_name == 'push'
+    # The publish step only needs the notes and the uploaded zips, so it does
+    # not wait for or use any particular platform runner.
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Work out the version
+        id: version
+        run: |
+          raw="${{ inputs.version || github.ref_name }}"
+          v="${raw#v}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+
+      # Each build job uploads its zip as an artifact; they all land here and
+      # are attached to the one release in a single call, so the platform jobs
+      # never race each other to create the release.
+      - name: Download the launchers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Publish the release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
@@ -141,6 +275,8 @@ jobs:
           prerelease: ${{ contains(steps.version.outputs.version, '-') }}
           body_path: RELEASE_NOTES.md
           files: |
-            FHIRViewer-${{ steps.version.outputs.version }}-windows.zip
+            dist/FHIRViewer-${{ steps.version.outputs.version }}-windows.zip
+            dist/FHIRViewer-${{ steps.version.outputs.version }}-macos-arm64.zip
+            dist/FHIRViewer-${{ steps.version.outputs.version }}-macos-x64.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
