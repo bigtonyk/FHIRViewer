@@ -1,6 +1,10 @@
 package com.spiraleyes.fhirviewer.server;
 
+import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -13,18 +17,27 @@ import org.slf4j.LoggerFactory;
 
 import com.spiraleyes.fhirviewer.server.rest.FhirOperationClient;
 import com.spiraleyes.fhirviewer.server.rest.JdkHttpRestClient;
+import com.spiraleyes.fhirviewer.server.rest.RestFailures;
 import com.spiraleyes.fhirviewer.server.rest.RestMethod;
 import com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome;
 import com.spiraleyes.fhirviewer.server.rest.RestOutcomeParser;
+import com.spiraleyes.fhirviewer.server.rest.RestRequest;
+import com.spiraleyes.fhirviewer.server.rest.RestResponse;
+import com.spiraleyes.fhirviewer.server.rest.RestUrls;
 
 import ca.uhn.fhir.context.FhirContext;
+import ca.uhn.fhir.rest.api.RequestTypeEnum;
+import ca.uhn.fhir.rest.client.api.Header;
 import ca.uhn.fhir.rest.client.api.IGenericClient;
+import ca.uhn.fhir.rest.client.api.IHttpClient;
 import ca.uhn.fhir.rest.client.api.ServerValidationModeEnum;
 import ca.uhn.fhir.rest.client.apache.ApacheRestfulClientFactory;
 import ca.uhn.fhir.rest.client.exceptions.FhirClientConnectionException;
 import ca.uhn.fhir.rest.gclient.ICriterion;
 import ca.uhn.fhir.rest.gclient.StringClientParam;
 import ca.uhn.fhir.rest.server.exceptions.BaseServerResponseException;
+
+import org.apache.http.impl.client.HttpClientBuilder;
 
 /**
  * The standard FHIR REST plugin: metadata, search, read and the write verbs over plain
@@ -289,20 +302,8 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
 
     private final FhirContext context;
 
-    /**
-     * One HAPI client factory per distinct timeout, kept for the life of the plugin.
-     *
-     * <p>Two things force a factory to exist rather than a bare
-     * {@code newRestfulGenericClient}. The server configuration's {@code timeoutMillis}
-     * was carried by {@link FhirServerConfiguration} and read by nobody, and HAPI 8
-     * exposes the socket and connect deadlines only on the factory, not on the client.
-     * And the factory, not the shared {@code FhirContext}, owns the set of base URLs it
-     * has already validated: a fresh factory per operation would send an extra unlogged
-     * {@code GET /metadata} before every read. Keyed by the effective timeout so two
-     * servers with different deadlines cannot overwrite each other's setting, and so a
-     * server definition with no explicit deadline still reuses one factory.</p>
-     */
-    private final ConcurrentMap<Integer, ApacheRestfulClientFactory> factories = new ConcurrentHashMap<>();
+    /** Shared by every plugin on this context, so their timeout routes stay together. */
+    private final RoutingClientFactory routing;
 
     /** Parses a refused response's {@code OperationOutcome} for its diagnostics. */
     private final RestOutcomeParser outcomeParser;
@@ -316,6 +317,106 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
     public StandardFhirRestPlugin(FhirContext context) {
         this.context = Objects.requireNonNull(context, "context");
         this.outcomeParser = new RestOutcomeParser(context);
+        // HAPI builds the actual request client from the context's factory, not from the
+        // one passed to newGenericClient. Reuse an existing routing factory on this
+        // context so every plugin shares its timeout routes and redirect guard.
+        if (this.context.getRestfulClientFactory() instanceof RoutingClientFactory existing) {
+            this.routing = existing;
+        } else {
+            this.routing = new RoutingClientFactory(context);
+            this.context.setRestfulClientFactory(this.routing);
+        }
+    }
+
+    /** HAPI client factory that never follows a redirect carrying session credentials. */
+    private static ApacheRestfulClientFactory noRedirectFactory(FhirContext context) {
+        return new ApacheRestfulClientFactory(context) {
+            @Override
+            protected HttpClientBuilder getHttpClientBuilder() {
+                return super.getHttpClientBuilder().disableRedirectHandling();
+            }
+        };
+    }
+
+    /**
+     * Sends HAPI's real requests through the factory for the matching server timeout.
+     *
+     * <p>One instance sits on each {@code FhirContext}, and every plugin created on that
+     * context reuses it. It owns the validated factories per timeout and the base-URL
+     * timeout routes, so a second plugin cannot replace the routes of the first.</p>
+     */
+    private static final class RoutingClientFactory extends ApacheRestfulClientFactory {
+        private final FhirContext fhirContext;
+        private final ConcurrentMap<Integer, ApacheRestfulClientFactory> factories =
+                new ConcurrentHashMap<>();
+        private final ConcurrentMap<String, Integer> timeoutsByBaseUrl =
+                new ConcurrentHashMap<>();
+
+        RoutingClientFactory(FhirContext context) {
+            super(context);
+            this.fhirContext = context;
+        }
+
+        @Override
+        public synchronized IHttpClient getHttpClient(StringBuilder url,
+                Map<String, List<String>> params, String accept, RequestTypeEnum type,
+                List<Header> headers) {
+            return factoryForUrl(url == null ? "" : url.toString())
+                    .getHttpClient(url, params, accept, type, headers);
+        }
+
+        @Override
+        protected HttpClientBuilder getHttpClientBuilder() {
+            return super.getHttpClientBuilder().disableRedirectHandling();
+        }
+
+        void remember(String baseUrl, int timeout) {
+            if (baseUrl == null) {
+                return;
+            }
+            String base = baseKey(baseUrl);
+            if (!base.isEmpty()) {
+                timeoutsByBaseUrl.put(base, timeout);
+            }
+        }
+
+        ApacheRestfulClientFactory factoryForTimeout(int timeout) {
+            return factories.computeIfAbsent(timeout, millis -> {
+                ApacheRestfulClientFactory factory = noRedirectFactory(fhirContext);
+                factory.setSocketTimeout(millis);
+                factory.setConnectTimeout(millis);
+                // Stated rather than left to the library default: ONCE means the factory
+                // remembers which base URLs it has already checked, so a client created per
+                // operation does not re-fetch metadata every time. This plugin reads
+                // capabilities explicitly when the user asks for them, so nothing is lost.
+                factory.setServerValidationMode(ServerValidationModeEnum.ONCE);
+                return factory;
+            });
+        }
+
+        /** Picks the factory whose server base URL is the longest prefix of the request URL. */
+        private ApacheRestfulClientFactory factoryForUrl(String url) {
+            String best = "";
+            Integer timeout = null;
+            for (Map.Entry<String, Integer> entry : timeoutsByBaseUrl.entrySet()) {
+                String base = entry.getKey();
+                if (base.length() >= best.length()
+                        && (url.equals(base) || url.startsWith(base + "/"))) {
+                    best = base;
+                    timeout = entry.getValue();
+                }
+            }
+            int millis = timeout == null ? JdkHttpRestClient.DEFAULT_TIMEOUT_MILLIS : timeout;
+            return factoryForTimeout(millis);
+        }
+
+        private static String baseKey(String url) {
+            String trimmed = url.trim();
+            while (trimmed.endsWith("/")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
+            return trimmed;
+        }
     }
 
     @Override
@@ -426,8 +527,10 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
             }
             org.hl7.fhir.r4.model.Bundle bundle = query.execute();
             SearchResultPage page = ServerSearchBundleReader.of(bundle);
-            log.info("search baseUrl={} request={} results={} total={} elapsedMs={}",
-                    redactedBase(session), request, page.resources().size(), page.total(),
+            // Only the shape reaches the log: a criterion value can be a patient name.
+            log.info("search baseUrl={} type={} criteria={} pageSize={} results={} total={} elapsedMs={}",
+                    redactedBase(session), request.resourceType(), request.criteria().size(),
+                    request.pageSize(), page.resources().size(), page.total(),
                     System.currentTimeMillis() - started);
             return page;
         } catch (RuntimeException e) {
@@ -454,18 +557,38 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
             throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
                     "There is no page to fetch; the search returned no such link.");
         }
+        // A page link is server-supplied input. Only the configured server's own origin is
+        // followed, and the request goes through the shared REST transport, which strips
+        // session credentials on any cross-origin hop as a second line of defence.
+        String resolvedUrl = resolveSameOriginUrl(session, pageUrl);
+        String action = "Could not fetch that page of results";
         long started = System.currentTimeMillis();
-        IGenericClient client = newClient(session);
-        try {
-            org.hl7.fhir.r4.model.Bundle bundle = client.loadPage().byUrl(pageUrl)
-                    .andReturnBundle(org.hl7.fhir.r4.model.Bundle.class).execute();
+        try (JdkHttpRestClient client = JdkHttpRestClient.forSession(session)) {
+            RestRequest.Builder request = RestRequest.builder(RestMethod.GET, resolvedUrl);
+            for (Map.Entry<String, String> header : session.server().extraHeaders().entrySet()) {
+                if (header.getKey() != null && !header.getKey().isBlank()
+                        && header.getValue() != null) {
+                    request.header(header.getKey(), header.getValue());
+                }
+            }
+            RestResponse response = client.execute(request.build());
+            if (!response.isSuccess()) {
+                throw RestFailures.httpFailure(action, response);
+            }
+            org.hl7.fhir.r4.model.Bundle bundle;
+            try {
+                bundle = context.newJsonParser().parseResource(
+                        org.hl7.fhir.r4.model.Bundle.class, response.bodyOrEmpty());
+            } catch (RuntimeException unreadable) {
+                throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                        action + ": the server's answer was not a FHIR Bundle.",
+                        response.statusCode(), unreadable);
+            }
             SearchResultPage page = ServerSearchBundleReader.of(bundle);
             log.info("fetched page baseUrl={} results={} links={} elapsedMs={}",
                     redactedBase(session), page.resources().size(), page.links().describe(),
                     System.currentTimeMillis() - started);
             return page;
-        } catch (RuntimeException e) {
-            throw convertFailure("Could not fetch that page of results", e);
         }
     }
 
@@ -488,6 +611,199 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
         } catch (RuntimeException e) {
             throw convertFailure("Could not read " + resourceType + "/" + resourceId, e);
         }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>History goes over the shared REST transport and is parsed with the same FHIR
+     * context as every other resource. The first page asks for newest first and 50
+     * entries; later pages are fetched only from the server's own {@code next} link.</p>
+     */
+    @Override
+    public ResourceHistoryPage history(ServerSession session, String resourceType,
+            String resourceId) throws ServerOperationException {
+        requireSession(session);
+        requireToken(resourceType, "A resource type");
+        requireToken(resourceId, "A resource id");
+        String path = encodeSegment(resourceType) + "/" + encodeSegment(resourceId) + "/_history";
+        Map<String, List<String>> query = new LinkedHashMap<>();
+        query.put("_count", List.of("50"));
+        return fetchHistoryPage(session, path, query,
+                "Could not read the history of " + resourceType + "/" + resourceId);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public ResourceHistoryPage historyNextPage(ServerSession session, String pageUrl)
+            throws ServerOperationException {
+        requireSession(session);
+        if (pageUrl == null || pageUrl.isBlank()) {
+            throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                    "There is no history page to fetch; the server returned no next link.");
+        }
+        String resolvedUrl = resolveSameOriginUrl(session, pageUrl);
+        return fetchHistoryPage(session, resolvedUrl, Map.of(),
+                "Could not fetch the next page of history");
+    }
+
+    private ResourceHistoryPage fetchHistoryPage(ServerSession session, String path,
+            Map<String, List<String>> query, String action) throws ServerOperationException {
+        long started = System.currentTimeMillis();
+        try (JdkHttpRestClient client = JdkHttpRestClient.forSession(session)) {
+            RestResponse response = client.get(path, query);
+            if (!response.isSuccess()) {
+                throw RestFailures.httpFailure(action, response);
+            }
+            org.hl7.fhir.r4.model.Bundle bundle;
+            try {
+                bundle = context.newJsonParser()
+                        .parseResource(org.hl7.fhir.r4.model.Bundle.class, response.bodyOrEmpty());
+            } catch (RuntimeException unreadable) {
+                throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                        action + ": the server's answer was not a FHIR Bundle.",
+                        response.statusCode(), unreadable);
+            }
+            ResourceHistoryPage page = ServerHistoryBundleReader.of(bundle);
+            page = resolveNextLink(session, path, page);
+            // Never log the query: a history page token or _since value is patient-related.
+            log.info("history baseUrl={} path={} versions={} hasNext={} elapsedMs={}",
+                    redactedBase(session), pathForLog(path), page.versions().size(),
+                    page.hasNextPage(), System.currentTimeMillis() - started);
+            return page;
+        }
+    }
+
+    /**
+     * Resolves the server's {@code next} link against the URL just requested, and keeps it
+     * only when it points to the session's own origin. A bad link, or one naming another
+     * host, is dropped rather than followed, so history paging cannot probe a third party.
+     */
+    private static ResourceHistoryPage resolveNextLink(ServerSession session, String path,
+            ResourceHistoryPage page) {
+        String next = page.nextPageUrl();
+        if (next == null) {
+            return page;
+        }
+        try {
+            URI requested = URI.create(RestUrls.join(session.server().baseUrl(), path));
+            URI resolved = requested.resolve(next);
+            String scheme = resolved.getScheme();
+            boolean http = resolved.isAbsolute() && resolved.getHost() != null
+                    && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                    && resolved.getRawUserInfo() == null;
+            if (http && RestUrls.sameOrigin(session.server().baseUrl(), resolved.toString())) {
+                return new ResourceHistoryPage(page.versions(), resolved.toString());
+            }
+        } catch (IllegalArgumentException unusable) {
+            // Fall through: an unusable link is dropped below.
+        }
+        return new ResourceHistoryPage(page.versions(), null);
+    }
+
+    /**
+     * Resolves a server-supplied paging link against the session's base URL and refuses it
+     * unless it is an HTTP(S) URL on the session's own origin with no embedded credentials.
+     */
+    private static String resolveSameOriginUrl(ServerSession session, String link)
+            throws ServerOperationException {
+        String base = session.server().baseUrl();
+        try {
+            String trimmed = base.trim();
+            while (trimmed.endsWith("/")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
+            URI resolved = new URI(trimmed + "/").resolve(link.trim());
+            String scheme = resolved.getScheme();
+            boolean http = resolved.isAbsolute() && resolved.getHost() != null
+                    && ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                    && resolved.getRawUserInfo() == null;
+            if (!http) {
+                throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                        "That paging link is not a valid http or https URL on the configured server.");
+            }
+            String url = resolved.toString();
+            if (!RestUrls.sameOrigin(base, url)) {
+                throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                        "That paging link points to another server. Only links on the configured"
+                                + " server are followed.");
+            }
+            return url;
+        } catch (java.net.URISyntaxException | IllegalArgumentException unusable) {
+            throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                    "That paging link is not a valid http or https URL on the configured server.",
+                    unusable);
+        }
+    }
+
+    /** The path up to any query or fragment, safe for a log line. */
+    private static String pathForLog(String path) {
+        if (path == null) {
+            return "";
+        }
+        int end = path.length();
+        int question = path.indexOf('?');
+        if (question >= 0 && question < end) {
+            end = question;
+        }
+        int hash = path.indexOf('#');
+        if (hash >= 0 && hash < end) {
+            end = hash;
+        }
+        return path.substring(0, end);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Reads exactly one version with {@code GET [type]/[id]/_history/[vid]} over the
+     * shared REST transport, so the session credentials and timeout apply unchanged.</p>
+     */
+    @Override
+    public IBaseResource vread(ServerSession session, String resourceType, String resourceId,
+            String versionId) throws ServerOperationException {
+        requireSession(session);
+        requireToken(resourceType, "A resource type");
+        requireToken(resourceId, "A resource id");
+        requireToken(versionId, "A version id");
+        String path = encodeSegment(resourceType) + "/" + encodeSegment(resourceId)
+                + "/_history/" + encodeSegment(versionId);
+        String action = "Could not read " + resourceType + "/" + resourceId
+                + " version " + versionId;
+        try (JdkHttpRestClient client = JdkHttpRestClient.forSession(session)) {
+            RestResponse response = client.get(path);
+            if (!response.isSuccess()) {
+                throw RestFailures.httpFailure(action, response);
+            }
+            String body = response.bodyOrEmpty();
+            if (body.isBlank()) {
+                throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                        action + ": the server returned no resource.", response.statusCode());
+            }
+            try {
+                return context.newJsonParser().parseResource(body);
+            } catch (RuntimeException unreadable) {
+                throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                        action + ": the server's answer was not a FHIR resource.",
+                        response.statusCode(), unreadable);
+            }
+        }
+    }
+
+    private static void requireToken(String value, String what) throws ServerOperationException {
+        if (value == null || value.isBlank()) {
+            throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                    what + " is required.");
+        }
+        if (value.trim().contains("/") || value.trim().contains("?")
+                || value.trim().contains("#")) {
+            throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                    what + " cannot contain '/', '?' or '#'.");
+        }
+    }
+
+    private static String encodeSegment(String value) {
+        return URLEncoder.encode(value.trim(), StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     /**
@@ -769,17 +1085,10 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
      */
     private ApacheRestfulClientFactory factoryFor(FhirServerConfiguration server) {
         int timeout = effectiveTimeoutMillis(server);
-        return factories.computeIfAbsent(timeout, millis -> {
-            ApacheRestfulClientFactory factory = new ApacheRestfulClientFactory(context);
-            factory.setSocketTimeout(millis);
-            factory.setConnectTimeout(millis);
-            // Stated rather than left to the library default: ONCE means the factory
-            // remembers which base URLs it has already checked, so a client created per
-            // operation does not re-fetch metadata every time. This plugin reads
-            // capabilities explicitly when the user asks for them, so nothing is lost.
-            factory.setServerValidationMode(ServerValidationModeEnum.ONCE);
-            return factory;
-        });
+        if (server != null) {
+            routing.remember(server.baseUrl(), timeout);
+        }
+        return routing.factoryForTimeout(timeout);
     }
 
     /**
@@ -812,12 +1121,23 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
             throws ServerOperationException {
         String query = request.criteria().get(0).value();
         String path = request.resourceType() + "?" + query;
-        com.spiraleyes.fhirviewer.server.rest.RestResponse response =
-                com.spiraleyes.fhirviewer.server.rest.JdkHttpRestClient
-                        .forSession(session)
-                        .get(path, Map.of());
-        org.hl7.fhir.r4.model.Bundle bundle = context.newJsonParser()
-                .parseResource(org.hl7.fhir.r4.model.Bundle.class, response.body());
+        com.spiraleyes.fhirviewer.server.rest.RestResponse response;
+        try (com.spiraleyes.fhirviewer.server.rest.JdkHttpRestClient client =
+                com.spiraleyes.fhirviewer.server.rest.JdkHttpRestClient.forSession(session)) {
+            response = client.get(path, Map.of());
+        }
+        if (!response.isSuccess()) {
+            throw RestFailures.httpFailure("Search failed", response);
+        }
+        org.hl7.fhir.r4.model.Bundle bundle;
+        try {
+            bundle = context.newJsonParser()
+                    .parseResource(org.hl7.fhir.r4.model.Bundle.class, response.body());
+        } catch (RuntimeException unreadable) {
+            throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                    "Search failed: the server's answer was not a FHIR Bundle.",
+                    response.statusCode(), unreadable);
+        }
         SearchResultPage page = ServerSearchBundleReader.of(bundle);
         log.info("raw search baseUrl={} type={} results={} total={} elapsedMs={}",
                 redactedBase(session), request.resourceType(), page.resources().size(),
@@ -872,10 +1192,11 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
         }
         if (failure instanceof BaseServerResponseException responseFailure) {
             int status = responseFailure.getStatusCode();
-            String diagnostics = diagnosticsOf(responseFailure);
+            List<RestOperationOutcome> issues = issuesOf(responseFailure);
+            String diagnostics = diagnosticsOf(issues);
             return new ServerOperationException(ServerOperationException.kindOfStatus(status),
                     action + ": " + (diagnostics == null ? describeStatus(status) : diagnostics),
-                    status, failure, diagnostics);
+                    status, failure, diagnostics, issues);
         }
         String detail = failure == null || failure.getMessage() == null || failure.getMessage().isBlank()
                 ? failure == null ? "unknown error" : failure.getClass().getSimpleName()
@@ -893,9 +1214,13 @@ public class StandardFhirRestPlugin implements FhirServerPlugin {
      * that answered an error with HTML — a proxy page, typically — yields nothing, and
      * the status is all the caller gets, which is the honest description.</p>
      */
-    private String diagnosticsOf(BaseServerResponseException failure) {
-        List<RestOperationOutcome> issues = outcomeParser.parse(failure.getResponseBody());
-        if (issues.isEmpty()) {
+    private List<RestOperationOutcome> issuesOf(BaseServerResponseException failure) {
+        return outcomeParser.parse(failure.getResponseBody());
+    }
+
+    /** Joins the parsed issues into the one-line diagnostics the exception carries. */
+    private static String diagnosticsOf(List<RestOperationOutcome> issues) {
+        if (issues == null || issues.isEmpty()) {
             return null;
         }
         List<String> described = new ArrayList<>();

@@ -182,9 +182,11 @@ public class RestConsoleDialog extends Dialog<RestConsoleDialog.Outcome> {
         applySize(remembered);
         requestPane.restoreState(remembered);
 
-        // Save on every way out, including the "open in viewer" path — which closes this
-        // window, and is the case that made remembering settings worth doing at all.
-        setOnCloseRequest(event -> {
+        // Save on every way out, including the Close button and the "open in viewer" path —
+        // which close the window without firing a close request. This also wipes credentials
+        // left in the fields.
+        setOnHidden(event -> {
+            cancelRunning();
             remember();
             requestPane.forgetCredentials();
         });
@@ -429,7 +431,7 @@ public class RestConsoleDialog extends Dialog<RestConsoleDialog.Outcome> {
     /** Called by {@link TokenFetchDialog} once a grant has been obtained. */
     void adoptFetchedToken(String token, String description) {
         requestPane.adoptToken(token);
-        setStatus(description, true);
+        setStatus(description, false);
     }
 
     /**

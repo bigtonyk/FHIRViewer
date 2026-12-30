@@ -1,6 +1,7 @@
 package com.spiraleyes.fhirviewer.ui;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -16,10 +17,13 @@ import com.spiraleyes.fhirviewer.server.ServerCredentialSaver;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.server.ServerPassphrase;
 import com.spiraleyes.fhirviewer.server.smart.SmartFhirAccess;
+import com.spiraleyes.fhirviewer.server.smart.SmartLaunchHandlerRegistrar;
+import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
 import com.spiraleyes.fhirviewer.server.smart.SmartLaunchStore;
 import com.spiraleyes.fhirviewer.server.smart.SmartSessionHolder;
 import com.spiraleyes.fhirviewer.service.FhirService;
 
+import javafx.scene.control.Alert;
 import javafx.stage.Stage;
 
 /**
@@ -117,11 +121,23 @@ final class ServerScreens {
      * configured, not a second discovery.</p>
      */
     void smartWorkbench() {
+        smartWorkbench(null);
+    }
+
+    /**
+     * Opens the SMART Launch Workbench, optionally started by a {@code fhirviewer://} EHR
+     * launch link. The link is applied once the dialog is on screen, so discovery has a
+     * visible workbench to report into.
+     */
+    void smartWorkbench(SmartLaunchLink link) {
         SmartLaunchDialog dialog = new SmartLaunchDialog(
                 new SmartLaunchStore(smartLaunchFile.get()),
                 new SmartFhirAccess(serverService.registry()), smartSessions);
         dialog.initOwner(owner);
         dialog.setGuideOpener(this::openGuide);
+        if (link != null) {
+            dialog.setOnShown(event -> dialog.startEhrLaunch(link));
+        }
         DialogTheme.apply(dialog.getDialogPane(), themeManager);
         dialog.showAndWait();
 
@@ -144,6 +160,31 @@ final class ServerScreens {
             status.accept("Showing " + result.resourceLabel()
                     + ", read through the authorized SMART session.");
         }
+    }
+
+    /** Registers {@code fhirviewer://} for the current user, so an EHR can start a launch. */
+    void registerSmartLaunchHandler() {
+        showHandlerResult(new SmartLaunchHandlerRegistrar().register());
+    }
+
+    /** Removes the per-user {@code fhirviewer://} registration. */
+    void unregisterSmartLaunchHandler() {
+        showHandlerResult(new SmartLaunchHandlerRegistrar().unregister());
+    }
+
+    private void showHandlerResult(SmartLaunchHandlerRegistrar.Result result) {
+        status.accept(result.message());
+        if (result.registered()) {
+            return;
+        }
+        // Only a failure interrupts with a dialog: the status bar can be missed, and a
+        // handler that silently did not register would fail later in the EHR's browser.
+        Alert alert = new Alert(Alert.AlertType.WARNING, result.message());
+        alert.initOwner(owner);
+        alert.setTitle("FHIRViewer");
+        alert.setHeaderText("The fhirviewer:// launch handler was not registered");
+        DialogTheme.apply(alert.getDialogPane(), themeManager);
+        alert.showAndWait();
     }
 
     /**
@@ -189,6 +230,23 @@ final class ServerScreens {
     }
 
     /**
+     * Lets the user search a server and choose the current result page for batch
+     * validation. Only read requests are sent; nothing is written to the server.
+     */
+    List<com.spiraleyes.fhirviewer.service.ValidationBatchService.Input> pickSearchResultsForBatch() {
+        ensureConfigured();
+        if (serverManager.servers().isEmpty()) {
+            return List.of();
+        }
+        ServerSearchDialog dialog = new ServerSearchDialog(serverService, serverManager,
+                fhirService, themeManager, searchMemory, capabilitiesCache, true);
+        dialog.initOwner(owner);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        dialog.showAndWait();
+        return dialog.resultsForBatch();
+    }
+
+    /**
      * Reads one resource from a chosen server and shows it in the editor.
      *
      * <p>The server list comes from the same loaded servers the search dialog uses, so
@@ -212,18 +270,25 @@ final class ServerScreens {
                         capabilitiesCache);
         dialog.initOwner(owner);
         dialog.showAndWait().ifPresent(outcome -> {
-            ServerOrigin origin = ServerOrigin.of(
-                    outcome.server().pluginId(),
-                    outcome.server().baseUrl(),
-                    outcome.resourceType(),
-                    outcome.resourceId(),
-                    ServerResourceActions.versionOf(outcome.resource()));
+            String resourceType = outcome.resourceType();
+            String resourceId = outcome.resourceId();
+            boolean hasId = resourceId != null && !resourceId.isBlank();
+            // No id means the server sent no address to write back to: an origin with an
+            // empty id would let a later save create a copy by accident.
+            ServerOrigin origin = hasId
+                    ? ServerOrigin.of(
+                            outcome.server().pluginId(),
+                            outcome.server().baseUrl(),
+                            resourceType,
+                            resourceId,
+                            ServerResourceActions.versionOf(outcome.resource()))
+                    : null;
             // No raw text: what the server sent is not kept, and the server's name is not
             // resource text - passing it here is what put a label where FHIR text belongs.
             LoadedResource loaded = new LoadedResource(
                     outcome.resource(),
                     ResourceFormat.JSON,
-                    outcome.resourceType() + "/" + outcome.resourceId(),
+                    hasId ? resourceType + "/" + resourceId : resourceType,
                     null);
             document.show(loaded, origin);
         });

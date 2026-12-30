@@ -30,34 +30,48 @@ public final class ThemeManager {
     public enum Theme {
         /** Professional light theme (the default). */
         PRIMER_LIGHT("Primer Light", false,
-                new PrimerLight().getUserAgentStylesheet()),
+                new PrimerLight().getUserAgentStylesheet(),
+                "#f6f8fa", "#24292f", "#57606a"),
         /** Professional dark theme. */
         PRIMER_DARK("Primer Dark", true,
-                new PrimerDark().getUserAgentStylesheet()),
+                new PrimerDark().getUserAgentStylesheet(),
+                "#010409", "#c9d1d9", "#8b949e"),
         /** Cool, blue based light theme. */
         NORD_LIGHT("Nord Light", false,
-                new NordLight().getUserAgentStylesheet()),
+                new NordLight().getUserAgentStylesheet(),
+                "#e5e9f0", "#2e3440", "#4c566a"),
         /** Cool, blue based dark theme. */
         NORD_DARK("Nord Dark", true,
-                new NordDark().getUserAgentStylesheet()),
+                new NordDark().getUserAgentStylesheet(),
+                "#232730", "#eceff4", "#979fae"),
         /** macOS inspired light theme. */
         CUPERTINO_LIGHT("Cupertino Light", false,
-                new CupertinoLight().getUserAgentStylesheet()),
+                new CupertinoLight().getUserAgentStylesheet(),
+                "#f2f2f7", "#000000", "#636366"),
         /** macOS inspired dark theme. */
         CUPERTINO_DARK("Cupertino Dark", true,
-                new CupertinoDark().getUserAgentStylesheet()),
+                new CupertinoDark().getUserAgentStylesheet(),
+                "#0b0b0c", "#ffffff", "#aeaeb2"),
         /** Vibrant dark theme with a purple accent. */
         DRACULA("Dracula", true,
-                new Dracula().getUserAgentStylesheet());
+                new Dracula().getUserAgentStylesheet(),
+                "#181920", "#f8f8f2", "#bfbfc3");
 
         private final String displayName;
         private final boolean dark;
         private final String userAgentStylesheet;
+        private final String backgroundColor;
+        private final String textColor;
+        private final String mutedTextColor;
 
-        Theme(String displayName, boolean dark, String userAgentStylesheet) {
+        Theme(String displayName, boolean dark, String userAgentStylesheet,
+                String backgroundColor, String textColor, String mutedTextColor) {
             this.displayName = displayName;
             this.dark = dark;
             this.userAgentStylesheet = userAgentStylesheet;
+            this.backgroundColor = backgroundColor;
+            this.textColor = textColor;
+            this.mutedTextColor = mutedTextColor;
         }
 
         /** The human readable name shown in menus, for example <code>Nord Light</code>. */
@@ -74,13 +88,57 @@ public final class ThemeManager {
         String getUserAgentStylesheet() {
             return userAgentStylesheet;
         }
+
+        /**
+         * The theme's window background colour, taken from the AtlantaFX palette's
+         * {@code -color-bg-inset}. The early loading screen paints with it before any
+         * stylesheet is loaded.
+         */
+        public String getBackgroundColor() {
+            return backgroundColor;
+        }
+
+        /** The theme's main text colour, from {@code -color-fg-default}. */
+        public String getTextColor() {
+            return textColor;
+        }
+
+        /** The theme's secondary text colour, from {@code -color-fg-muted}. */
+        public String getMutedTextColor() {
+            return mutedTextColor;
+        }
+
+        /**
+         * Maps a saved constant name, such as {@code DRACULA}, to a theme. A blank or
+         * unknown name, such as one left by an older version, gives {@link #PRIMER_LIGHT}.
+         */
+        public static Theme fromName(String savedName) {
+            if (savedName == null || savedName.isBlank()) {
+                return PRIMER_LIGHT;
+            }
+            try {
+                return valueOf(savedName.trim());
+            } catch (IllegalArgumentException unknown) {
+                return PRIMER_LIGHT;
+            }
+        }
     }
 
     private static final String APP_STYLESHEET = "/css/app.css";
     private static final String LIGHT_STYLESHEET = "/css/light.css";
     private static final String DARK_STYLESHEET = "/css/dark.css";
 
-    private Theme current = Theme.PRIMER_LIGHT;
+    private Theme current;
+
+    /** Creates a manager on the default light theme. */
+    public ThemeManager() {
+        this(Theme.PRIMER_LIGHT);
+    }
+
+    /** Creates a manager already on the given theme, for example the saved theme at startup. */
+    public ThemeManager(Theme initial) {
+        this.current = initial == null ? Theme.PRIMER_LIGHT : initial;
+    }
 
     /**
      * Applies the given theme to the scene: the AtlantaFX base theme plus the

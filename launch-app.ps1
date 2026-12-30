@@ -35,10 +35,10 @@ if (-not $javaExe) {
 }
 
 $cp = Get-LaunchClasspath
-$appClass = 'com.spiraleyes.fhirviewer.Main'
+$appClass = 'com.spiraleyes.fhirviewer.Launcher'
 Write-Host "Launching FHIRViewer (Main=$appClass)"
 Write-Host "  java/javaw = $javaExe"
 Write-Host "  target/lib  = $((Get-ChildItem (Join-Path $PSScriptRoot target\lib) -Filter *.jar -File).Count) jars"
 
 $env:FP_NO_CONSOLE_LAUNCH = '1'
-Start-Process -FilePath $javaExe -ArgumentList ('-cp', $cp, $appClass) -NoNewWindow:$false -PassThru
+Start-Process -FilePath $javaExe -ArgumentList "-cp `"$cp`" $appClass" -NoNewWindow:$false -PassThru

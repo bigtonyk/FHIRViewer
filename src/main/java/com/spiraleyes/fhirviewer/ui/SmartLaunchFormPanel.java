@@ -3,13 +3,17 @@ package com.spiraleyes.fhirviewer.ui;
 import java.util.List;
 import java.util.UUID;
 
+import javafx.scene.control.Button;
+import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Control;
 import javafx.scene.control.Label;
+import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.control.Tooltip;
 import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
+import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 
@@ -54,8 +58,12 @@ final class SmartLaunchFormPanel {
     private final TextField clientIdField = new TextField();
     private final TextField redirectUriField = new TextField();
     private final TextField scopesField = new TextField();
+    private final Button chooseScopesButton = new Button("Choose scopes...");
     private final TextField launchField = new TextField();
     private final TextField audienceField = new TextField();
+    private final TextArea parametersArea = new TextArea();
+    private final CheckBox forceLoginBox =
+            new CheckBox("Ask the server to sign in again (prompt=login)");
 
     private final Label launchLabel;
     private final Label audienceLabel;
@@ -76,19 +84,35 @@ final class SmartLaunchFormPanel {
         nameField.setPromptText("My SMART launch");
         issuerField.setPromptText("https://example.com/fhir");
         clientIdField.setPromptText("public client id");
-        redirectUriField.setPromptText("Leave blank unless the flow registered one");
+        redirectUriField.setPromptText(
+                "Blank for any port, or the registered http://127.0.0.1:<port>/callback");
         scopesField.setPromptText("openid fhirUser launch/patient system/Patient.read");
         launchField.setPromptText("the launch parameter the EHR supplied");
         audienceField.setPromptText("Usually the issuer URL");
+        parametersArea.setPromptText("Optional, one name=value per line, for example\n"
+                + "kc_idp_hint=corporate-sso\nlaunch=<registrationId>-standalone");
+        parametersArea.setPrefRowCount(3);
+        parametersArea.setWrapText(false);
+        parametersArea.setTooltip(new Tooltip(
+                "Sent with the authorization request after the SMART parameters, for servers "
+                        + "that need more: an identity provider hint, login_hint, acr_values, "
+                        + "or a launch value Smile CDR's federated provider selection reads. "
+                        + "The parameters the launch sets itself cannot be replaced."));
+        forceLoginBox.setTooltip(new Tooltip(
+                "Sends prompt=login, so the server asks for a sign-in even if the browser is "
+                        + "still signed in, for example to switch to another user after "
+                        + "logging out here. Logging out here does not end the browser's "
+                        + "session with the server or its identity provider."));
 
         launchLabel = rowLabel("Launch parameter");
         audienceLabel = rowLabel("Audience (aud)");
         launchField.setTooltip(new Tooltip(
-                "Only an EHR launch carries one. Real EHR launch arrives in Phase 05; until "
-                        + "then this is how a simulated launch supplies the same parameter."));
+                "Only an EHR launch carries one. A real launch fills this in from the "
+                        + "fhirviewer:// link the EHR opened; you can also type one to "
+                        + "simulate an EHR launch."));
         audienceField.setTooltip(new Tooltip(
                 "Only a standalone launch sends an audience. An EHR launch gets its resource "
-                        + "server from the issuer instead, and sending both can be refused."));
+                        + "server from the issuer instead."));
 
         publicHint = new Label("This is a public desktop client: there is no client secret to "
                 + "type, and none is stored. Only the public client id belongs here.");
@@ -130,12 +154,19 @@ final class SmartLaunchFormPanel {
         addRow(grid, row++, "Launch mode", modeBox);
         addRow(grid, row++, "Client ID", clientIdField);
         addRow(grid, row++, "Redirect URI", redirectUriField);
-        addRow(grid, row++, "Scopes", scopesField);
+        chooseScopesButton.setMinWidth(Region.USE_PREF_SIZE);
+        chooseScopesButton.setTooltip(new Tooltip(
+                "Pick scopes from the server's scopes_supported list after Discover."));
+        HBox scopeRow = new HBox(8, scopesField, chooseScopesButton);
+        HBox.setHgrow(scopesField, Priority.ALWAYS);
+        addRow(grid, row++, "Scopes", scopeRow);
         // Both conditional rows increment the counter, exactly as the credential rows in
         // ServerFormPanel: two additions without it would draw the labels on top of each
         // other in one cell.
         addRow(grid, row++, launchLabel, launchField);
         addRow(grid, row++, audienceLabel, audienceField);
+        addRow(grid, row++, "Authorization parameters", parametersArea);
+        addRow(grid, row++, "Force re-login", forceLoginBox);
 
         // The hint spans both columns so it can use the full width rather than being
         // squeezed into the control column.
@@ -148,7 +179,8 @@ final class SmartLaunchFormPanel {
     /** The fields a test drives, so it can fill the form as a user would. */
     List<Control> fields() {
         return List.of(configBox, nameField, issuerField, modeBox, clientIdField,
-                redirectUriField, scopesField, launchField, audienceField);
+                redirectUriField, scopesField, launchField, audienceField, parametersArea,
+                forceLoginBox);
     }
 
     /** The configuration selector, so the dialog can list the saved launches into it. */
@@ -195,12 +227,24 @@ final class SmartLaunchFormPanel {
         return scopesField;
     }
 
+    Button chooseScopesButton() {
+        return chooseScopesButton;
+    }
+
     TextField launchField() {
         return launchField;
     }
 
     TextField audienceField() {
         return audienceField;
+    }
+
+    TextArea parametersArea() {
+        return parametersArea;
+    }
+
+    CheckBox forceLoginBox() {
+        return forceLoginBox;
     }
     /**
      * Replaces the drop-down's contents with the saved configuration names.
@@ -276,6 +320,8 @@ final class SmartLaunchFormPanel {
         scopesField.clear();
         launchField.clear();
         audienceField.clear();
+        parametersArea.clear();
+        forceLoginBox.setSelected(false);
         modeBox.getSelectionModel().select(SmartLaunchMode.STANDALONE);
     }
 
@@ -289,6 +335,8 @@ final class SmartLaunchFormPanel {
         scopesField.setText(nullToEmpty(config.scopes()));
         launchField.setText(nullToEmpty(config.launchParameter()));
         audienceField.setText(nullToEmpty(config.audience()));
+        parametersArea.setText(nullToEmpty(config.authorizationParameters()));
+        forceLoginBox.setSelected(config.forceLogin());
         applyModeVisibility();
     }
 
@@ -339,6 +387,8 @@ final class SmartLaunchFormPanel {
                 .scopes(scopesField.getText())
                 .launchParameter(launchField.getText())
                 .audience(audienceField.getText())
+                .authorizationParameters(parametersArea.getText())
+                .forceLogin(forceLoginBox.isSelected())
                 .build();
     }
 

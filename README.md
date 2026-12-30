@@ -72,7 +72,9 @@ them. They are conveniences for running a tree that has already been built:
 
 - **Opens FHIR JSON and XML files.** The format is detected from the content first and
   from the file extension second, so a `.json` file that actually contains XML still
-  opens.
+  opens. You can also drag a file from the file manager and drop it onto the window.
+- **Recent files:** *File > Open Recent* lists the last 10 files opened from disk.
+  Only the file paths are stored, not the file content.
 - **Detects the resource type automatically** through HAPI FHIR (no type picker).
 - **Shows a resource tree** generated from the FHIR model:
   - nested complex datatypes, expanding to the full element path
@@ -81,6 +83,9 @@ them. They are conveniences for running a tree that has already been built:
   - extensions labelled with their canonical URL
   - references rendered as `Patient/123` (with the display name when present)
   - contained resources and Bundle entry resources as nested resources
+- **Find in the document views:** the Pretty, JSON and XML tabs each have a find bar
+  (`Ctrl+F`). It shows the match count (for example `2 of 5`), steps through matches with
+  *Next* and *Previous*, and selects the matching node in the resource tree.
 - **Details panel** for the selected element: element name, full path, datatype,
   cardinality (for example `0..*`), kind, value and the specification definition.
   The value row doubles as the editor: type a new value and press *Apply* (or `Enter`).
@@ -103,6 +108,9 @@ them. They are conveniences for running a tree that has already been built:
 - **Bundle navigator**: inspect the Bundle itself or jump into any entry.
 - **Validation** (Tools > Validate, `Ctrl+T`) reports errors and warnings with their
   FHIRPath location; the status bar shows a summary.
+- **Compare** (*Tools > Compare...*): compare the displayed resource field by field
+  with another local file or with its copy on a configured FHIR server. The result uses
+  the same change table as version history: added, removed and changed fields.
 - **Export** the currently displayed resource as JSON or XML (File menu).
 - **Sample resources** under *File > Open Sample*.
 
@@ -256,6 +264,21 @@ validation messages at the bottom.
   without touching the rest of the Java code.
 - **JSON view:** the JSON tab is a card with Copy and Format buttons.
 
+## Releases
+
+Each release attaches one zip per platform:
+
+| Computer | File | Start |
+|----------|------|-------|
+| Windows | `FHIRViewer-<version>-windows.zip` | Double-click `FHIRViewer.exe`. |
+| Mac with Apple silicon (arm64) | `FHIRViewer-<version>-macos-arm64.zip` | Open `FHIRViewer.app`. |
+| Mac with Intel (x64) | `FHIRViewer-<version>-macos-x64.zip` | Open `FHIRViewer.app`. |
+
+The zips are built by `.github/workflows/release.yml` when a version tag is
+pushed. Each zip holds the app and its own Java runtime, so the user needs no
+JDK. The macOS zips are made with `ditto`, which keeps the symlinks and file
+permissions inside `FHIRViewer.app`. There is no Linux zip yet.
+
 ## Packaging (Phase 7)
 
 
@@ -269,13 +292,13 @@ a native bundle - jpackage cannot cross-compile.
 
 ```bat
 :: Windows (app-image; add --type msi for an installer)
-jpackage --name FHIRViewer --input target/lib --main-jar fhir-viewer-2.0.0.jar ^
+jpackage --name FHIRViewer --input target/lib --main-jar fhir-viewer-2.2.0.jar ^
   --main-class com.spiraleyes.fhirviewer.Launcher --type app-image
 ```
 
 ```bash
 # macOS / Linux
-jpackage --name FHIRViewer --input target/lib --main-jar fhir-viewer-2.0.0.jar \
+jpackage --name FHIRViewer --input target/lib --main-jar fhir-viewer-2.2.0.jar \
   --main-class com.spiraleyes.fhirviewer.Launcher --type app-image
 ```
 
@@ -319,8 +342,7 @@ Nothing outside `docs/` is required to build, test or run the application.
 
 ## Roadmap (from the plan's future enhancements)
 
-Drag and drop, resource comparison, search within a resource, StructureDefinition
-browsing, terminology lookup, multiple FHIR versions and recent files.
+StructureDefinition browsing, terminology lookup and multiple FHIR versions.
 
 ## License
 

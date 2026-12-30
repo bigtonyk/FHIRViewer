@@ -151,10 +151,30 @@ public final class RestRequest {
      */
     @Override
     public String toString() {
-        return method + " " + path
+        return method + " " + pathWithoutQuery(path)
                 + " (" + queryParameters.size() + " parameter group(s), "
                 + headers.size() + " header(s), "
                 + (hasBody() ? body.length() + " character body" : "no body") + ")";
+    }
+
+    /**
+     * The path up to any query or fragment marker. A raw search puts the user's search text
+     * in the path, and that can hold a patient name, so it must never reach a log line.
+     */
+    static String pathWithoutQuery(String path) {
+        if (path == null) {
+            return "";
+        }
+        int end = path.length();
+        int question = path.indexOf('?');
+        if (question >= 0 && question < end) {
+            end = question;
+        }
+        int hash = path.indexOf('#');
+        if (hash >= 0 && hash < end) {
+            end = hash;
+        }
+        return path.substring(0, end);
     }
 
     /** Assembles a {@link RestRequest}, filling in the content negotiation defaults. */

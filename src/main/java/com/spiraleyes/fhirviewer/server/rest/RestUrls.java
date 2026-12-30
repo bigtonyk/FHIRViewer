@@ -1,5 +1,7 @@
 package com.spiraleyes.fhirviewer.server.rest;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.Objects;
 
 /**
@@ -47,6 +49,49 @@ public final class RestUrls {
         }
         joined.append(relative);
         return joined.toString();
+    }
+
+    /**
+     * True when two URLs share an HTTP scheme, host and effective port.
+     *
+     * <p>This is the boundary across which session credentials must never travel. A URL
+     * that does not parse, is not HTTP(S), or names a different scheme, host or port is
+     * not the same origin.</p>
+     */
+    public static boolean sameOrigin(String one, String two) {
+        if (one == null || two == null) {
+            return false;
+        }
+        try {
+            URI left = new URI(one.trim());
+            URI right = new URI(two.trim());
+            if (!isHttp(left) || !isHttp(right)) {
+                return false;
+            }
+            if (left.getRawUserInfo() != null || right.getRawUserInfo() != null) {
+                return false;
+            }
+            return left.getScheme().equalsIgnoreCase(right.getScheme())
+                    && left.getHost().equalsIgnoreCase(right.getHost())
+                    && effectivePort(left) == effectivePort(right);
+        } catch (URISyntaxException | RuntimeException unusable) {
+            return false;
+        }
+    }
+
+    private static boolean isHttp(URI uri) {
+        if (uri.getHost() == null || uri.getHost().isBlank()) {
+            return false;
+        }
+        String scheme = uri.getScheme();
+        return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
     }
 
     /**

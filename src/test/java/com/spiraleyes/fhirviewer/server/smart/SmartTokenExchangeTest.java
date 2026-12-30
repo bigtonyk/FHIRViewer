@@ -128,6 +128,21 @@ class SmartTokenExchangeTest {
     }
 
     @Test
+    @DisplayName("A revocation posts the token, hint, and client id without a secret")
+    void revocationPostsToken() throws Exception {
+        SmartTokenExchangeService service = new SmartTokenExchangeService(
+                Duration.ofSeconds(5), Duration.ofSeconds(5));
+
+        service.revoke(tokenUrl(), "public-client", "tok-1", "access_token");
+
+        String body = lastBody.get();
+        assertTrue(body.contains("token=tok-1"), body);
+        assertTrue(body.contains("token_type_hint=access_token"), body);
+        assertTrue(body.contains("client_id=public-client"), body);
+        assertFalse(body.contains("client_secret"), body);
+    }
+
+    @Test
     @DisplayName("No token reaches toString or describe")
     void noTokenReachesText() {
         SmartTokenResponse response = SmartTokenResponse.from(GRANT).orElseThrow();

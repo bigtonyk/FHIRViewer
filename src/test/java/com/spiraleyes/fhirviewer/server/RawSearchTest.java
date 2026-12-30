@@ -1,6 +1,7 @@
 package com.spiraleyes.fhirviewer.server;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -115,6 +116,8 @@ class RawSearchTest {
         assertEquals("name=Smith", SearchCriterion.raw("Patient?name=Smith").value());
         assertEquals("name=Smith", SearchCriterion.raw("?name=Smith").value());
         assertEquals("name=Smith", SearchCriterion.raw("  name=Smith  ").value());
+        assertEquals("patient=Patient/p1", SearchCriterion.raw("patient=Patient/p1").value(),
+                "a reference value with a slash is not mistaken for a type prefix");
     }
 
     @Test
@@ -139,6 +142,20 @@ class RawSearchTest {
 
         assertTrue(thrown.getMessage().contains("not both"),
                 "the message should say why: " + thrown.getMessage());
+    }
+
+    @Test
+    @DisplayName("A search request's toString hides criterion values and raw queries")
+    void toStringHidesSearchTerms() {
+        SearchRequest exact = new SearchRequest("Patient",
+                List.of(new SearchCriterion("family", "Smith")), 20);
+        assertFalse(exact.toString().contains("Smith"), exact.toString());
+        assertFalse(exact.toString().contains("family"), exact.toString());
+        SearchRequest raw = new SearchRequest("Patient",
+                List.of(SearchCriterion.raw("name=Smith")), 20);
+        assertFalse(raw.toString().contains("Smith"), raw.toString());
+        assertFalse(new SearchCriterion("family", "Smith").toString().contains("Smith"));
+        assertFalse(SearchCriterion.raw("name=Smith").toString().contains("Smith"));
     }
 
     @Test

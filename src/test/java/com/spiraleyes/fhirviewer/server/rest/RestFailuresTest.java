@@ -54,6 +54,8 @@ public class RestFailuresTest {
         assertEquals(400, failure.httpStatus());
         assertTrue(failure.displayMessage().contains("Unknown search parameter"),
                 "the server's own words must reach the user: " + failure.displayMessage());
+        assertEquals(1, failure.issues().size(), "the structured issue is kept, not only its text");
+        assertEquals("Unknown search parameter 'foo'", failure.issues().get(0).diagnostics());
     }
 
     @Test

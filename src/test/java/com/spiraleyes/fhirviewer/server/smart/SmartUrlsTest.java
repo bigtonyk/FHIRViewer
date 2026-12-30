@@ -2,6 +2,7 @@ package com.spiraleyes.fhirviewer.server.smart;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -60,6 +61,27 @@ class SmartUrlsTest {
     }
 
     @Test
+    @DisplayName("SMART URLs with embedded credentials are refused everywhere")
+    void embeddedCredentialsAreRefused() {
+        assertThrows(IllegalArgumentException.class,
+                () -> SmartUrls.normalizeFhirBase("https://user:secret@example.com/fhir"));
+        assertThrows(IllegalArgumentException.class,
+                () -> SmartUrls.normalizeFhirBase("https://user@example.com/fhir"));
+        assertThrows(IllegalArgumentException.class,
+                () -> SmartUrls.discoveryUrl(
+                        "https://user:secret@example.com/fhir/.well-known/smart-configuration"));
+        assertNull(SmartUrls.parseOrNull("https://user:secret@example.com/auth/authorize"),
+                "SMART endpoints must not carry embedded credentials");
+    }
+
+    @Test
+    @DisplayName("The origin used in messages never contains embedded credentials")
+    void originHidesEmbeddedCredentials() {
+        assertEquals("https://example.com:8443",
+                SmartDiscoveryService.originOf("https://user:secret@example.com:8443/fhir"));
+    }
+
+    @Test
     @DisplayName("The discovery URL is the base plus the one well-known path")
     void discoveryUrlIsBuiltFromTheBase() {
         assertEquals("https://example.com/fhir/.well-known/smart-configuration",
@@ -82,6 +104,12 @@ class SmartUrlsTest {
         assertFalse(SmartUrls.isLoopback("example.com"));
         assertFalse(SmartUrls.isLoopback("1270.example.com"),
                 "a host that merely starts with the digits is not this machine");
+        assertFalse(SmartUrls.isLoopback("127.evil.example"),
+                "a host name that starts with 127. is a remote host, not loopback");
+        assertFalse(SmartUrls.isLoopback("127.0.0.256"));
         assertFalse(SmartUrls.isLoopback(null));
+        assertEquals("https://127.evil.example/fhir",
+                SmartUrls.normalizeFhirBase("127.evil.example/fhir"),
+                "a remote host ending in 127.* must not get plain http");
     }
 }

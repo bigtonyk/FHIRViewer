@@ -48,29 +48,29 @@ public final class SmartJwksFetcher {
         if (jwksUri == null || jwksUri.isBlank()) {
             return List.of();
         }
-        URI uri;
-        try {
-            uri = URI.create(jwksUri.strip());
-        } catch (IllegalArgumentException e) {
+        URI uri = SmartUrls.parseOrNull(jwksUri);
+        if (uri == null || ("http".equalsIgnoreCase(uri.getScheme())
+                && !SmartUrls.isLoopback(uri.getHost()))) {
             return List.of();
         }
-        if ("http".equalsIgnoreCase(uri.getScheme())
-                && !SmartUrls.isLoopback(uri.getHost())) {
-            return List.of();
-        }
-        try {
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(connectTimeout)
-                    .followRedirects(HttpClient.Redirect.NEVER)
-                    .build();
-            HttpRequest request = HttpRequest.newBuilder(uri)
-                    .timeout(requestTimeout)
-                    .header("Accept", "application/json")
-                    .GET()
-                    .build();
+        try (HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(connectTimeout)
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build()) {
+            HttpRequest request;
+            try {
+                request = HttpRequest.newBuilder(uri)
+                        .timeout(requestTimeout)
+                        .header("Accept", "application/json")
+                        .GET()
+                        .build();
+            } catch (IllegalArgumentException invalid) {
+                return List.of();
+            }
             HttpResponse<InputStream> response =
                     client.send(request, HttpResponse.BodyHandlers.ofInputStream());
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                response.body().close();
                 return List.of();
             }
             return parse(readCapped(response.body()));

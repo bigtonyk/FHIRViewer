@@ -379,7 +379,7 @@ class ServerDefinitionPersistenceTest {
 
         String raw = Files.readString(settingsFile);
         assertFalse(raw.contains("hunter2-secret"), "the password must not be on disk in the clear");
-        assertTrue(raw.contains("v1$"), "it should be there in the SecretBox envelope");
+        assertTrue(raw.contains("v2$"), "it should be there in the SecretBox envelope");
 
         // Still readable with the right passphrase, which is what makes the check above a
         // real restriction rather than data loss.

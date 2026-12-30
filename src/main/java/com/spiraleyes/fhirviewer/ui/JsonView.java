@@ -1,10 +1,15 @@
 package com.spiraleyes.fhirviewer.ui;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.function.Consumer;
 
 import javafx.application.Platform;
+import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.ReadOnlyBooleanProperty;
+import javafx.beans.property.SimpleBooleanProperty;
 import javafx.scene.control.Button;
+import javafx.scene.control.Label;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.Tooltip;
@@ -31,7 +36,31 @@ public class JsonView extends VBox implements ElementNavigationTarget {
     private final Button copyButton = new Button("Copy");
     private final Button formatButton = new Button("Format");
     private final Button applyButton = new Button("Apply Changes");
+    private final Label editMark = new Label("Unapplied edits");
     private final ScrollPane scrollPane = new ScrollPane();
+    private final BooleanProperty edited = new SimpleBooleanProperty(false);
+    private final FindBar findBar = new FindBar(new FindBar.Listener() {
+        @Override
+        public void queryChanged(String query) {
+            find(query);
+        }
+
+        @Override
+        public void next() {
+            nextMatch();
+        }
+
+        @Override
+        public void previous() {
+            previousMatch();
+        }
+    });
+    private final TextMatcher matcher = new TextMatcher();
+    /** Called with candidate tree paths for the current match. */
+    private Consumer<List<String>> onSelectPath = paths -> { };
+
+    /** The text last shown from the resource; the editor differs from it while editing. */
+    private String shownText = "";
 
     /** Called with the edited text when the user applies the changes. */
     private Consumer<String> applyHandler = text -> { };
@@ -64,6 +93,15 @@ public class JsonView extends VBox implements ElementNavigationTarget {
         formatButton.getStyleClass().addAll("button-flat", "flat");
         formatButton.setOnAction(event -> format());
 
+        editMark.getStyleClass().add("edit-mark");
+        editMark.setTooltip(new Tooltip(
+                "The text differs from the resource. Apply Changes to keep it, or discard it."));
+        showEditMark(false);
+        area.textProperty().addListener((observable, previous, text) -> {
+            updateEditedState();
+            refreshFind();
+        });
+
         applyButton.getStyleClass().add("button-primary");
         applyButton.setTooltip(new Tooltip(
                 "Parse and validate the edited JSON, then replace the current resource with it."));
@@ -74,10 +112,13 @@ public class JsonView extends VBox implements ElementNavigationTarget {
             if (event.isShortcutDown() && event.getCode() == KeyCode.ENTER) {
                 applyHandler.accept(area.getText());
                 event.consume();
+            } else if (event.isShortcutDown() && event.getCode() == KeyCode.F) {
+                findBar.focusQuery();
+                event.consume();
             }
         });
 
-        HBox toolbar = new HBox(copyButton, formatButton, applyButton);
+        HBox toolbar = new HBox(copyButton, formatButton, editMark, applyButton, findBar);
         toolbar.getStyleClass().add("code-toolbar");
         HBox.setHgrow(toolbar, Priority.ALWAYS);  // Allow toolbar to grow horizontally
 
@@ -85,7 +126,7 @@ public class JsonView extends VBox implements ElementNavigationTarget {
         showNothing();
     }
 
-    /** Displays the supplied JSON text. */
+    /** Displays the supplied JSON text as the new unedited baseline. */
     public void show(String json) {
         setText(json == null ? "" : json);
         area.positionCaret(0);
@@ -96,9 +137,101 @@ public class JsonView extends VBox implements ElementNavigationTarget {
         return area.getText();
     }
 
+    /** Whether the editor text differs from the resource text last shown. */
+    public boolean hasUnappliedEdits() {
+        return edited.get();
+    }
+
+    /** True while the editor text differs from the resource; the tab title can bind to it. */
+    public ReadOnlyBooleanProperty editedProperty() {
+        return edited;
+    }
+
+    /** Whether the "Unapplied edits" mark is shown in the toolbar. */
+    boolean isEditMarkShown() {
+        return editMark.isVisible() && editMark.isManaged();
+    }
+
+    /** Puts the resource text back into the editor, dropping unapplied edits. */
+    public void discardEdits() {
+        setText(shownText);
+        area.positionCaret(0);
+    }
+
+    /** Replaces the editor text as typing would; used by tests. */
+    void setEditorText(String text) {
+        area.setText(text);
+    }
+
     /** Installs the handler that applies the edited text to the current resource. */
     public void setOnApplyRequested(Consumer<String> handler) {
         this.applyHandler = handler == null ? text -> { } : handler;
+    }
+
+    /** Installs the handler that selects the tree node for the current find match. */
+    public void setOnSelectPath(Consumer<List<String>> handler) {
+        this.onSelectPath = handler == null ? paths -> { } : handler;
+    }
+
+    /** The find controls of this view. */
+    FindBar findBar() {
+        return findBar;
+    }
+
+    /** Runs a find over the editor text and shows the first match. */
+    void find(String query) {
+        int count = matcher.update(area.getText(), query);
+        if (count == 0) {
+            findBar.showCount(0, 0);
+            return;
+        }
+        showCurrentMatch();
+    }
+
+    /** Moves to the next match, wrapping around at the end. */
+    void nextMatch() {
+        if (matcher.next()) {
+            showCurrentMatch();
+        }
+    }
+
+    /** Moves to the previous match, wrapping around at the start. */
+    void previousMatch() {
+        if (matcher.previous()) {
+            showCurrentMatch();
+        }
+    }
+
+    /** Re-runs the current query after the editor text changed. */
+    private void refreshFind() {
+        String query = findBar.queryField().getText();
+        if (query != null && !query.isEmpty()) {
+            find(query);
+        }
+    }
+
+    /** Selects the current match in the text and selects its tree node. */
+    private void showCurrentMatch() {
+        findBar.showCount(matcher.current(), matcher.count());
+        String text = area.getText();
+        int start = matcher.currentOffset();
+        int end = Math.min(start + matcher.query().length(), text.length());
+        area.selectRange(start, end);
+        Platform.runLater(() -> {
+            area.setScrollTop(area.getScrollTop() + 1);
+            area.setScrollTop(area.getScrollTop() - 1);
+        });
+        onSelectPath.accept(TextPathIndex.jsonCandidatesAt(text, start));
+    }
+
+    /** Start of the current text selection; used by tests. */
+    int selectionStart() {
+        return area.getSelection().getStart();
+    }
+
+    /** End of the current text selection; used by tests. */
+    int selectionEnd() {
+        return area.getSelection().getEnd();
     }
 
     /** Clears the view. */
@@ -107,7 +240,20 @@ public class JsonView extends VBox implements ElementNavigationTarget {
     }
 
     private void setText(String text) {
+        shownText = text;
         area.setText(text);
+        updateEditedState();
+    }
+
+    private void updateEditedState() {
+        boolean differs = !area.getText().equals(shownText);
+        edited.set(differs);
+        showEditMark(differs);
+    }
+
+    private void showEditMark(boolean visible) {
+        editMark.setVisible(visible);
+        editMark.setManaged(visible);
     }
 
     @Override

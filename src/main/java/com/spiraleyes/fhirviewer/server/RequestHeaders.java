@@ -146,6 +146,28 @@ public final class RequestHeaders {
     }
 
     /**
+     * True when a header name looks like it could carry a credential, including vendor
+     * names not in the known list. Used when saving state to disk, where a wrongly kept
+     * header is a leak and a wrongly dropped one costs only a retype.
+     */
+    public static boolean isSecretLike(String name) {
+        if (name == null) {
+            return false;
+        }
+        if (isSecret(name)) {
+            return true;
+        }
+        String lower = name.toLowerCase(Locale.ROOT);
+        for (String marker : List.of("token", "secret", "key", "auth", "cookie",
+                "password", "credential", "session")) {
+            if (lower.contains(marker)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * The names, with every value replaced.
      *
      * <p>A credential set ends up in log lines and in the text of an exception, and a

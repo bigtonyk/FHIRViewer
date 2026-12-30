@@ -26,6 +26,11 @@ public final class Launcher {
     }
 
     public static void main(String[] args) {
+        // A launch link for an already running window goes to that window; this process
+        // then exits instead of opening a second one.
+        if (SingleInstance.forwardIfRunning(args)) {
+            return;
+        }
         Application.launch(Main.class, args);
     }
 }

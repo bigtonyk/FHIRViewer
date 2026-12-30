@@ -64,7 +64,10 @@ public final class SearchCriterion {
             text = text.substring(question + 1).trim();
         } else {
             int slash = text.indexOf('/');
-            if (slash >= 0) {
+            int equals = text.indexOf('=');
+            // Only a type prefix before the first slash is stripped. A reference value
+            // such as patient=Patient/p1 already is a query, so its slash is kept.
+            if (slash >= 0 && (equals < 0 || slash < equals)) {
                 text = text.substring(slash + 1).trim();
             }
         }
@@ -95,8 +98,12 @@ public final class SearchCriterion {
         return value;
     }
 
+    /**
+     * Never prints the value: a search term can be a patient name or another identifier.
+     * The shape is kept so a log line can still say which parameter was searched.
+     */
     @Override
     public String toString() {
-        return isRaw() ? "?" + value : name + "=" + value;
+        return isRaw() ? "?<raw query>" : name + "=<value>";
     }
 }

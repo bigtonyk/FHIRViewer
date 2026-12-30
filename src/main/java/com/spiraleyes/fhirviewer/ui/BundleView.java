@@ -1,6 +1,7 @@
 package com.spiraleyes.fhirviewer.ui;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 import javafx.geometry.Insets;
@@ -74,6 +75,46 @@ public class BundleView extends VBox {
         } finally {
             updating = false;
         }
+    }
+
+    /**
+     * Shows which entry the viewer is displaying, so the list stays in step when a
+     * reference target, Back or Forward switches the entry. A {@code null} entry means
+     * the whole Bundle is on screen.
+     */
+    public void selectEntry(BundleEntryInfo entry) {
+        updating = true;
+        try {
+            if (entry == null) {
+                showWholeBundle.setSelected(true);
+                entryList.setDisable(true);
+                entryList.getSelectionModel().clearSelection();
+                return;
+            }
+            showWholeBundle.setSelected(false);
+            entryList.setDisable(false);
+            BundleEntryInfo match = null;
+            for (BundleEntryInfo candidate : entryList.getItems()) {
+                if (candidate.index() == entry.index()
+                        && Objects.equals(candidate.displayName(), entry.displayName())) {
+                    match = candidate;
+                    break;
+                }
+            }
+            if (match == null) {
+                entryList.getSelectionModel().clearSelection();
+            } else {
+                entryList.getSelectionModel().select(match);
+            }
+        } finally {
+            updating = false;
+        }
+    }
+
+    /** The entry marked as displayed in the list, or {@code null} for the whole Bundle. */
+    BundleEntryInfo selectedEntry() {
+        return showWholeBundle.isSelected()
+                ? null : entryList.getSelectionModel().getSelectedItem();
     }
 
     /** Resets the view when the loaded resource is not a Bundle. */

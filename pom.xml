@@ -6,7 +6,7 @@
 
   <groupId>com.spiraleyes.fhirviewer</groupId>
   <artifactId>fhir-viewer</artifactId>
-  <version>2.0.0</version>
+  <version>2.2.0</version>
   <packaging>jar</packaging>
 
   <name>FHIR Resource Viewer</name>
@@ -79,7 +79,14 @@
       suffix, which is what a shipped build should say anyway - a build offered
       to someone is not a snapshot.
     -->
-    <dist.version>2.0.0</dist.version>
+    <dist.version>2.2.0</dist.version>
+
+    <!--
+      Launcher icon handed to jpackage. Windows uses the .ico. A macOS build
+      overrides this to the .icns in the profile at the end of this file,
+      because jpackage on macOS accepts only .icns.
+    -->
+    <dist.icon>src/main/resources/FHIRViewer.ico</dist.icon>
   </properties>
 
   <dependencies>
@@ -323,6 +330,7 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-clean-plugin</artifactId>
+        <version>3.4.1</version>
         <configuration>
           <failOnError>false</failOnError>
           <filesets>
@@ -686,14 +694,15 @@
                     <argument>--java-options</argument>
                     <argument>--add-opens java.base/java.lang=ALL-UNNAMED --add-opens javafx.graphics/com.sun.javafx.application=ALL-UNNAMED</argument>
                     <!--
-                      The .exe file icon. Must be a Windows .ico file on disk
-                      (jpackage does not read it from the jar), so it is taken
-                      from the source tree. The in-window title-bar icon is the
-                      PNG exported from this same file (see Main.applyWindowIcon),
-                      because JavaFX cannot decode .ico.
+                      The launcher icon. Must be a file on disk (jpackage does
+                      not read it from the jar), so it is taken from the source
+                      tree: .ico on Windows, .icns on macOS via dist.icon. The
+                      in-window title-bar icon is the PNG exported from this
+                      same artwork (see Main.applyWindowIcon), because JavaFX
+                      cannot decode .ico.
                     -->
                     <argument>--icon</argument>
-                    <argument>src/main/resources/FHIRViewer.ico</argument>
+                    <argument>${dist.icon}</argument>
                   </arguments>
                 </configuration>
               </execution>
@@ -772,6 +781,23 @@
 
         </plugins>
       </build>
+    </profile>
+
+    <!--
+      macOS needs an .icns launcher icon; jpackage rejects the Windows .ico.
+      Activated by the operating system, so the same 'mvnw -Pdist package'
+      command works on every platform.
+    -->
+    <profile>
+      <id>dist-macos-icon</id>
+      <activation>
+        <os>
+          <family>mac</family>
+        </os>
+      </activation>
+      <properties>
+        <dist.icon>src/main/resources/FHIRViewer.icns</dist.icon>
+      </properties>
     </profile>
   </profiles>
 

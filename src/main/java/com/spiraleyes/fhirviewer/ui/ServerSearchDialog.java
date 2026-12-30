@@ -1,5 +1,6 @@
 package com.spiraleyes.fhirviewer.ui;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Callable;
@@ -31,6 +32,7 @@ import com.spiraleyes.fhirviewer.server.SearchRequest;
 import com.spiraleyes.fhirviewer.server.SearchResultPage;
 import com.spiraleyes.fhirviewer.server.ServerCapabilities;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
+import com.spiraleyes.fhirviewer.service.ValidationBatchService;
 
 /**
  * The FHIR server search dialog, following the plan's workflow: select a server, load
@@ -121,6 +123,22 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
     private String lastPageToken;
     /** The links of the Bundle currently shown, which decide which page buttons are live. */
     private SearchPageLinks lastLinks = SearchPageLinks.none();
+    /**
+     * The server that produced the results and paging links currently shown.
+     *
+     * <p>Kept separately from the server selector: switching servers clears the results, and
+     * opening or paging must never attach them to a different server than the one that sent
+     * them.</p>
+     */
+    private com.spiraleyes.fhirviewer.server.FhirServerConfiguration resultsServer;
+    /** True when the user closed the dialog with "Validate all results". */
+    private boolean validateAllRequested;
+
+    /** The call in flight, and whether the dialog has already closed. */
+    private BackgroundTasks.Running running;
+    private boolean closed;
+    /** Increases for every new request, so a late answer cannot touch the dialog. */
+    private long operationId;
 
     public ServerSearchDialog(
             FhirServerService serverService,
@@ -129,7 +147,7 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
             ThemeManager themeManager,
             SearchMemory memory) {
         this(serverService, serverManager, fhirService, themeManager, memory,
-                new ServerCapabilitiesCache());
+                new ServerCapabilitiesCache(), false);
     }
 
     /**
@@ -145,6 +163,22 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
             ThemeManager themeManager,
             SearchMemory memory,
             ServerCapabilitiesCache capabilitiesCache) {
+        this(serverService, serverManager, fhirService, themeManager, memory,
+                capabilitiesCache, false);
+    }
+
+    /**
+     * Creates the dialog, optionally offering a "Validate all results" button
+     * that hands the current result page to batch validation.
+     */
+    public ServerSearchDialog(
+            FhirServerService serverService,
+            FhirServerManager serverManager,
+            com.spiraleyes.fhirviewer.service.FhirService fhirService,
+            ThemeManager themeManager,
+            SearchMemory memory,
+            ServerCapabilitiesCache capabilitiesCache,
+            boolean offerValidateAll) {
         this.memory = Objects.requireNonNull(memory, "memory");
         this.capabilitiesCache = Objects.requireNonNull(capabilitiesCache, "capabilitiesCache");
         this.serverService = serverService;
@@ -164,7 +198,7 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
 
         connectButton.getStyleClass().add("button-ghost");
         connectButton.setTooltip(new Tooltip("Read the server's CapabilityStatement to list its resource types."));
-        connectButton.setOnAction(event -> loadCapabilities());
+        connectButton.setOnAction(event -> loadCapabilities(true, null));
 
         searchButton.getStyleClass().add("button-primary");
         searchButton.setDisable(true);
@@ -224,9 +258,14 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
         pageInfo.getStyleClass().add("app-subtitle");
 
         ButtonType openType = new ButtonType("Open in viewer", ButtonBar.ButtonData.OK_DONE);
+        ButtonType validateAllType = offerValidateAll
+                ? new ButtonType("Validate all results", ButtonBar.ButtonData.OTHER) : null;
         VBox content = new VBox(10, criteriaGrid(), statusLabel, pageInfo, results);
         getDialogPane().setContent(content);
         getDialogPane().getButtonTypes().addAll(openType, ButtonType.CANCEL);
+        if (validateAllType != null) {
+            getDialogPane().getButtonTypes().add(1, validateAllType);
+        }
         // Wide enough for the criteria editor's buttons. "Parameters" / "Search string" and
         // "Add parameter" / "Remove last" were clipped at the old width, which is a worse
         // failure than a wide dialog: a button reading "Add param" is a guess.
@@ -249,13 +288,32 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
             cancel.getStyleClass().add("button-ghost");
         }
 
+        serverBox.valueProperty().addListener((observable, previous, current) -> {
+            if (previous != current) {
+                cancelRunning();
+                setBusy(false, null);
+                clearResultsForServerChange();
+            }
+        });
+
         setResultConverter(button -> {
+            if (validateAllType != null && validateAllType.equals(button)) {
+                validateAllRequested = true;
+                return null;
+            }
             // openType, not ButtonType.OK: those are different objects, and the pane was
             // never given the predefined OK type. Comparing against OK made this answer
             // null for every press of "Open in viewer", so a picked resource was
             // discarded and the window never received anything to show.
             IBaseResource resource = openType.equals(button) ? selectedResource() : null;
-            return resource == null ? null : pickedFor(resource, serverBox.getValue());
+            com.spiraleyes.fhirviewer.server.FhirServerConfiguration sourceServer =
+                    resultsServer != null ? resultsServer : serverBox.getValue();
+            return resource == null ? null : pickedFor(resource, sourceServer);
+        });
+
+        setOnHidden(event -> {
+            closed = true;
+            cancelRunning();
         });
 
         restoreLastSearch();
@@ -272,6 +330,23 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
      * <p>A remembered server that is no longer configured is skipped rather than forced —
      * a renamed or deleted server should leave the rest of the form usable.</p>
      */
+    /** Drops results and paging state that belonged to the server just left behind. */
+    private void clearResultsForServerChange() {
+        results.getItems().clear();
+        results.getSelectionModel().clearSelection();
+        lastRequest = null;
+        lastPageToken = null;
+        lastLinks = SearchPageLinks.none();
+        resultsServer = null;
+        pageInfo.setText(" ");
+        statusLabel.getStyleClass().remove("status-error");
+        statusLabel.setText(" ");
+        updatePageButtons(false);
+        if (openButton != null) {
+            openButton.setDisable(true);
+        }
+    }
+
     private void restoreLastSearch() {
         SearchMemory.Search last = memory.last();
         if (last == null) {
@@ -334,7 +409,7 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
         // Load capabilities still re-reads on demand, so a server that has gained a
         // resource type can still be picked up.
         if (typeBox.getItems().isEmpty()) {
-            loadCapabilities(() -> {
+            loadCapabilities(false, () -> {
                 // Runs after the types land, so the type is not replaced by the first in
                 // the list - see simulateCapabilitiesArriving.
                 search(null);
@@ -394,6 +469,28 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
         return results.getSelectionModel().getSelectedItem();
     }
 
+    /** True when the dialog was closed with "Validate all results". */
+    boolean validateAllRequested() {
+        return validateAllRequested;
+    }
+
+    /**
+     * The result page shown when the user asked to validate all results, as batch
+     * inputs labelled with the server they came from. Empty unless that button was used.
+     */
+    List<ValidationBatchService.Input> resultsForBatch() {
+        if (!validateAllRequested || resultsServer == null) {
+            return List.of();
+        }
+        List<ValidationBatchService.Input> inputs = new ArrayList<>();
+        for (IBaseResource resource : results.getItems()) {
+            Picked picked = pickedFor(resource, resultsServer);
+            inputs.add(ValidationBatchService.Input.resource(resource,
+                    picked.resource().getSourceName()));
+        }
+        return List.copyOf(inputs);
+    }
+
     /**
      * Wraps the picked resource for the existing viewer, with the server that produced it.
      *
@@ -417,25 +514,23 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
         return new Picked(loaded, origin);
     }
 
-    /** Reads the chosen server's capabilities and fills the resource type list. */
-    private void loadCapabilities() {
-        loadCapabilities(null);
-    }
-
     /**
      * Reads the capabilities, then runs {@code afterwards} if it succeeded.
      *
      * <p>The callback exists so restoring the last search can wait for the type list before
      * searching. Doing it the other way round - searching, then loading types - would let
      * the type selectFirst() replace what was being searched for.</p>
+     *
+     * <p>When {@code refresh} is true the cache is skipped: the Load capabilities button
+     * asks for a fresh read, so a server that has been upgraded can be seen.</p>
      */
-    private void loadCapabilities(Runnable afterwards) {
+    private void loadCapabilities(boolean refresh, Runnable afterwards) {
         com.spiraleyes.fhirviewer.server.FhirServerConfiguration server = serverBox.getValue();
         if (server == null) {
             return;
         }
-        com.spiraleyes.fhirviewer.server.ServerCapabilities cached =
-                capabilitiesCache.get(server.baseUrl());
+        com.spiraleyes.fhirviewer.server.ServerCapabilities cached = refresh ? null
+                : capabilitiesCache.get(server.baseUrl());
         if (cached != null) {
             // Known already: a capability statement describes the software, not the data,
             // so it does not change while the viewer is running. Apply it and go straight
@@ -449,6 +544,9 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
         setBusy(true, "Reading capabilities of " + server.baseUrl() + " ...");
         run(() -> new Attempt<>(serverService.capabilities(server), null), attempt -> {
             setBusy(false, null);
+            if (serverBox.getValue() != server) {
+                return;
+            }
             if (!attempt.succeeded()) {
                 reportFailure(attempt.failure());
                 return;
@@ -480,8 +578,12 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
      * otherwise it fetches the page the token names.
      */
     private void search(String pageToken) {
-        com.spiraleyes.fhirviewer.server.FhirServerConfiguration server = serverBox.getValue();
+        com.spiraleyes.fhirviewer.server.FhirServerConfiguration server = pageToken == null
+                ? serverBox.getValue() : resultsServer;
         if (server == null) {
+            if (pageToken != null) {
+                reportFailure("Search for something first.");
+            }
             return;
         }
         String resourceType = typeBox.getValue();
@@ -509,15 +611,22 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
                 : "Fetching another page ...";
         setBusy(true, busy);
         boolean fetchingPage = pageToken != null;
+        com.spiraleyes.fhirviewer.server.FhirServerConfiguration requestServer = server;
         run(() -> fetchingPage
                 ? new Attempt<>(serverService.pageAt(server, pageToken), null)
                 : new Attempt<>(serverService.search(server, lastRequest), null), attempt -> {
             setBusy(false, null);
+            if (serverBox.getValue() != requestServer) {
+                // The selector moved while this request was in flight: the answer belongs to
+                // the server the dialog no longer shows.
+                return;
+            }
             if (!attempt.succeeded()) {
                 reportFailure(attempt.failure());
                 return;
             }
             SearchResultPage page = attempt.value();
+            resultsServer = requestServer;
             results.getItems().setAll(page.resources());
             results.getSelectionModel().clearSelection();
             // Every relation the server sent is kept. Each button follows the URL the
@@ -561,17 +670,25 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
         // One shared implementation; see BackgroundTasks for why this is not written out
         // per dialog any more. The local Attempt is bridged to the shared one in both
         // directions so this dialog's own call sites are unchanged by the refactor.
-        BackgroundTasks.runAttempt("fhir-server-search",
+        long token = ++operationId;
+        running = BackgroundTasks.runAttempt("fhir-server-search",
                 () -> work.call().toShared(),
                 shared -> {
-                    Attempt<T> result = Attempt.from(shared);
-                    if (result.succeeded()) {
-                        done.accept(result);
-                    } else {
-                        setBusy(false, null);
-                        reportFailure(result.failure());
+                    if (closed || token != operationId) {
+                        return;
                     }
+                    running = null;
+                    done.accept(Attempt.from(shared));
                 });
+    }
+
+    /** Stops the call in flight so its late answer cannot change the dialog. */
+    private void cancelRunning() {
+        operationId++;
+        if (running != null) {
+            running.cancel();
+            running = null;
+        }
     }
 
     /**
@@ -624,6 +741,11 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
         statusLabel.setText(message);
     }
 
+    /** The Load capabilities button, for tests. */
+    Button connectButton() {
+        return connectButton;
+    }
+
     /** The Search button, for tests. */
     Button searchButton() {
         return searchButton;
@@ -637,6 +759,21 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
     /** The status line, for tests. */
     String statusText() {
         return statusLabel.getText();
+    }
+
+    /** The results list, for tests. */
+    ListView<IBaseResource> resultsForTest() {
+        return results;
+    }
+
+    /** The Next page button, for tests. */
+    Button nextButton() {
+        return nextButton;
+    }
+
+    /** The server selector, for tests. */
+    ComboBox<com.spiraleyes.fhirviewer.server.FhirServerConfiguration> serverBox() {
+        return serverBox;
     }
 
     /** The chosen server's name, for tests. */
@@ -658,7 +795,7 @@ public class ServerSearchDialog extends Dialog<ServerSearchDialog.Picked> {
     }
 
     /**
-     * Runs the part of {@link #loadCapabilities()} that runs once the types are known, so a
+     * Runs the part of loadCapabilities that runs once the types are known, so a
      * test can check what happens to the form when they arrive.
      *
      * <p>Package-private and on purpose: the ordering here is the bug - the type list is

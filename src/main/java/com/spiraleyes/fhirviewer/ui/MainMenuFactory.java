@@ -38,6 +38,14 @@ final class MainMenuFactory {
 
         void validate();
 
+        void showValidationWorkbench();
+
+        void batchValidation();
+
+        void checkReferences();
+
+        void checkBundleReferences();
+
         void showUserGuide();
 
         void showSmartGuide();
@@ -48,37 +56,43 @@ final class MainMenuFactory {
     /** The menu items whose enabled state the window sets. */
     record Items(MenuItem save, MenuItem saveAs, MenuItem undo, MenuItem addChild, MenuItem delete,
             MenuItem openFromServer, MenuItem saveToServer, MenuItem refreshFromServer,
-            MenuItem patchOnServer, MenuItem deleteFromServer) {
+            MenuItem history, MenuItem patchOnServer, MenuItem deleteFromServer) {
     }
 
-    /** The built bar and the handles to its state-dependent items. */
-    record Result(MenuBar bar, Items items) {
+    /** The built bar, the handles to its state-dependent items and the recent-files menu. */
+    record Result(MenuBar bar, Items items, RecentFilesMenu recentFilesMenu) {
     }
 
     private final DocumentSession documentSession;
     private final ServerScreens serverScreens;
     private final ServerResourceActions serverResourceActions;
+    private final CompareActions compareActions;
     private final IgPackageActions igPackageActions;
     private final WorkspaceActions workspaceActions;
     private final AboutDialog aboutDialog;
     private final DocumentViews views;
     private final CheckMenuItem showUnpopulated;
+    private final CheckMenuItem allowMultipleWindows;
     private final Supplier<List<MenuItem>> themeItems;
     private final WindowActions window;
+    private final RecentFilesMenu recentFilesMenu = new RecentFilesMenu();
 
     MainMenuFactory(DocumentSession documentSession, ServerScreens serverScreens,
-            ServerResourceActions serverResourceActions, IgPackageActions igPackageActions,
+            ServerResourceActions serverResourceActions, CompareActions compareActions,
+            IgPackageActions igPackageActions,
             WorkspaceActions workspaceActions, AboutDialog aboutDialog, DocumentViews views,
-            CheckMenuItem showUnpopulated, Supplier<List<MenuItem>> themeItems,
-            WindowActions window) {
+            CheckMenuItem showUnpopulated, CheckMenuItem allowMultipleWindows,
+            Supplier<List<MenuItem>> themeItems, WindowActions window) {
         this.documentSession = documentSession;
         this.serverScreens = serverScreens;
         this.serverResourceActions = serverResourceActions;
+        this.compareActions = compareActions;
         this.igPackageActions = igPackageActions;
         this.workspaceActions = workspaceActions;
         this.aboutDialog = aboutDialog;
         this.views = views;
         this.showUnpopulated = showUnpopulated;
+        this.allowMultipleWindows = allowMultipleWindows;
         this.themeItems = themeItems;
         this.window = window;
     }
@@ -93,11 +107,13 @@ final class MainMenuFactory {
                 new MenuItem("Open from FHIR Server..."),
                 new MenuItem("Save to FHIR Server..."),
                 new MenuItem("Refresh from FHIR Server"),
+                new MenuItem("Version History..."),
                 new MenuItem("Patch on FHIR Server..."),
                 new MenuItem("Delete from FHIR Server..."));
 
         // Server actions start disabled: nothing is displayed and no server is known yet.
         items.refreshFromServer().setDisable(true);
+        items.history().setDisable(true);
         items.patchOnServer().setDisable(true);
         items.deleteFromServer().setDisable(true);
 
@@ -109,7 +125,7 @@ final class MainMenuFactory {
                 buildHelpMenu(),
                 igPackageActions.menu(),
                 buildWorkspaceMenu());
-        return new Result(bar, items);
+        return new Result(bar, items, recentFilesMenu);
     }
 
     private Menu buildFileMenu(Items items) {
@@ -154,6 +170,7 @@ final class MainMenuFactory {
         fileMenu.getItems().addAll(
                 newItem,
                 open,
+                recentFilesMenu.menu(),
                 items.openFromServer(),
                 new SeparatorMenuItem(),
                 items.save(),
@@ -226,7 +243,9 @@ final class MainMenuFactory {
                 collapseAll,
                 new SeparatorMenuItem(),
                 themesMenu,
-                showUnpopulated);
+                showUnpopulated,
+                new SeparatorMenuItem(),
+                allowMultipleWindows);
         return viewMenu;
     }
 
@@ -234,6 +253,23 @@ final class MainMenuFactory {
         MenuItem validate = new MenuItem("Validate Resource");
         validate.setAccelerator(KeyCombination.keyCombination("Shortcut+T"));
         validate.setOnAction(event -> window.validate());
+
+        MenuItem workbench = new MenuItem("Validation Workbench...");
+        workbench.setOnAction(event -> window.showValidationWorkbench());
+
+        MenuItem batchValidation = new MenuItem("Batch Validation...");
+        batchValidation.setOnAction(event -> window.batchValidation());
+
+        MenuItem checkReferences = new MenuItem("Check References...");
+        checkReferences.setOnAction(event -> window.checkReferences());
+
+        MenuItem checkBundleReferences = new MenuItem("Check Bundle References...");
+        checkBundleReferences.setOnAction(event -> window.checkBundleReferences());
+
+        // Read-only: compares the resource in the window with another local file or
+        // with its copy on a configured server, field by field.
+        MenuItem compare = new MenuItem("Compare...");
+        compare.setOnAction(event -> compareActions.compare());
 
         MenuItem searchServer = new MenuItem("Search FHIR Server...");
         searchServer.setAccelerator(KeyCombination.keyCombination("Shortcut+K"));
@@ -267,8 +303,17 @@ final class MainMenuFactory {
         MenuItem smartWorkbench = new MenuItem("SMART Launch Workbench...");
         smartWorkbench.setOnAction(event -> serverScreens.smartWorkbench());
 
+        // Real EHR launch: an EHR opens fhirviewer://launch?iss=...&launch=... and the OS
+        // starts this application with that link. Registration is per user, so it needs no
+        // administrator rights; the second item removes it again.
+        MenuItem registerHandler = new MenuItem("Register fhirviewer:// Launch Handler");
+        registerHandler.setOnAction(event -> serverScreens.registerSmartLaunchHandler());
+        MenuItem unregisterHandler = new MenuItem("Remove fhirviewer:// Launch Handler");
+        unregisterHandler.setOnAction(event -> serverScreens.unregisterSmartLaunchHandler());
+
         // Resource actions, enabled only when the displayed resource came from a server.
         items.refreshFromServer().setOnAction(event -> serverResourceActions.refresh());
+        items.history().setOnAction(event -> serverResourceActions.history());
         items.patchOnServer().setOnAction(event -> serverResourceActions.patch());
         items.deleteFromServer().setOnAction(event -> serverResourceActions.delete());
 
@@ -276,13 +321,14 @@ final class MainMenuFactory {
         // displayed resource, which is what the File menu is for. What remains here is
         // the server administration, plus the actions on a resource already read from
         // one.
-        return new Menu("Tools", null, validate, new SeparatorMenuItem(), searchServer,
-                items.refreshFromServer(), items.patchOnServer(),
+        return new Menu("Tools", null, validate, workbench, batchValidation, checkReferences, checkBundleReferences, compare, new SeparatorMenuItem(), searchServer,
+                items.refreshFromServer(), items.history(), items.patchOnServer(),
                 items.deleteFromServer(), new SeparatorMenuItem(), manageServers, managePlugins,
                 new SeparatorMenuItem(), serverStatus, runOperation,
                 new SeparatorMenuItem(), restConsole,
                 new SeparatorMenuItem(), scriptingConsole,
-                new SeparatorMenuItem(), smartWorkbench);
+                new SeparatorMenuItem(), smartWorkbench,
+                registerHandler, unregisterHandler);
     }
 
     private Menu buildHelpMenu() {

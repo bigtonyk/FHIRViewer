@@ -1,0 +1,158 @@
+package com.spiraleyes.fhirviewer.server;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+import ca.uhn.fhir.context.FhirContext;
+import ca.uhn.fhir.context.RuntimeResourceDefinition;
+import ca.uhn.fhir.context.RuntimeSearchParam;
+import ca.uhn.fhir.rest.api.RestSearchParameterTypeEnum;
+
+/**
+ * Plans the server searches that find resources referring to one resource.
+ *
+ * <p>Pure: no UI, no network. The plan is built from two inputs: the reference search
+ * parameters the FHIR specification defines for the target's type (read from the HAPI
+ * metadata), and what the server's CapabilityStatement advertises. A resource type is
+ * searched only when the server advertises search for it, and only with the reference
+ * parameters whose target includes the open resource's type and that the server lists
+ * (an empty parameter list on the server side means every parameter is allowed).</p>
+ *
+ * <p>Every usable reference parameter of a type gets its own query, so references through
+ * any parameter that can point at the target are found. Within a type, queries run in
+ * preference order: a parameter that points only at the target's type first (such as
+ * {@code patient} for a Patient, before a broad one such as {@code subject}), then the
+ * one with fewer targets, then by name. The plan lists every planned search; the caller
+ * decides how many to run at a time.</p>
+ */
+public final class ReferenceSearchPlan {
+
+    /** Why a plan has no queries: the server cannot do this search. */
+    public enum Reason {
+        /** At least one query can run. */
+        NONE,
+        /** The open resource has no resource type. */
+        NO_TARGET_TYPE,
+        /** The server listed no resource types it supports. */
+        NO_RESOURCE_TYPES,
+        /** No advertised resource type has search and a reference parameter to the target. */
+        NO_REFERENCE_SEARCH
+    }
+
+    /** One search to run: a resource type and the reference parameter to query. */
+    public record Query(String resourceType, String parameter) {
+    }
+
+    /**
+     * What can be searched.
+     *
+     * @param queries the searches to run, in server order; never {@code null}
+     * @param reason  why the plan is empty, or {@link Reason#NONE} when it has queries
+     */
+    public record Plan(List<Query> queries, Reason reason) {
+
+        /** True when at least one search can run. */
+        public boolean canSearch() {
+            return reason == Reason.NONE && !queries.isEmpty();
+        }
+    }
+
+    private ReferenceSearchPlan() {
+    }
+
+    /** Plans the searches for references to {@code targetType} on a server. */
+    public static Plan plan(FhirContext context, String targetType,
+            ServerCapabilities capabilities) {
+        String target = targetType == null ? "" : targetType.trim();
+        if (target.isEmpty()) {
+            return new Plan(List.of(), Reason.NO_TARGET_TYPE);
+        }
+        if (capabilities == null || capabilities.resourceTypes().isEmpty()) {
+            return new Plan(List.of(), Reason.NO_RESOURCE_TYPES);
+        }
+        if (context == null) {
+            return new Plan(List.of(), Reason.NO_REFERENCE_SEARCH);
+        }
+        List<Query> candidates = new ArrayList<>();
+        Set<Query> seenQueries = new LinkedHashSet<>();
+        Set<String> visitedTypes = new LinkedHashSet<>();
+        for (String listed : capabilities.resourceTypes()) {
+            String resourceType = listed == null ? "" : listed.trim();
+            if (resourceType.isEmpty() || !visitedTypes.add(resourceType)
+                    || !capabilities.supports(resourceType, ServerInteraction.SEARCH)) {
+                continue;
+            }
+            RuntimeResourceDefinition definition;
+            try {
+                definition = context.getResourceDefinition(resourceType);
+            } catch (RuntimeException unknownType) {
+                // A type this FHIR version does not define cannot have its parameters read.
+                continue;
+            }
+            List<String> advertised = capabilities.resource(resourceType)
+                    .map(ServerResourceCapabilities::searchParameters)
+                    .orElse(List.of());
+            List<RuntimeSearchParam> usable = new ArrayList<>();
+            for (RuntimeSearchParam parameter : definition.getSearchParams()) {
+                if (parameter.getParamType() != RestSearchParameterTypeEnum.REFERENCE) {
+                    continue;
+                }
+                String name = parameter.getName();
+                if (name == null || name.isBlank() || name.startsWith("_")) {
+                    continue;
+                }
+                if (!referencesTarget(parameter.getTargets(), target)) {
+                    continue;
+                }
+                if (!advertised.isEmpty() && !listed(advertised, name)) {
+                    continue;
+                }
+                usable.add(parameter);
+            }
+            usable.sort(Comparator
+                    .comparing((RuntimeSearchParam p) -> !p.getTargets().contains(target))
+                    .thenComparingInt(p -> p.getTargets().size())
+                    .thenComparing(RuntimeSearchParam::getName, String.CASE_INSENSITIVE_ORDER));
+            for (RuntimeSearchParam parameter : usable) {
+                Query query = new Query(resourceType, parameter.getName());
+                if (seenQueries.add(query)) {
+                    candidates.add(query);
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            return new Plan(List.of(), Reason.NO_REFERENCE_SEARCH);
+        }
+        return new Plan(List.copyOf(candidates), Reason.NONE);
+    }
+
+    /** True when the parameter's targets can hold the target type. */
+    private static boolean referencesTarget(Set<String> targets, String targetType) {
+        if (targets == null || targets.isEmpty()) {
+            return false;
+        }
+        return targets.contains(targetType) || targets.contains("Resource")
+                || targets.contains("DomainResource") || targets.contains("Any");
+    }
+
+    /** True when the server listed this parameter, ignoring any modifier suffix. */
+    private static boolean listed(List<String> advertised, String name) {
+        String wanted = name.trim().toLowerCase(Locale.ROOT);
+        for (String parameter : advertised) {
+            if (parameter == null || parameter.isBlank()) {
+                continue;
+            }
+            String trimmed = parameter.trim();
+            int colon = trimmed.indexOf(':');
+            String head = (colon < 0 ? trimmed : trimmed.substring(0, colon)).toLowerCase(Locale.ROOT);
+            if (head.equals(wanted)) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

@@ -1,18 +1,28 @@
 // Copyright (c) 2026 FHIRViewer contributors. SPDX-License-Identifier: GPL-3.0-only.
 package com.spiraleyes.fhirviewer.service;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -54,18 +64,36 @@ public final class PackageRegistryService {
      */
     private static final Pattern FILE_NAME_PART = Pattern.compile("[A-Za-z0-9._+-]+");
 
+    /** Largest package file accepted; a FHIR package is far smaller than this. */
+    public static final long MAX_PACKAGE_BYTES = 128L * 1024 * 1024;
+
+    /** Largest registry metadata answer accepted, enforced while streaming. */
+    public static final long MAX_PACKUMENT_BYTES = 8L * 1024 * 1024;
+
     private static final Logger logger = LoggerFactory.getLogger(PackageRegistryService.class);
 
+    private final String registryUrl;
     private final HttpClient httpClient;
+    private final long maxPackumentBytes;
+    private final long maxPackageBytes;
     private final ObjectMapper objectMapper;
     /** Package id -> packument JSON, so one session does not refetch metadata. */
     private final Map<String, String> packumentCache = new ConcurrentHashMap<>();
 
     public PackageRegistryService() {
-        this.httpClient = HttpClient.newBuilder()
+        this(REGISTRY_URL, HttpClient.newBuilder()
                 .connectTimeout(REQUEST_TIMEOUT)
                 .followRedirects(HttpClient.Redirect.NORMAL)
-                .build();
+                .build(), MAX_PACKUMENT_BYTES, MAX_PACKAGE_BYTES);
+    }
+
+    /** Test seam: a local registry and smaller limits, without real downloads. */
+    PackageRegistryService(String registryUrl, HttpClient httpClient, long maxPackumentBytes,
+            long maxPackageBytes) {
+        this.registryUrl = registryUrl;
+        this.httpClient = httpClient;
+        this.maxPackumentBytes = maxPackumentBytes;
+        this.maxPackageBytes = maxPackageBytes;
         this.objectMapper = new ObjectMapper();
     }
 
@@ -210,9 +238,8 @@ public final class PackageRegistryService {
         if (cached != null) {
             return cached;
         }
-        String url = REGISTRY_URL + "/"
+        String url = registryUrl + "/"
                 + java.net.URLEncoder.encode(packageId, StandardCharsets.UTF_8);
-        HttpResponse<String> response;
         try {
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(url))
@@ -220,7 +247,28 @@ public final class PackageRegistryService {
                     .header("Accept", "application/json")
                     .GET()
                     .build();
-            response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<InputStream> response = httpClient.send(request,
+                    HttpResponse.BodyHandlers.ofInputStream());
+            try (InputStream body = response.body()) {
+                if (response.statusCode() == 404) {
+                    return null; // unknown package id
+                }
+                if (response.statusCode() != 200) {
+                    throw new PackageRegistryException("The FHIR package registry replied with HTTP "
+                            + response.statusCode() + " for package '" + packageId + "'.", null);
+                }
+                long declared = response.headers().firstValueAsLong("Content-Length").orElse(-1L);
+                if (declared > maxPackumentBytes) {
+                    throw new PackageRegistryException("The registry metadata for package '"
+                            + packageId + "' is larger than this application accepts.", null);
+                }
+                byte[] bytes = readCapped(body, maxPackumentBytes,
+                        "The registry metadata for package '" + packageId
+                                + "' is larger than this application accepts.");
+                String json = new String(bytes, StandardCharsets.UTF_8);
+                packumentCache.put(packageId, json);
+                return json;
+            }
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
@@ -228,15 +276,115 @@ public final class PackageRegistryService {
             throw new PackageRegistryException("Cannot reach the FHIR package registry at "
                     + REGISTRY_URL + ". Check your network connection. (" + e.getMessage() + ")", e);
         }
-        if (response.statusCode() == 404) {
-            return null; // unknown package id
+    }
+
+    /** Reads a response stream up to {@code maxBytes}, stopping as soon as the limit is crossed. */
+    private static byte[] readCapped(InputStream in, long maxBytes, String tooLargeMessage)
+            throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        long total = 0;
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new PackageRegistryException(tooLargeMessage, null);
+            }
+            out.write(buffer, 0, read);
         }
-        if (response.statusCode() != 200) {
-            throw new PackageRegistryException("The FHIR package registry replied with HTTP "
-                    + response.statusCode() + " for package '" + packageId + "'.", null);
+        return out.toByteArray();
+    }
+
+    /** Copies a downloaded package to disk while enforcing the size cap on every chunk. */
+    private static void copyPackageCapped(InputStream in, OutputStream out, long maxBytes,
+            String tooLargeMessage, MessageDigest digest) throws IOException {
+        byte[] buffer = new byte[8192];
+        long total = 0;
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > maxBytes) {
+                throw new PackageRegistryException(tooLargeMessage, null);
+            }
+            digest.update(buffer, 0, read);
+            out.write(buffer, 0, read);
         }
-        packumentCache.put(packageId, response.body());
-        return response.body();
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        String value = host.toLowerCase(Locale.ROOT);
+        return value.equals("localhost") || value.equals("127.0.0.1")
+                || value.equals("::1") || value.equals("[::1]");
+    }
+
+    /**
+     * The hash a downloaded package must match, taken from the registry metadata:
+     * {@code dist.integrity} (SRI) when present, otherwise {@code dist.shasum}.
+     */
+    private record ExpectedDigest(String algorithm, byte[] value) {
+
+        static ExpectedDigest forPackage(PackageInfo info, String label) {
+            String integrity = info.getIntegrity();
+            if (integrity != null && !integrity.isBlank()) {
+                ExpectedDigest parsed = parseIntegrity(integrity, label);
+                if (parsed != null) {
+                    return parsed;
+                }
+            }
+            String shasum = info.getShasum();
+            if (shasum != null && !shasum.isBlank()) {
+                try {
+                    return new ExpectedDigest("SHA-1", HexFormat.of().parseHex(shasum.trim()));
+                } catch (IllegalArgumentException invalid) {
+                    throw new PackageRegistryException(
+                            "The registry published an invalid shasum for " + label + ".", null);
+                }
+            }
+            throw new PackageRegistryException("The registry published no integrity hash for "
+                    + label + ", so the download was refused.", null);
+        }
+
+        /** Parses one or more SRI tokens such as {@code sha512-<base64>}. */
+        private static ExpectedDigest parseIntegrity(String integrity, String label) {
+            for (String token : integrity.trim().split("\\s+")) {
+                int dash = token.indexOf('-');
+                if (dash <= 0) {
+                    continue;
+                }
+                String algorithm = token.substring(0, dash).toLowerCase(Locale.ROOT);
+                if (!algorithm.matches("sha(1|256|384|512)")) {
+                    continue;
+                }
+                try {
+                    byte[] bytes = Base64.getDecoder().decode(token.substring(dash + 1));
+                    if (bytes.length > 0) {
+                        return new ExpectedDigest("SHA-" + algorithm.substring(3), bytes);
+                    }
+                } catch (IllegalArgumentException invalid) {
+                    throw new PackageRegistryException(
+                            "The registry published an invalid integrity hash for " + label + ".",
+                            invalid);
+                }
+            }
+            return null;
+        }
+
+        MessageDigest newDigest(String label) {
+            try {
+                return MessageDigest.getInstance(algorithm);
+            } catch (NoSuchAlgorithmException missing) {
+                throw new PackageRegistryException("This runtime cannot check the " + algorithm
+                        + " hash published for " + label + ".", missing);
+            }
+        }
+
+        void verify(byte[] actual, String label) {
+            if (!MessageDigest.isEqual(value, actual)) {
+                throw new PackageRegistryException("The downloaded package " + label
+                        + " does not match the integrity hash the registry published."
+                        + " It was discarded.", null);
+            }
+        }
     }
 
     /**
@@ -293,7 +441,9 @@ public final class PackageRegistryService {
                     getString(version, "fhirVersion"),
                     "", // canonical is not published in the packument
                     version.path("dist").path("tarball").asText(""),
-                    name));
+                    name,
+                    version.path("dist").path("integrity").asText(""),
+                    version.path("dist").path("shasum").asText("")));
         }
         return results;
     }
@@ -384,6 +534,24 @@ public final class PackageRegistryService {
                     + packageInfo.getPackageId() + " " + packageInfo.getVersion() + ".", null);
         }
         String label = packageInfo.getPackageId() + " " + packageInfo.getVersion();
+        URI downloadUri;
+        try {
+            downloadUri = URI.create(packageInfo.getDownloadUrl().trim());
+        } catch (IllegalArgumentException invalid) {
+            throw new PackageRegistryException("The registry published an invalid download location for "
+                    + label + ".", invalid);
+        }
+        String scheme = downloadUri.getScheme() == null ? ""
+                : downloadUri.getScheme().toLowerCase(Locale.ROOT);
+        String host = downloadUri.getHost();
+        // HTTPS is required, except for a loopback registry used in local tests.
+        if (host == null || host.isBlank()
+                || !("https".equals(scheme) || ("http".equals(scheme) && isLoopbackHost(host)))) {
+            throw new PackageRegistryException("Refusing to download " + label
+                    + " without HTTPS from " + packageInfo.getDownloadUrl()
+                    + ". Only https:// downloads are accepted.", null);
+        }
+        ExpectedDigest expected = ExpectedDigest.forPackage(packageInfo, label);
         try {
             Files.createDirectories(destination);
             Path targetPath = destination.resolve(fileNameOf(packageInfo)).normalize();
@@ -399,19 +567,44 @@ public final class PackageRegistryService {
                 return targetPath;
             }
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(packageInfo.getDownloadUrl()))
+                    .uri(downloadUri)
                     .timeout(REQUEST_TIMEOUT)
                     .header("Accept", "application/octet-stream")
                     .GET()
                     .build();
-            HttpResponse<Path> response = httpClient.send(request,
-                    HttpResponse.BodyHandlers.ofFile(targetPath));
-            if (response.statusCode() == 200) {
+            Path partPath = targetPath.resolveSibling(targetPath.getFileName() + ".part");
+            Files.deleteIfExists(partPath);
+            try {
+                String tooLarge = "The package " + label
+                        + " is larger than this application accepts.";
+                HttpResponse<InputStream> response = httpClient.send(request,
+                        HttpResponse.BodyHandlers.ofInputStream());
+                MessageDigest digest = expected.newDigest(label);
+                try (InputStream body = response.body()) {
+                    if (response.statusCode() != 200) {
+                        throw new PackageRegistryException("Download of " + label
+                                + " failed with HTTP " + response.statusCode() + ".", null);
+                    }
+                    long declared = response.headers().firstValueAsLong("Content-Length")
+                            .orElse(-1L);
+                    if (declared > maxPackageBytes) {
+                        throw new PackageRegistryException(tooLarge, null);
+                    }
+                    try (OutputStream out = Files.newOutputStream(partPath)) {
+                        copyPackageCapped(body, out, maxPackageBytes, tooLarge, digest);
+                    }
+                }
+                expected.verify(digest.digest(), label);
+                try {
+                    Files.move(partPath, targetPath, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException noAtomicMove) {
+                    Files.move(partPath, targetPath, StandardCopyOption.REPLACE_EXISTING);
+                }
                 return targetPath;
+            } finally {
+                Files.deleteIfExists(partPath);
             }
-            Files.deleteIfExists(targetPath); // clean up a partial download
-            throw new PackageRegistryException("Download of " + label + " failed with HTTP "
-                    + response.statusCode() + ".", null);
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
@@ -449,21 +642,29 @@ public final class PackageRegistryService {
     /** One published version of a package. */
     public static final class PackageInfo {
         private final String name, version, title, description, fhirVersion;
-        private final String canonicalUrl, downloadUrl, packageId;
+        private final String canonicalUrl, downloadUrl, packageId, integrity, shasum;
 
         public PackageInfo(String name, String version, String title, String description,
                           String fhirVersion, String canonicalUrl, String downloadUrl,
                           String packageId) {
+            this(name, version, title, description, fhirVersion, canonicalUrl, downloadUrl,
+                    packageId, "", "");
+        }
+
+        public PackageInfo(String name, String version, String title, String description,
+                          String fhirVersion, String canonicalUrl, String downloadUrl,
+                          String packageId, String integrity, String shasum) {
             this.name = name; this.version = version; this.title = title;
             this.description = description; this.fhirVersion = fhirVersion;
             this.canonicalUrl = canonicalUrl; this.downloadUrl = downloadUrl;
             this.packageId = packageId;
+            this.integrity = integrity; this.shasum = shasum;
         }
 
         /** A copy with a different display title. */
         public PackageInfo withTitle(String newTitle) {
             return new PackageInfo(name, version, newTitle, description, fhirVersion,
-                    canonicalUrl, downloadUrl, packageId);
+                    canonicalUrl, downloadUrl, packageId, integrity, shasum);
         }
 
         public String getName() { return name; }
@@ -474,6 +675,10 @@ public final class PackageRegistryService {
         public String getCanonicalUrl() { return canonicalUrl; }
         public String getDownloadUrl() { return downloadUrl; }
         public String getPackageId() { return packageId; }
+        /** SRI hash from {@code dist.integrity}, or empty when the registry published none. */
+        public String getIntegrity() { return integrity; }
+        /** SHA-1 hex from {@code dist.shasum}, or empty when the registry published none. */
+        public String getShasum() { return shasum; }
 
         /** For example {@code hl7.fhir.us.core#9.0.0}. */
         public String getKey() { return packageId + "#" + version; }

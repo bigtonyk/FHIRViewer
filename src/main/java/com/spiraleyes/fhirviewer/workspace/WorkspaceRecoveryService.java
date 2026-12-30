@@ -5,13 +5,21 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
+
+import com.spiraleyes.fhirviewer.util.FileSupport;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,6 +69,8 @@ public class WorkspaceRecoveryService {
     private long snapshotGeneration = 0;
     private long pendingGeneration = 0;
     private final Object snapshotLock = new Object();
+    /** Snapshot files written by this service, so another window's files are never removed. */
+    private final Set<Path> ownedSnapshots = new LinkedHashSet<>();
 
     /**
      * Asks the user about unsaved workspace state and returns what they chose. A supplier
@@ -76,8 +86,67 @@ public class WorkspaceRecoveryService {
         this.recoveryDir = userHome.resolve(".fhirviewer-recovery");
         try {
             Files.createDirectories(recoveryDir);
+            FileSupport.restrictDirectoryToOwner(recoveryDir);
         } catch (IOException e) {
             LOG.warn("Could not create the recovery directory {}: {}", recoveryDir, e.getMessage());
+        }
+        // Snapshots outlive the process. Look for the newest one so a restart can offer a
+        // workspace that was never saved to an archive file.
+        lastSnapshotPath = newestSnapshot();
+    }
+
+    private static final String SNAPSHOT_PREFIX = "workspace-";
+    private static final String SNAPSHOT_SUFFIX = ".snap";
+    private static final Pattern SNAPSHOT_NAME = Pattern.compile(
+            "^workspace-(.+)-(\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}(?:\\.\\d+)?Z)\\.snap$");
+    private static final Pattern SNAPSHOT_INSTANT = Pattern.compile(
+            "^(\\d{4}-\\d{2}-\\d{2})T(\\d{2})-(\\d{2})-(\\d{2})(\\.\\d+)?Z$");
+
+    private static boolean isSnapshotFile(Path path) {
+        String name = path.getFileName().toString();
+        return name.startsWith(SNAPSHOT_PREFIX) && name.endsWith(SNAPSHOT_SUFFIX);
+    }
+
+    private static String workspaceIdOf(Path path) {
+        Matcher name = SNAPSHOT_NAME.matcher(path.getFileName().toString());
+        return name.matches() ? name.group(1) : null;
+    }
+
+    /** The timestamp encoded in a snapshot file name, when it has the expected form. */
+    private static Optional<Instant> snapshotInstant(Path path) {
+        Matcher name = SNAPSHOT_NAME.matcher(path.getFileName().toString());
+        if (!name.matches()) {
+            return Optional.empty();
+        }
+        Matcher time = SNAPSHOT_INSTANT.matcher(name.group(2));
+        if (!time.matches()) {
+            return Optional.empty();
+        }
+        String normalized = time.group(1) + "T" + time.group(2) + ":" + time.group(3) + ":"
+                + time.group(4) + (time.group(5) == null ? "" : time.group(5)) + "Z";
+        try {
+            return Optional.of(Instant.parse(normalized));
+        } catch (RuntimeException e) {
+            return Optional.empty();
+        }
+    }
+
+    /** Oldest timestamp first; the file name breaks ties so ordering is stable. */
+    private static final Comparator<Path> SNAPSHOT_ORDER = Comparator
+            .comparing((Path p) -> snapshotInstant(p).orElse(Instant.MIN))
+            .thenComparing(p -> p.getFileName().toString());
+
+    /** The newest snapshot in the recovery directory, or {@code null} when there is none. */
+    private Path newestSnapshot() {
+        try (Stream<Path> entries = Files.list(recoveryDir)) {
+            return entries
+                    .filter(Files::isRegularFile)
+                    .filter(WorkspaceRecoveryService::isSnapshotFile)
+                    .max(SNAPSHOT_ORDER)
+                    .orElse(null);
+        } catch (IOException | RuntimeException e) {
+            LOG.warn("Could not read the recovery directory {}: {}", recoveryDir, e.getMessage());
+            return null;
         }
     }
 
@@ -120,12 +189,13 @@ public class WorkspaceRecoveryService {
     }
 
     public boolean restoreFromLastSnapshot() {
-        if (lastSnapshotPath == null || !Files.isRegularFile(lastSnapshotPath)) {
+        Path snapshot = lastSnapshotPath;
+        if (snapshot == null || !Files.isRegularFile(snapshot)) {
             LOG.debug("No recovery snapshot to restore");
             return false;
         }
         try {
-            WorkspaceMetadata m = WorkspaceArchiveReader.read(lastSnapshotPath);
+            WorkspaceMetadata m = WorkspaceArchiveReader.read(snapshot);
             // Check schema compatibility – newer snapshots require Inspect decision
             if (m.schemaVersion() > WorkspaceMetadata.CURRENT_SCHEMA_VERSION) {
                 LOG.warn("Recovery snapshot schema version {} is newer than the current workspace schema {}",
@@ -133,14 +203,13 @@ public class WorkspaceRecoveryService {
                 // Newer snapshot – do not auto-restore; the caller offers Inspect/Discard.
                 return false;
             }
-            workspaceService.restoreAll(m);
-            workspaceService.markDirty();
-            forgetSnapshot();
+            workspaceService.restoreRecovered(m);
+            forgetSnapshot(snapshot);
             LOG.info("Restored the workspace from a recovery snapshot");
             return true;
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             LOG.warn("Could not restore the recovery snapshot: {}", e.getMessage());
-            forgetSnapshot();
+            forgetSnapshot(snapshot);
             return false;
         }
     }
@@ -150,23 +219,57 @@ public class WorkspaceRecoveryService {
      * one or saved: a snapshot of the previous state is not this workspace's history.
      */
     public void forgetSnapshot() {
+        forgetSnapshot(null);
+    }
+
+    /**
+     * Forgets snapshots and deletes the given snapshot even when it was left by an earlier
+     * run and so is not in {@link #ownedSnapshots}. Only restore passes it: the user has
+     * just consumed that snapshot, so it must not be offered again after a restart.
+     */
+    private void forgetSnapshot(Path consumed) {
         // Bumping the generation also disowns snapshots that are still queued or being
         // written: clearing the path alone let one finish afterwards and offer itself back.
-        Path disowned;
+        // The same lock makes deletion atomic with accepting a snapshot, so a snapshot
+        // written after this reset is never part of the deleted set.
         synchronized (snapshotLock) {
             snapshotGeneration++;
-            disowned = lastSnapshotPath;
             lastSnapshotPath = null;
-        }
-        // A snapshot that finished before this call is already on disk. Disowning only
-        // the path left that file behind as a recovery point for a state nobody owns.
-        if (disowned != null) {
-            try {
-                Files.deleteIfExists(disowned);
-            } catch (IOException e) {
-                LOG.warn("Could not remove the forgotten snapshot {}: {}",
-                        disowned.getFileName(), e.getMessage());
+            Set<Path> toDelete = new LinkedHashSet<>(ownedSnapshots);
+            if (consumed != null) {
+                toDelete.add(consumed);
+                addOlderSnapshotsOf(consumed, toDelete);
             }
+            ownedSnapshots.clear();
+            for (Path snapshot : toDelete) {
+                deleteSnapshot(snapshot);
+            }
+        }
+    }
+
+    /** Restoring a snapshot also discards older copies of that same workspace. */
+    private void addOlderSnapshotsOf(Path consumed, Set<Path> targets) {
+        String workspaceId = workspaceIdOf(consumed);
+        if (workspaceId == null) {
+            return;
+        }
+        try (Stream<Path> entries = Files.list(recoveryDir)) {
+            entries.filter(Files::isRegularFile)
+                    .filter(WorkspaceRecoveryService::isSnapshotFile)
+                    .filter(candidate -> workspaceId.equals(workspaceIdOf(candidate)))
+                    .filter(candidate -> SNAPSHOT_ORDER.compare(candidate, consumed) <= 0)
+                    .forEach(targets::add);
+        } catch (IOException e) {
+            LOG.warn("Could not read the recovery directory {}: {}", recoveryDir, e.getMessage());
+        }
+    }
+
+    private void deleteSnapshot(Path snapshot) {
+        try {
+            Files.deleteIfExists(snapshot);
+        } catch (IOException e) {
+            LOG.warn("Could not remove the forgotten snapshot {}: {}",
+                    snapshot.getFileName(), e.getMessage());
         }
     }
 
@@ -213,35 +316,46 @@ public class WorkspaceRecoveryService {
         try {
             Path t = p.resolveSibling(p.getFileName() + ".tmp");
             WorkspaceArchiveWriter.write(t, sm);
-            Files.move(t, p, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException e) { LOG.warn("Could not write a recovery snapshot: {}", e.getMessage()); }
+            try {
+                Files.move(t, p, StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException noAtomicMove) {
+                Files.move(t, p, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            LOG.warn("Could not write a recovery snapshot: {}", e.getMessage());
+            return;
+        }
         synchronized (snapshotLock) {
             if (generation != snapshotGeneration) {
                 // Saved or replaced while this was being written: the file describes a state
                 // that is no longer anyone's recovery point.
                 LOG.debug("Discarded a recovery snapshot the workspace moved past while it was written");
-                try {
-                    Files.deleteIfExists(p);
-                } catch (IOException e) { LOG.warn("Could not remove the stale snapshot {}: {}", p.getFileName(), e.getMessage()); }
+                deleteSnapshot(p);
                 return;
             }
             lastSnapshotPath = p;
+            ownedSnapshots.add(p);
         }
         pruneOldSnapshots();
         LOG.debug("Snapshot written: {}", p.getFileName());
     }
 
     private void pruneOldSnapshots() {
-        // Retention counts the files on disk: an in-memory counter starts at zero on every
-        // launch while the .snap files persist, so the cap only ever fired after 51 snapshots
-        // in one session and the directory otherwise grew without limit.
-        // Files.list owns a directory handle: closing the stream releases it, while the
-        // unclosed stream below would leak one per prune for the life of the process.
-        try (Stream<Path> entries = Files.list(recoveryDir)) {
-            List<Path> stale = entries.filter(p -> p.getFileName().toString().startsWith("workspace-")).sorted().toList();
-            int del = stale.size() - MAX_SNAPSHOTS;
-            for (int i = 0; i < del; i++) { try { Files.delete(stale.get(i)); } catch (IOException ex) { LOG.warn("Could not prune {}: {}", stale.get(i), ex.getMessage()); } }
-        } catch (IOException e) { LOG.warn("Could not read the recovery directory: {}", e.getMessage()); }
+        // Retention applies only to files this service wrote. Pruning the shared directory
+        // would let one window delete another window's snapshots.
+        synchronized (snapshotLock) {
+            if (ownedSnapshots.size() <= MAX_SNAPSHOTS) {
+                return;
+            }
+            List<Path> ordered = ownedSnapshots.stream().sorted(SNAPSHOT_ORDER).toList();
+            int discard = ordered.size() - MAX_SNAPSHOTS;
+            for (int i = 0; i < discard; i++) {
+                Path stale = ordered.get(i);
+                ownedSnapshots.remove(stale);
+                deleteSnapshot(stale);
+            }
+        }
     }
 
     /**

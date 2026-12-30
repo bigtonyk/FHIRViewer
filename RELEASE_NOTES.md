@@ -1,4 +1,72 @@
-# Next release
+# FHIR Viewer 2.2
+
+The fourth numbered release. It adds macOS downloads next to the Windows
+download: one zip for Apple silicon Macs and one for Intel Macs. The features
+are the same as in 2.1.
+
+## Getting it
+
+Download one zip for your computer, unzip it, and start the app:
+
+| Computer | Download | Start |
+|----------|----------|-------|
+| Windows | **FHIRViewer-2.2.0-windows.zip** | Double-click `FHIRViewer.exe`. |
+| Mac with Apple silicon (arm64) | **FHIRViewer-2.2.0-macos-arm64.zip** | Open `FHIRViewer.app`. |
+| Mac with Intel (x64) | **FHIRViewer-2.2.0-macos-x64.zip** | Open `FHIRViewer.app`. |
+
+**You do not need Java, Maven or anything else installed.** Each download
+contains the application and its own copy of the Java runtime.
+
+Each build is made on the platform it runs on, because `jpackage` cannot
+cross-compile. There is still no Linux build.
+
+On macOS, the app is unsigned. macOS may refuse to open it on the first try.
+Open System Settings, then Privacy & Security, and choose **Open Anyway**.
+
+## Changes in 2.2
+
+- The release pipeline now builds the macOS app for Apple silicon (arm64) and
+  for Intel (x64), next to the Windows build, and attaches all three zips to
+  one release.
+- The macOS zip is made with `ditto`, so the symlinks and file permissions
+  inside `FHIRViewer.app` stay intact when you unzip it.
+- The macOS app has its own `.icns` icon.
+- The tests also run on macOS in CI, on the same runners as the release build.
+
+## Everything in 2.1
+
+This release has the same features as 2.1: server writes in the Scripting
+Console, SMART launch refinements, the reference explorer, the Validation
+Workbench, and faster startup with more review hardening. The details are in
+the 2.1 section below.
+
+## Known gaps
+
+- **Windows and macOS only.** There is no packaged Linux build for this
+  release.
+- **Unsigned.** Windows will warn about an unknown publisher, and antivirus may
+  quarantine the executable. macOS may refuse to open the app until you allow
+  it in Privacy & Security. There is no code-signing certificate for either
+  platform.
+- **No installer.** The zip is the deliverable; there is no `.msi`.
+- **Very large responses are held in memory.**
+
+# FHIR Viewer 2.1
+
+The third numbered release. It adds server writes in the Scripting Console,
+SMART launch refinements, a reference explorer, a Validation Workbench, and
+faster startup with more review hardening.
+
+## Getting it
+
+Download **FHIRViewer-2.1-windows.zip**, unzip it, and double-click
+`FHIRViewer.exe`.
+
+**You do not need Java, Maven or anything else installed.** The download
+contains the application and its own copy of the Java runtime.
+
+This release attaches a **Windows** build. `jpackage` cannot cross-compile, so
+macOS and Linux builds have to be produced on those platforms.
 
 ## Scripting server writes
 
@@ -17,15 +85,77 @@
   The restore carries `If-None-Match: *`, so a resource created at that id after
   the delete makes the server refuse the undo; the status line then reports that
   the id was taken by a new resource and that nothing was written, instead of
-  overwriting it.
+  overwriting it. A read that is refused or fails does not block the restore
+  either, because the conditional write is what decides.
+- Undoing a create deletes the resource the write made, through whichever API made
+  it. For a SMART create that delete carries the session's bearer and the version
+  the create produced as `If-Match`, so a resource replaced at that id since the
+  create is left alone and the status line says nothing was deleted.
 - **Review Unknown** for a timed-out create searches the identifiers the
   submitted resource carried. A search hit counts only when the resource really
   carries that identifier, one lookup failing no longer abandons the others, and
   the review reads up to five pages of ten before it answers, so a match past
   the first page is found and a truncated result is reported as unresolved
   rather than as not applied.
-- Writes use the active server's saved credentials, not the SMART session;
-  `smart` remains read-only.
+- An unknown outcome that is still unreviewed is not lost silently when the
+  journal would be cleared: closing the console or the application, opening
+  another script and loading the example all warn, name the writes, and ask for a
+  review first, because the journal exists only while the console is open.
+- `fhir` writes use the active server's saved credentials. `smart` can now create,
+  update, patch and delete through the authorized SMART session: those requests
+  carry only the session's bearer, reach only the URL it was granted for, and are
+  accepted or refused by the scopes the server issued it. The console's write
+  opt-in, scope, budget, delete confirmation and unknown-outcome reporting apply to
+  both APIs; a SMART attempt is journalled as `SMART session`, and an update,
+  patch or delete through the session captures the prior resource so Undo Last
+  Write can restore it through the same bearer.
+
+## Reference explorer
+
+- Open loaded, contained and server reference targets from the reference dialog.
+- Search the server for inbound references on request, across the reference
+  parameters for each resource type, with a note when the search is capped.
+- Follow references with a back and forward trail, check references across a
+  Bundle, see tree marks, and open external reference URLs.
+
+## Validation Workbench
+
+- Validate one resource or a batch, with grouped reports and rerun support.
+
+## Viewing and workflow
+
+- Find in document views.
+- Drag and drop, recent files, and resource comparison.
+- Faster startup: hidden tab views are created lazily and the window appears
+  early. The loading screen follows the saved theme.
+- Hardened large-file and edit handling.
+
+## SMART on FHIR
+
+- Choose scopes from the server's advertised scope catalog, with Launch-time
+  warnings and a requested-versus-granted comparison.
+- Use a registered redirect URI on its fixed port, refresh tokens, federated
+  identity-provider and login-hint launch parameters, and a fresh login after
+  logout.
+
+## Reliability and security
+
+- Hardened URL, redirect, token, credential, archive and file-size handling.
+- Saved credentials survive a server URL edit by moving and re-encrypting the
+  entry, and the secret ciphertext is bound to its entry key.
+- Workspace recovery snapshots and archives are protected, and recovery restores
+  reliably after an unexpected exit.
+- Server timeouts now apply to HAPI searches and reads, and plugins on one FHIR
+  context share their timeout routes.
+
+## Known gaps
+
+- **Windows-only attachment.** Packaged macOS and Linux builds have not been
+  produced for this release.
+- **Unsigned.** Windows will warn about an unknown publisher, and antivirus may
+  quarantine the executable. There is no code-signing certificate.
+- **No installer.** The zip is the deliverable; there is no `.msi`.
+- **Very large responses are held in memory.**
 
 # FHIR Viewer 2.0
 

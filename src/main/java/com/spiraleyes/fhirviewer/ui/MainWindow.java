@@ -17,15 +17,23 @@ import org.hl7.fhir.instance.model.api.IBase;
 import org.hl7.fhir.instance.model.api.IBaseResource;
 
 import com.spiraleyes.fhirviewer.model.LoadedResource;
+import com.spiraleyes.fhirviewer.AppPreferences;
+import com.spiraleyes.fhirviewer.RecentFiles;
+import com.spiraleyes.fhirviewer.SingleInstance;
 import com.spiraleyes.fhirviewer.model.ResourceFormat;
 import com.spiraleyes.fhirviewer.model.ResourceNode;
 import com.spiraleyes.fhirviewer.model.ValidationIssue;
 import com.spiraleyes.fhirviewer.model.ValidationReport;
+import com.spiraleyes.fhirviewer.model.ValidationRunContext;
 import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceBundleIssueFinder;
+import com.spiraleyes.fhirviewer.service.ReferenceInboundFinder;
+import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
 import com.spiraleyes.fhirviewer.service.PackageStorage;
 import com.spiraleyes.fhirviewer.service.ResourceEditorService;
 import com.spiraleyes.fhirviewer.service.ResourceTemplateFactory;
 import com.spiraleyes.fhirviewer.service.SourceEditorService;
+import com.spiraleyes.fhirviewer.service.ValidationBatchService;
 import com.spiraleyes.fhirviewer.service.ValidationService;
 import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.server.FhirServerManager;
@@ -45,9 +53,12 @@ import com.spiraleyes.fhirviewer.server.ServerDefinition;
 import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.server.smart.SmartFhirAccess;
+import com.spiraleyes.fhirviewer.server.smart.SmartLaunchLink;
 import com.spiraleyes.fhirviewer.server.smart.SmartLaunchStore;
 
 import javafx.application.HostServices;
+import javafx.application.Platform;
+import javafx.collections.ListChangeListener;
 import javafx.scene.Cursor;
 import javafx.scene.Node;
 import javafx.scene.Parent;
@@ -76,9 +87,11 @@ import javafx.scene.input.KeyCombination;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
+import javafx.stage.Window;
 
 /**
  * The main application window.
@@ -101,15 +114,46 @@ public class MainWindow {
      */
     private final AboutDialog aboutDialog;
     private final BorderPane root = new BorderPane();
-    private final FhirService fhirService = new FhirService();
+    /** Startup phase timings, logged once by {@code Main.start}. */
+    private long engineMillis;
+    private long treeMillis;
+    private final FhirService fhirService = timedEngine();
 
-    private final ResourceTreeView treeView = new ResourceTreeView();
-    private final DetailsView detailsView = new DetailsView();
-    private final JsonView jsonView = new JsonView();
-    private final XmlView xmlView = new XmlView();
+    private final ResourceTreeView treeView = timedTree();
+
+    private FhirService timedEngine() {
+        long start = System.nanoTime();
+        FhirService service = new FhirService();
+        engineMillis = (System.nanoTime() - start) / 1_000_000L;
+        return service;
+    }
+
+    private ResourceTreeView timedTree() {
+        long start = System.nanoTime();
+        ResourceTreeView view = new ResourceTreeView();
+        treeMillis = (System.nanoTime() - start) / 1_000_000L;
+        return view;
+    }
+
+    /** Milliseconds spent creating the FHIR engine at startup. */
+    public long startupEngineMillis() {
+        return engineMillis;
+    }
+
+    /** Milliseconds spent creating the resource tree view at startup. */
+    public long startupTreeMillis() {
+        return treeMillis;
+    }
     private final StatusView statusView = new StatusView();
-    private final BundleView bundleView = new BundleView();
-    private final FhirPathView fhirPathView = new FhirPathView();
+    /**
+     * Views of tabs the user is not looking at yet: each is created the first time its tab
+     * is selected or its content is needed, so startup skips controls it does not show.
+     */
+    private DetailsView detailsView;
+    private JsonView jsonView;
+    private XmlView xmlView;
+    private BundleView bundleView;
+    private FhirPathView fhirPathView;
 
     /** Applies edits to the live FHIR model; the UI never touches HAPI FHIR directly. */
     private final ResourceEditorService editorService = new ResourceEditorService();
@@ -166,6 +210,9 @@ public class MainWindow {
      * as the third step of the M1 split; it reaches the document through a port.
      */
     private final ServerResourceActions serverResourceActions;
+
+    /** Compares the displayed resource with a local file or its server copy. */
+    private final CompareActions compareActions;
 
     /**
      * The server screens — manager, plugins, search, open, SMART workbench, status, operation,
@@ -249,10 +296,15 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
     private final TextField treeSearchField = new TextField();
     private final MenuButton themeMenu = new MenuButton("Theme");
-    private final ThemeManager themeManager = new ThemeManager();
+    private final ThemeManager themeManager;
 
     private final Button saveButton = new Button("Save");
     private final Button undoButton = new Button("Undo");
+    private final Button backButton = new Button("Back");
+    private final Button forwardButton = new Button("Forward");
+
+    /** Followed references in this window session, for Back and Forward. */
+    private final ReferenceTrail referenceTrail = new ReferenceTrail();
 
     /**
      * The menu bar, with the items whose enabled state depends on the document or the server
@@ -268,6 +320,14 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
      * profile chosen by the user (Updates 11 and 12).
      */
     private final ComboBox<ProfileChoice> profileChoice = new ComboBox<>();
+
+    /** The last validation report, shown by the Validation Workbench. */
+    private final ValidationWorkbenchModel validationWorkbenchModel =
+            new ValidationWorkbenchModel();
+
+    /** Runs batch validation for local files, Bundle entries and search results. */
+    private final ValidationBatchService batchValidationService =
+            new ValidationBatchService(fhirService);
 
     /** One entry of the profile picker. */
     private record ProfileChoice(String label, String canonical) {
@@ -289,8 +349,32 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
      */
     private boolean closingFromAction;
 
+    /** Application-wide choices a second process also reads before starting. */
+    private final AppPreferences appPreferences = new AppPreferences();
+
+    /** Paths of the files opened most recently, stored across restarts. */
+    private final RecentFiles recentFiles = new RecentFiles();
+
+    /** Turns on one-window-per-start when unchecked; new starts open a new window. */
+    private final CheckMenuItem allowMultipleWindows = new CheckMenuItem("Allow multiple windows");
+
+    /**
+     * A forwarded start request waits here while a dialog is showing, so two dialogs never
+     * stack. Only the newest waiting request is kept.
+     */
+    private final ForwardedRequestQueue forwardedRequests =
+            new ForwardedRequestQueue(this::isDialogShowing, this::openForwardedNow);
+
+    /** Runs after a window opens or closes while a forwarded request waits. */
+    private final ListChangeListener<Window> dialogWindowListener =
+            change -> Platform.runLater(this::drainForwardedRequest);
+
+    private boolean watchingDialogs;
+
     public MainWindow(Stage stage, HostServices hostServices) {
         this.stage = stage;
+        this.themeManager = new ThemeManager(
+                ThemeManager.Theme.fromName(appPreferences.theme()));
         this.aboutDialog = new AboutDialog(stage, hostServices, themeManager,
                 fhirService.fhirVersion(), this::setStatus);
         this.coordinator = new ServerResourceCoordinator(serverService, fhirService::validate);
@@ -313,17 +397,17 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
             @Override
             public DetailsView details() {
-                return detailsView;
+                return MainWindow.this.detailsView();
             }
 
             @Override
             public JsonView json() {
-                return jsonView;
+                return MainWindow.this.jsonView();
             }
 
             @Override
             public XmlView xml() {
-                return xmlView;
+                return MainWindow.this.xmlView();
             }
 
             @Override
@@ -338,12 +422,12 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
             @Override
             public BundleView bundle() {
-                return bundleView;
+                return MainWindow.this.bundleView();
             }
 
             @Override
             public FhirPathView fhirPath() {
-                return fhirPathView;
+                return MainWindow.this.fhirPathView();
             }
 
             @Override
@@ -399,16 +483,28 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         this.documentSession = new DocumentSession(stage, fhirService, editorService,
                 sourceEditorService, themeManager, documentViews, this::setStatus,
                 this::showFailure, this::updateWindowTitle, this::updateEditActions,
-                this::refreshProfileChoices, this::setBusy);
+                this::refreshProfileChoices, this::setBusy, this::rememberRecentFile);
+        // A find match selects its tree node without re-rendering the view it was found in.
+        prettyView.setOnSelectElement(documentSession::selectElementFromFind);
         this.serverResourceActions = new ServerResourceActions(stage, coordinator, serverService,
                 serverManager, themeManager, this::setStatus, documentSession);
+        this.compareActions = new CompareActions(stage, fhirService, serverService, serverManager,
+                serverResourceActions, themeManager, documentSession, this::setStatus);
         this.serverScreens = new ServerScreens(stage, serverService, serverManager, fhirService,
                 themeManager, searchMemory, capabilitiesCache, serverPassphrase, this::setStatus,
                 this::persistServers, this::updateEditActions, serverResourceActions::serverFor,
                 MainWindow::pluginSettingsFile, MainWindow::smartLaunchFile, documentSession);
+        allowMultipleWindows.setSelected(appPreferences.allowMultipleWindows());
+        allowMultipleWindows.setOnAction(event -> {
+            appPreferences.setAllowMultipleWindows(allowMultipleWindows.isSelected());
+            setStatus(allowMultipleWindows.isSelected()
+                    ? "New starts will open a new window."
+                    : "New starts will reuse this window.");
+        });
         this.menus = new MainMenuFactory(documentSession, serverScreens, serverResourceActions,
-                igPackageActions, workspaceActions, aboutDialog, documentViews, showUnpopulated,
-                this::themeMenuItems, new MainMenuFactory.WindowActions() {
+                compareActions, igPackageActions, workspaceActions, aboutDialog, documentViews,
+                showUnpopulated,
+                allowMultipleWindows, this::themeMenuItems, new MainMenuFactory.WindowActions() {
                     @Override
                     public void newResource() {
                         MainWindow.this.newResource();
@@ -422,6 +518,26 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                     @Override
                     public void validate() {
                         MainWindow.this.validateDisplayedResource();
+                    }
+
+                    @Override
+                    public void checkReferences() {
+                        MainWindow.this.checkReferences();
+                    }
+
+                    @Override
+                    public void checkBundleReferences() {
+                        MainWindow.this.checkBundleReferences();
+                    }
+
+                    @Override
+                    public void showValidationWorkbench() {
+                        MainWindow.this.showValidationWorkbench();
+                    }
+
+                    @Override
+                    public void batchValidation() {
+                        MainWindow.this.showBatchValidation();
                     }
 
                     @Override
@@ -439,8 +555,13 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                         MainWindow.this.showPhase6Guide();
                     }
                 }).build();
+        menus.recentFilesMenu().refresh(recentFiles.list(), documentSession::openPath);
         loadSavedServers();
         buildLayout();
+        // A file dropped anywhere on the window opens through the same guarded path as
+        // File > Open, so unsaved changes are still asked about and the load stays off
+        // the JavaFX thread.
+        FileDropTarget.install(root, documentSession::openPath, this::setStatus);
         // The workspace the previous session had open. Without this the window held a
         // service that had never opened anything: Save could only fail with "No workspace
         // open", and the close prompt had no changes of its own to ask about.
@@ -453,11 +574,13 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         refreshProfileChoices();
         wireInteractions();
         startIgPackageAutoLoad();
-        // Closing the window is the last chance to save an edited resource.
+        // Closing the window is the last chance to save an edited resource and to keep an
+        // unreviewed scripting write outcome from disappearing with its console's journal.
         stage.setOnCloseRequest(event -> {
             if (!closingFromAction
                     && (!documentSession.confirmDiscard("closing the window")
-                            || !workspaceActions.closeDecision())) {
+                            || !workspaceActions.closeDecision()
+                            || !ScriptingConsoleDialog.confirmConsolesMayClose())) {
                 event.consume();
                 return;
             }
@@ -499,26 +622,38 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     private void buildLayout() {
         treeTab.setContent(treeView);
         treeTab.setClosable(false);
-        bundleTab.setContent(bundleView);
+
         bundleTab.setClosable(false);
         structureTabs.getTabs().addAll(treeTab, bundleTab);
 
-        prettyTab.setContent(prettyView);
+        HBox prettyFindBar = new HBox(prettyView.findBar());
+        prettyFindBar.getStyleClass().add("code-toolbar");
+        VBox prettyTabContent = new VBox(prettyFindBar, prettyView);
+        VBox.setVgrow(prettyView, Priority.ALWAYS);
+        prettyTab.setContent(prettyTabContent);
         prettyTab.setClosable(false);
-        detailsTab.setContent(detailsScrollPane());
+
         detailsTab.setClosable(false);
-        jsonTab.setContent(jsonView);
+
         jsonTab.setClosable(false);
-        xmlTab.setContent(xmlView);
+
         xmlTab.setClosable(false);
-        fhirPathTab.setContent(fhirPathView);
+
         fhirPathTab.setClosable(false);
         documentTabs.getTabs().addAll(prettyTab, detailsTab, jsonTab, xmlTab, fhirPathTab);
         documentTabs.getSelectionModel().select(prettyTab);
         // Hidden tabs are not laid out, so a scroll performed while a tab is hidden
         // would be lost; sync the views again whenever a tab is selected.
         documentTabs.getSelectionModel().selectedItemProperty().addListener(
-                (observable, previous, selected) -> resyncDocumentViews());
+                (observable, previous, selected) -> {
+                    if (previous != null && selected != previous
+                            && !documentSession.confirmTabSwitch(previous)) {
+                        Platform.runLater(() -> documentTabs.getSelectionModel().select(previous));
+                        return;
+                    }
+                    ensureTabContent(selected);
+                    resyncDocumentViews();
+                });
 
         SplitPane splitPane = new SplitPane(structureTabs, documentTabs);
         splitPane.setDividerPositions(0.38);
@@ -531,6 +666,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
                 (observable, previous, selected) -> {
                     if (selected == treeTab && documentSession.showingEntry()) {
                         documentSession.displayBundleEntry(null);
+                    } else if (selected == bundleTab) {
+                        ensureTabContent(bundleTab);
                     }
                 });
 
@@ -542,12 +679,30 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         root.setBottom(statusView);
     }
 
+    /** Gives a tab its content the first time it is selected. */
+    private void ensureTabContent(Tab tab) {
+        if (tab == null || tab.getContent() != null) {
+            return;
+        }
+        if (tab == bundleTab) {
+            tab.setContent(bundleView());
+        } else if (tab == detailsTab) {
+            tab.setContent(detailsScrollPane());
+        } else if (tab == jsonTab) {
+            tab.setContent(jsonView());
+        } else if (tab == xmlTab) {
+            tab.setContent(xmlView());
+        } else if (tab == fhirPathTab) {
+            tab.setContent(fhirPathView());
+        }
+    }
+
     /**
      * The Details tab content: the details card in a scroll pane that stretches the
      * card to the width of the tab (values wrap, long ones are still scrollable).
      */
     private ScrollPane detailsScrollPane() {
-        ScrollPane scrollPane = new ScrollPane(detailsView);
+        ScrollPane scrollPane = new ScrollPane(detailsView());
         scrollPane.setFitToWidth(true);
         scrollPane.setVbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
         scrollPane.setHbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
@@ -564,6 +719,7 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
         Label appTitle = new Label("FHIR Viewer");
         appTitle.getStyleClass().add("app-title");
+        appTitle.setMinWidth(Region.USE_PREF_SIZE);
 
         treeSearchField.setPromptText("Search resource tree...");
         treeSearchField.getStyleClass().add("search-field");
@@ -587,6 +743,9 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
         HBox leftActions = new HBox(8, openButton, saveButton, undoButton, validateButton);
         leftActions.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
+        // Keep the buttons and the title readable: when the header is tight, the search
+        // field gives up width first instead of truncating labels.
+        leftActions.setMinWidth(Region.USE_PREF_SIZE);
 
         profileChoice.getStyleClass().add("button-ghost");
         profileChoice.setTooltip(new Tooltip("Choose the profile to validate against. "
@@ -598,6 +757,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
         themeMenu.getStyleClass().add("button-ghost");
         themeMenu.setTooltip(new Tooltip("Pick one of the available application themes."));
+        themeMenu.setMinWidth(Region.USE_PREF_SIZE);
+        themeMenu.setText("Theme: " + themeManager.current().getDisplayName());
         themeMenu.getItems().setAll(themeMenuItems());
 
         HBox header = new HBox(14, logo, appTitle, leftActions, profileChoice, treeSearchField, themeMenu);
@@ -637,23 +798,114 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         collapseButton.getStyleClass().add("button-ghost");
         collapseButton.setOnAction(event -> treeView.collapseAll());
 
-        return new ToolBar(expandButton, collapseButton);
+        backButton.setDisable(true);
+        backButton.setOnAction(event -> goBack());
+        forwardButton.setDisable(true);
+        forwardButton.setOnAction(event -> goForward());
+
+        return new ToolBar(expandButton, collapseButton, new javafx.scene.control.Separator(),
+                backButton, forwardButton);
+    }
+
+    /** Goes back to the previous resource or Bundle entry in the reference trail. */
+    private void goBack() {
+        referenceTrail.sync(documentSession);
+        if (!referenceTrail.canGoBack()) {
+            setStatus("There is nothing to go back to.");
+            updateReferenceTrailActions();
+            return;
+        }
+        ReferenceTrail.Place place = referenceTrail.back(documentSession, "going back");
+        if (place != null) {
+            setStatus("Went back to " + documentSession.label() + ".");
+        }
+        updateReferenceTrailActions();
+    }
+
+    /** Goes forward to the next resource or Bundle entry in the reference trail. */
+    private void goForward() {
+        referenceTrail.sync(documentSession);
+        if (!referenceTrail.canGoForward()) {
+            setStatus("There is nothing to go forward to.");
+            updateReferenceTrailActions();
+            return;
+        }
+        ReferenceTrail.Place place = referenceTrail.forward(documentSession, "going forward");
+        if (place != null) {
+            setStatus("Went forward to " + documentSession.label() + ".");
+        }
+        updateReferenceTrailActions();
+    }
+
+    /** Enables Back and Forward, dropping a trail that no longer matches the viewer. */
+    private void updateReferenceTrailActions() {
+        referenceTrail.sync(documentSession);
+        backButton.setDisable(!referenceTrail.canGoBack());
+        forwardButton.setDisable(!referenceTrail.canGoForward());
     }
 
     private void wireInteractions() {
-        detailsView.setOnValueEdited(documentSession::applyValueEdit);
-        detailsView.setOnElementAdded(documentSession::addElementToSelection);
-        detailsView.setOnChildAddRequested(documentSession::addChildToSelection);
-        detailsView.setOnElementDeleted(node -> documentSession.deleteNode(node, true));
-        jsonView.setOnApplyRequested(documentSession::applyJsonSource);
-        xmlView.setOnApplyRequested(documentSession::applyXmlSource);
-        fhirPathView.setExpressionEvaluator(
-                expression -> fhirService.evaluateFHIRPath(documentSession.currentTarget(), expression));
         treeView.setOnNodeSelected(documentSession::select);
         treeView.setOnReferenceActivated(documentSession::navigateToReference);
-        bundleView.setOnEntrySelected(documentSession::displayBundleEntry);
         // Selecting a validation message highlights the element it refers to.
         statusView.setOnIssueSelected(this::locateIssueInTree);
+        // Selecting a server refusal issue highlights the element it names.
+        statusView.setOnWriteIssueSelected(documentSession::locateWriteIssue);
+    }
+
+    /**
+     * The hidden tab views, created on first use and wired to the document once. Their
+     * controls are not needed to show the first screen, so building them at startup only
+     * delayed the window without changing what the user sees.
+     */
+    private DetailsView detailsView() {
+        if (detailsView == null) {
+            detailsView = new DetailsView();
+            detailsView.setOnValueEdited(documentSession::applyValueEdit);
+            detailsView.setOnElementAdded(documentSession::addElementToSelection);
+            detailsView.setOnChildAddRequested(documentSession::addChildToSelection);
+            detailsView.setOnElementDeleted(node -> documentSession.deleteNode(node, true));
+        }
+        return detailsView;
+    }
+
+    private JsonView jsonView() {
+        if (jsonView == null) {
+            jsonView = new JsonView();
+            jsonView.setOnApplyRequested(documentSession::applyJsonSource);
+            jsonView.setOnSelectPath(documentSession::selectPathFromFind);
+            jsonView.editedProperty().addListener((observable, wasEdited, edited) ->
+                    jsonTab.setText(edited ? "JSON *" : "JSON"));
+        }
+        return jsonView;
+    }
+
+    private XmlView xmlView() {
+        if (xmlView == null) {
+            xmlView = new XmlView();
+            xmlView.setOnApplyRequested(documentSession::applyXmlSource);
+            xmlView.setOnSelectPath(documentSession::selectPathFromFind);
+            xmlView.editedProperty().addListener((observable, wasEdited, edited) ->
+                    xmlTab.setText(edited ? "XML *" : "XML"));
+        }
+        return xmlView;
+    }
+
+    private BundleView bundleView() {
+        if (bundleView == null) {
+            bundleView = new BundleView();
+            bundleView.setOnEntrySelected(documentSession::displayBundleEntry);
+        }
+        return bundleView;
+    }
+
+    private FhirPathView fhirPathView() {
+        if (fhirPathView == null) {
+            fhirPathView = new FhirPathView();
+            fhirPathView.setExpressionEvaluator(
+                    expression -> fhirService.evaluateFHIRPath(documentSession.currentTarget(), expression));
+        }
+        return fhirPathView;
     }
 
     /**
@@ -666,8 +918,12 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
             return;
         }
         prettyView.scrollToElement(documentSession.selected());
-        jsonView.scrollToElement(documentSession.selected());
-        xmlView.scrollToElement(documentSession.selected());
+        if (jsonView != null) {
+            jsonView.scrollToElement(documentSession.selected());
+        }
+        if (xmlView != null) {
+            xmlView.scrollToElement(documentSession.selected());
+        }
     }
 
     /** Builds one menu item per available theme. */
@@ -681,12 +937,23 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         return items;
     }
 
+    /**
+     * Applies the saved theme to the window scene. Main calls this once at startup,
+     * before the first frame of the built window is laid out.
+     */
+    public void applyStartupTheme() {
+        if (stage.getScene() != null) {
+            themeManager.apply(stage.getScene(), themeManager.current());
+        }
+    }
+
     /** Applies the given theme and reports the change in the status bar. */
     private void applyTheme(ThemeManager.Theme theme) {
         if (stage.getScene() == null) {
             return;
         }
         themeManager.apply(stage.getScene(), theme);
+        appPreferences.setTheme(theme.name());
         themeMenu.setText("Theme: " + theme.getDisplayName());
         setStatus("Theme switched to " + theme.getDisplayName() + ".");
     }
@@ -694,6 +961,125 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     // ------------------------------------------------------------------
     // Opening and displaying resources
     // ------------------------------------------------------------------
+    /**
+     * Starts an EHR launch from a {@code fhirviewer://launch?iss=...&launch=...} link named
+     * on the command line, which is what the operating system passes when an EHR opens the
+     * registered scheme handler.
+     *
+     * <p>The launch link is invalid rather than a file when it has the {@code fhirviewer}
+     * scheme. A bad link reports why in the status bar and changes nothing else.</p>
+     *
+     * @param rawLink the link the operating system delivered
+     */
+    public void openSmartLaunchOnStartup(String rawLink) {
+        SmartLaunchLink link;
+        try {
+            link = SmartLaunchLink.parse(rawLink);
+        } catch (IllegalArgumentException invalid) {
+            setStatus("The launch link was refused: " + invalid.getMessage());
+            return;
+        }
+        setStatus("Opening the SMART Launch Workbench for " + link.issuer() + " ...");
+        serverScreens.smartWorkbench(link);
+    }
+
+    /**
+     * Handles a start forwarded from a second process. A plain start only brings this
+     * window forward. A launch link or file opens at once when no dialog is showing, or
+     * waits for the current dialog to close so dialogs never stack. The newest waiting
+     * request wins.
+     *
+     * @param request what the running instance received from a later process
+     */
+    public void openForwarded(SingleInstance.Request request) {
+        switch (request.kind()) {
+            case FOCUS -> {
+                setStatus("FHIRViewer is already open. Its window is in front.");
+                logger.info("Forwarded start: brought the window to the front");
+            }
+            case LAUNCH -> {
+                try {
+                    SmartLaunchLink.parse(request.value());
+                } catch (IllegalArgumentException invalid) {
+                    setStatus("The launch link was refused: " + invalid.getMessage());
+                    logger.info("Forwarded launch link refused: {}", invalid.getMessage());
+                    return;
+                }
+                offerForwarded(request,
+                        "A new launch link arrived. It will open after the current dialog closes.",
+                        "A newer launch link arrived. It replaced the waiting request and will"
+                                + " open after the current dialog closes.");
+            }
+            case FILE -> offerForwarded(request,
+                    "A file open request arrived. It will open after the current dialog closes.",
+                    "A newer file open request arrived. It replaced the waiting request and"
+                            + " will open after the current dialog closes.");
+        }
+    }
+
+    private void offerForwarded(SingleInstance.Request request, String queuedMessage,
+            String replacedMessage) {
+        ForwardedRequestQueue.Outcome outcome = forwardedRequests.offer(request);
+        switch (outcome) {
+            case QUEUED -> {
+                setStatus(queuedMessage);
+                logger.info("Forwarded {} request queued behind a dialog", request.kind());
+                watchForDialogClose();
+            }
+            case REPLACED -> {
+                setStatus(replacedMessage);
+                logger.info("Forwarded {} request replaced the waiting request", request.kind());
+                watchForDialogClose();
+            }
+            case OPENED -> logger.info("Forwarded {} request opened", request.kind());
+        }
+    }
+
+    /** Opens a forwarded launch link or file; called immediately or after a dialog closes. */
+    private void openForwardedNow(SingleInstance.Request request) {
+        if (request.kind() == SingleInstance.RequestKind.LAUNCH) {
+            openSmartLaunchOnStartup(request.value());
+        } else if (request.kind() == SingleInstance.RequestKind.FILE) {
+            openOnStartup(request.value());
+        }
+    }
+
+    private boolean isDialogShowing() {
+        return DialogWindows.isDialogShowing(stage);
+    }
+
+    private void watchForDialogClose() {
+        if (!watchingDialogs) {
+            Window.getWindows().addListener(dialogWindowListener);
+            watchingDialogs = true;
+        }
+    }
+
+    private void stopWatchingDialogs() {
+        if (watchingDialogs) {
+            Window.getWindows().removeListener(dialogWindowListener);
+            watchingDialogs = false;
+        }
+    }
+
+    /** Opens the waiting forwarded request once its dialog has closed. */
+    private void drainForwardedRequest() {
+        if (!forwardedRequests.hasPending()) {
+            stopWatchingDialogs();
+            return;
+        }
+        if (!stage.isShowing()) {
+            // The main window is closing; a queued request has nowhere to open.
+            forwardedRequests.clear();
+            stopWatchingDialogs();
+            return;
+        }
+        forwardedRequests.drainIfIdle();
+        if (!forwardedRequests.hasPending()) {
+            stopWatchingDialogs();
+        }
+    }
+
     /**
      * Opens a resource named on the command line, once the window has been shown.
      *
@@ -764,7 +1150,8 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     }
 
     private void closeWindow() {
-        if (!documentSession.confirmDiscard("exiting") || !workspaceActions.closeDecision()) {
+        if (!documentSession.confirmDiscard("exiting") || !workspaceActions.closeDecision()
+                || !ScriptingConsoleDialog.confirmConsolesMayClose()) {
             return;
         }
         // The close request handler runs inside stage.close() and must not ask about the
@@ -835,23 +1222,230 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
     // Validation, export and window helpers
     // ------------------------------------------------------------------
     private void validateDisplayedResource() {
+        runValidation();
+    }
+
+    /**
+     * Validates the displayed resource with the profile picker selection, stores
+     * the report for the Validation Workbench and updates the status bar. Returns
+     * the report, or {@code null} when nothing was displayed.
+     */
+    private ValidationReport runValidation() {
+        return runValidation(null, "");
+    }
+
+    /**
+     * Validates the displayed resource. A {@code null} mode uses the profile
+     * picker selection; otherwise the given mode and requested profile are used,
+     * so the workbench Re-run repeats the last run. Never modifies the resource,
+     * the editor text or the undo history.
+     */
+    private ValidationReport runValidation(ValidationRunContext.Mode mode,
+            String requestedProfile) {
         if (documentSession.resource() == null) {
             setStatus("Nothing to validate. Open a FHIR resource first.");
-            return;
+            return null;
         }
-        ProfileChoice choice = profileChoice.getValue();
-        String canonical = choice == null ? null : choice.canonical();
-        String against = choice == null || choice.canonical().isEmpty()
-                ? ""
-                : " against " + choice.label();
+        String canonical;
+        String against;
+        if (mode == null) {
+            ProfileChoice choice = profileChoice.getValue();
+            canonical = choice == null ? null : choice.canonical();
+            against = choice == null || choice.canonical().isEmpty()
+                    ? ""
+                    : " against " + choice.label();
+        } else {
+            switch (mode) {
+                case BASE_R4 -> {
+                    canonical = ValidationService.BASE_DEFINITION_ONLY;
+                    against = " against FHIR R4 " + documentSession.resource().fhirType();
+                }
+                case EXPLICIT -> {
+                    canonical = requestedProfile == null ? "" : requestedProfile;
+                    against = canonical.isBlank() ? "" : " against " + canonical;
+                }
+                case AUTOMATIC -> {
+                    canonical = null;
+                    against = "";
+                }
+                default -> {
+                    canonical = null;
+                    against = "";
+                }
+            }
+        }
         setStatus("Validating " + documentSession.label() + against + " ...");
         setBusy(true);
         try {
-            ValidationReport report = fhirService.validate(documentSession.resource(), canonical);
-            statusView.showValidation(report);
+            ValidationReport report = fhirService.validate(documentSession.resource(), canonical,
+                    documentSession.validationSourceLabel());
+            validationWorkbenchModel.setReport(report);
+            documentSession.showValidation(report);
+            return report;
         } finally {
             setBusy(false);
         }
+    }
+
+    /**
+     * Opens the Validation Workbench on the last report. The dialog can run a new
+     * validation with the same profile picker as Tools > Validate Resource.
+     */
+    private void showValidationWorkbench() {
+        ValidationWorkbenchDialog dialog = new ValidationWorkbenchDialog(
+                validationWorkbenchModel, this::runValidation, documentSession::selectPath,
+                this::setStatus, null, documentSession.resource() == null
+                        ? null : documentSession.resource().fhirType(),
+                () -> ValidationWorkbenchDialog.PackageState.of(
+                        fhirService.validationService().getPackageManager()));
+        dialog.initOwner(stage);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        dialog.showAndWait();
+    }
+
+    /**
+     * Opens the Batch Validation dialog for local files, the resources of the open
+     * Bundle, or a server search result page. Server data is only read.
+     */
+    private void showBatchValidation() {
+        BatchValidationDialog dialog = new BatchValidationDialog(
+                batchValidationService::run, null,
+                this::bundleBatchInputs,
+                serverScreens::pickSearchResultsForBatch,
+                this::batchProfileOptions,
+                null, this::setStatus);
+        dialog.initOwner(stage);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        dialog.showAndWait();
+    }
+
+    /** Inputs for the batch dialog from the entries of the open Bundle. */
+    private List<ValidationBatchService.Input> bundleBatchInputs() {
+        LoadedResource loaded = documentSession.loaded();
+        if (loaded == null || loaded.getResource() == null
+                || !"Bundle".equals(loaded.getResource().fhirType())) {
+            return List.of();
+        }
+        String source = documentSession.validationSourceLabel();
+        if (source == null || source.isBlank()) {
+            source = "Bundle";
+        }
+        return batchValidationService.bundleInputs(loaded.getResource(), source);
+    }
+
+    /** Profile choices for a batch: automatic, base R4 only, and every installed profile. */
+    private List<BatchValidationDialog.ProfileOption> batchProfileOptions() {
+        List<BatchValidationDialog.ProfileOption> options = new java.util.ArrayList<>();
+        options.add(new BatchValidationDialog.ProfileOption("Automatic (meta.profile)", ""));
+        options.add(new BatchValidationDialog.ProfileOption("FHIR R4 base only",
+                ValidationService.BASE_DEFINITION_ONLY));
+        for (var profile : fhirService.validationService().getPackageManager()
+                .getResourceIndex().allProfiles()) {
+            options.add(new BatchValidationDialog.ProfileOption(profile.label(), profile.canonical()));
+        }
+        return options;
+    }
+
+    /**
+     * Opens the reference integrity checker for the displayed resource. When a Bundle
+     * entry is shown, only that entry is checked and its targets resolve against the
+     * whole Bundle; the dialog can also switch to the whole Bundle. When the resource
+     * came from a configured server, missing targets are also checked on that server.
+     */
+    private void checkReferences() {
+        LoadedResource loaded = documentSession.loaded();
+        if (loaded == null || loaded.getResource() == null) {
+            setStatus("Nothing to check. Open a FHIR resource first.");
+            return;
+        }
+        ServerOrigin origin = documentSession.origin();
+        FhirServerConfiguration server = serverResourceActions.serverFor(origin);
+        String baseUrl = server != null ? server.baseUrl()
+                : origin != null ? origin.baseUrl() : null;
+        IBaseResource root = loaded.getResource();
+        IBaseResource current = documentSession.resource() == null
+                ? root : documentSession.resource();
+        List<FhirServerConfiguration> configuredServers = serverManager.servers();
+        List<String> configuredBaseUrls = configuredServers.stream()
+                .map(FhirServerConfiguration::baseUrl).toList();
+        ReferenceIntegrityChecker.Report report =
+                fhirService.checkReferences(root, current, baseUrl);
+        List<ReferenceInboundFinder.Inbound> inbound =
+                fhirService.inboundReferences(root, current, baseUrl);
+        ReferenceOpenActions openActions = new ReferenceOpenActions(fhirService, current,
+                documentSession, (target, type, id) -> serverService.read(target, type, id),
+                referenceTrail, this::setStatus);
+        ReferenceIntegrityDialog.BundleScope bundleScope = null;
+        if (current != root && "Bundle".equals(root.fhirType())) {
+            ReferenceIntegrityChecker.Report bundleReport =
+                    fhirService.checkReferences(root, baseUrl);
+            ReferenceOpenActions bundleActions = new ReferenceOpenActions(fhirService, root,
+                    documentSession, (target, type, id) -> serverService.read(target, type, id),
+                    referenceTrail, this::setStatus);
+            bundleScope = new ReferenceIntegrityDialog.BundleScope(bundleReport,
+                    this::locateBundleReference,
+                    entry -> fhirService.openTarget(root, root, entry, configuredBaseUrls),
+                    bundleActions);
+        }
+        ReferenceIntegrityDialog.InboundSearch inboundSearch = server == null ? null
+                : new ServerInboundSearch(fhirService, serverService, server, current,
+                        capabilitiesCache);
+        ReferenceIntegrityDialog dialog = new ReferenceIntegrityDialog(serverService, server,
+                report, path -> {
+                    if (documentSession.selectPath(path)) {
+                        setStatus("Selected " + path + " in the resource tree.");
+                    }
+                }, entry -> fhirService.openTarget(root, current, entry, configuredBaseUrls),
+                openActions, inbound, bundleScope, configuredServers, inboundSearch);
+        dialog.initOwner(stage);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        // DialogTheme applies the small-dialog width; this table needs room for both tables.
+        dialog.getDialogPane().setPrefWidth(ReferenceIntegrityDialog.DIALOG_WIDTH);
+        dialog.showAndWait();
+        updateReferenceTrailActions();
+    }
+
+    /**
+     * Selects a whole-Bundle reference path in the tree. When a Bundle entry is shown,
+     * the tree has entry paths instead, so there is nothing to select.
+     */
+    private void locateBundleReference(String path) {
+        if (documentSession.showingEntry()) {
+            return;
+        }
+        if (documentSession.selectPath(path)) {
+            setStatus("Selected " + path + " in the resource tree.");
+        }
+    }
+
+    /**
+     * Opens the Bundle reference check: every missing or external reference of every
+     * entry in the loaded Bundle. Clicking a row shows its entry and selects the
+     * reference element, or opens an external target from a matching configured server.
+     */
+    private void checkBundleReferences() {
+        LoadedResource loaded = documentSession.loaded();
+        IBaseResource root = loaded == null ? null : loaded.getResource();
+        if (root == null || !"Bundle".equals(root.fhirType())) {
+            setStatus("Nothing to check. Open a Bundle first.");
+            return;
+        }
+        ServerOrigin origin = documentSession.origin();
+        FhirServerConfiguration server = serverResourceActions.serverFor(origin);
+        String baseUrl = server != null ? server.baseUrl()
+                : origin != null ? origin.baseUrl() : null;
+        List<ReferenceBundleIssueFinder.Issue> issues =
+                fhirService.bundleReferenceIssues(root, baseUrl);
+        ReferenceOpenActions openActions = new ReferenceOpenActions(fhirService, root,
+                documentSession, (target, type, id) -> serverService.read(target, type, id),
+                referenceTrail, this::setStatus);
+        BundleReferenceIssuesDialog dialog = new BundleReferenceIssuesDialog(
+                loaded.getDisplayName(), issues, openActions, serverManager.servers());
+        dialog.initOwner(stage);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        dialog.getDialogPane().setPrefWidth(ReferenceIntegrityDialog.DIALOG_WIDTH);
+        dialog.showAndWait();
+        updateReferenceTrailActions();
     }
 
     /**
@@ -887,40 +1481,10 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
      * so a problem can be inspected in place (Update 13).
      */
     private void locateIssueInTree(ValidationIssue issue) {
-        for (String path : candidatePaths(issue.location())) {
-            if (treeView.selectPath(path)) {
-                setStatus("Selected " + path + " in the resource tree.");
-                return;
-            }
+        String path = IssueLocator.locate(issue, treeView::selectPath);
+        if (path != null) {
+            setStatus("Selected " + path + " in the resource tree.");
         }
-    }
-
-    /**
-     * Possible tree paths for a validation location. The validator reports
-     * locations such as {@code Patient.name[0].family} or
-     * {@code Patient/123: Patient.name}; the tree uses element paths without
-     * the resource type prefix.
-     */
-    private static List<String> candidatePaths(String location) {
-        if (location == null || location.isBlank()) {
-            return List.of();
-        }
-        String path = location.trim();
-        int colon = path.lastIndexOf(": ");
-        if (colon >= 0) {
-            path = path.substring(colon + 2).trim();
-        }
-        List<String> candidates = new java.util.ArrayList<>();
-        candidates.add(path);
-        int dot = path.indexOf('.');
-        if (dot > 0 && !path.substring(0, dot).contains("[")) {
-            candidates.add(path.substring(dot + 1));
-        }
-        int slash = path.indexOf('/');
-        if (slash > 0) {
-            candidates.add(path.substring(slash + 1));
-        }
-        return candidates.stream().filter(value -> !value.isBlank()).toList();
     }
     private void showUserGuide() {
         UserGuideDialog dialog = new UserGuideDialog(themeManager);
@@ -963,12 +1527,12 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
 
     /** The expressions the FHIRPath tab holds, for a workspace to record. */
     private List<String> captureFhirPath() {
-        return fhirPathView.expressions();
+        return fhirPathView().expressions();
     }
 
     /** Puts a workspace's expressions back into the FHIRPath tab. */
     private void applyFhirPath(List<String> expressions, String contextRef) {
-        fhirPathView.restoreExpressions(expressions);
+        fhirPathView().restoreExpressions(expressions);
     }
 
     /** The title of the selected tab, or {@code null} when the pane has none. */
@@ -994,6 +1558,12 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         if (stage.getScene() != null) {
             stage.getScene().setCursor(busy ? Cursor.WAIT : Cursor.DEFAULT);
         }
+    }
+
+    /** Records a file that loaded from disk and rebuilds File > Open Recent. */
+    private void rememberRecentFile(Path path) {
+        recentFiles.add(path);
+        menus.recentFilesMenu().refresh(recentFiles.list(), documentSession::openPath);
     }
 
     private void setStatus(String message) {
@@ -1034,6 +1604,9 @@ private final ServerCapabilitiesCache capabilitiesCache = new ServerCapabilities
         boolean hasServer = !serverManager.servers().isEmpty();
         if (menus.items().refreshFromServer() != null) {
             menus.items().refreshFromServer().setDisable(!fromServer);
+        }
+        if (menus.items().history() != null) {
+            menus.items().history().setDisable(!fromServer);
         }
         if (menus.items().patchOnServer() != null) {
             menus.items().patchOnServer().setDisable(!fromServer);

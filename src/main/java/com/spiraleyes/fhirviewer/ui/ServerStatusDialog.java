@@ -52,6 +52,7 @@ public class ServerStatusDialog extends Dialog<Void> {
 
     private FhirServerConfiguration connected;
     private BackgroundTasks.Running running;
+    private boolean closed;
 
     public ServerStatusDialog(FhirServerService serverService, FhirServerManager serverManager,
             FhirServerConfiguration preselect, ThemeManager themeManager) {
@@ -109,7 +110,8 @@ public class ServerStatusDialog extends Dialog<Void> {
         getDialogPane().getStylesheets().addAll(themeManager.stylesheets());
         getDialogPane().setPrefWidth(720);
         getDialogPane().setPrefHeight(560);
-        setOnCloseRequest(event -> {
+        setOnHidden(event -> {
+            closed = true;
             if (running != null) {
                 running.cancel();
             }
@@ -154,6 +156,9 @@ public class ServerStatusDialog extends Dialog<Void> {
         setBusy(true, "Testing " + server.baseUrl() + " ...");
         running = BackgroundTasks.run("fhir-server-connect",
                 () -> serverService.testConnection(server), attempt -> {
+                    if (closed || serverBox.getValue() != server) {
+                        return;
+                    }
                     setBusy(false, null);
                     if (!attempt.succeeded()) {
                         showStatus(attempt.failure(), true);
@@ -240,15 +245,26 @@ public class ServerStatusDialog extends Dialog<Void> {
             return;
         }
         setBusy(true, "Reading capabilities of " + server.name() + " ...");
-        running = BackgroundTasks.run("fhir-server-capabilities",
-                () -> serverService.capabilities(server), attempt -> {
-                    setBusy(false, null);
-                    if (!attempt.succeeded()) {
-                        showStatus(attempt.failure(), true);
-                        return;
-                    }
-                    showCapabilities(server, attempt.value());
-                });
+        running = BackgroundTasks.run("fhir-server-capabilities", () -> {
+            ServerCapabilities capabilities = serverService.capabilities(server);
+            List<ServerOperation> operations = serverService.supportedOperations(server);
+            return new CapabilityLoad(capabilities, operations);
+        }, attempt -> {
+            if (closed || serverBox.getValue() != server) {
+                return;
+            }
+            setBusy(false, null);
+            if (!attempt.succeeded()) {
+                showStatus(attempt.failure(), true);
+                return;
+            }
+            showCapabilities(server, attempt.value().capabilities(),
+                    attempt.value().operations());
+        });
+    }
+
+    private record CapabilityLoad(ServerCapabilities capabilities,
+            List<ServerOperation> operations) {
     }
 
     /**
@@ -258,7 +274,8 @@ public class ServerStatusDialog extends Dialog<Void> {
      * operation screen uses, so what is written here and what the user can actually run
      * cannot drift apart.</p>
      */
-    private void showCapabilities(FhirServerConfiguration server, ServerCapabilities capabilities) {
+    private void showCapabilities(FhirServerConfiguration server, ServerCapabilities capabilities,
+            List<ServerOperation> operations) {
         StringBuilder text = new StringBuilder();
         text.append(server.name()).append('\n').append(server.baseUrl()).append('\n');
         text.append("FHIR version: ")
@@ -273,7 +290,6 @@ public class ServerStatusDialog extends Dialog<Void> {
             text.append("Interactions: ").append(capabilities.interactions().isEmpty()
                     ? "not declared" : capabilities.interactions().size() + " declared").append('\n');
         }
-        List<ServerOperation> operations = serverService.supportedOperations(server);
         text.append("\nOperations offered by the plugin (").append(operations.size()).append("):");
         if (operations.isEmpty()) {
             text.append("\n  none");

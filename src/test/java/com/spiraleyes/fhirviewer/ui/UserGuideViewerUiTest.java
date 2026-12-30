@@ -56,9 +56,13 @@ class UserGuideViewerUiTest {
             return;
         }
         try {
-            Platform.startup(STARTED::countDown);
+            Platform.startup(() -> {
+                Platform.setImplicitExit(false);
+                STARTED.countDown();
+            });
             STARTED.await(30, TimeUnit.SECONDS);
         } catch (IllegalStateException alreadyStarted) {
+            Platform.runLater(() -> Platform.setImplicitExit(false));
             STARTED.countDown();
         } catch (Throwable toolkitProblem) {
             TOOLKIT_FAILURE.set(toolkitProblem);

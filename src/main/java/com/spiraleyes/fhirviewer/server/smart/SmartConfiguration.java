@@ -9,6 +9,8 @@ import java.util.Map;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import com.spiraleyes.fhirviewer.server.TransportSecurity;
+
 /**
  * What a server's {@code /.well-known/smart-configuration} document said, typed.
  *
@@ -141,10 +143,13 @@ public final class SmartConfiguration {
         return unknownFields;
     }
 
-    /** True when the two endpoints a launch needs are present and pass URL validation. */
+    /** True when the launch endpoints are usable and the issuer has no embedded credentials. */
     public boolean isUsable() {
-        return usableEndpoint(authorizationEndpoint) && usableEndpoint(tokenEndpoint);
+        return !TransportSecurity.hasEmbeddedCredentials(issuer)
+                && usableEndpoint(authorizationEndpoint)
+                && usableEndpoint(tokenEndpoint);
     }
+
     /**
      * What is missing, malformed, or unsafe in this document, in a form a user can read.
      *
@@ -159,6 +164,8 @@ public final class SmartConfiguration {
         List<String> found = new ArrayList<>();
         if (issuer == null || issuer.isBlank()) {
             found.add("The document does not declare an issuer.");
+        } else if (TransportSecurity.hasEmbeddedCredentials(issuer)) {
+            found.add("The issuer must not contain a user name or password.");
         }
         checkEndpoint(found, "authorization_endpoint", authorizationEndpoint, true);
         checkEndpoint(found, "token_endpoint", tokenEndpoint, true);
@@ -173,6 +180,17 @@ public final class SmartConfiguration {
         if (capabilities.isEmpty()) {
             found.add("The document advertises no capabilities; a conformant SMART server "
                     + "lists at least one.");
+        } else if (!capabilities.contains("launch-standalone")
+                && !capabilities.contains("launch-ehr")) {
+            found.add("The document advertises no launch capability; a conformant SMART "
+                    + "server lists launch-standalone or launch-ehr.");
+        }
+        if (grantTypesSupported.isEmpty()) {
+            found.add("The document lists no grant_types_supported; the specification "
+                    + "requires at least authorization_code.");
+        } else if (!grantTypesSupported.contains("authorization_code")) {
+            found.add("The server does not advertise the authorization_code grant, which "
+                    + "is the only grant this application uses to launch.");
         }
         if (codeChallengeMethodsSupported.isEmpty()) {
             found.add("The document lists no code_challenge_methods_supported; the "
@@ -206,6 +224,10 @@ public final class SmartConfiguration {
             }
             return;
         }
+        if (TransportSecurity.hasEmbeddedCredentials(value)) {
+            found.add("The " + field + " must not contain a user name or password.");
+            return;
+        }
         java.net.URI uri = SmartUrls.parseOrNull(value);
         if (uri == null) {
             found.add("The " + field + " is not an absolute http(s) URL: " + value);
@@ -217,6 +239,22 @@ public final class SmartConfiguration {
             found.add("The " + field + " is plain http on " + uri.getHost()
                     + ", which would send the launch unprotected; it must be https.");
         }
+    }
+
+    /**
+     * True when the server advertises the launch capability for this mode.
+     *
+     * <p>SMART requires {@code launch-standalone} for a standalone launch and
+     * {@code launch-ehr} for an EHR launch. A document without the matching capability
+     * cannot complete the flow, so the caller refuses before opening a browser.</p>
+     */
+    public boolean supportsLaunchMode(SmartLaunchMode mode) {
+        if (mode == null) {
+            return false;
+        }
+        String capability = mode == SmartLaunchMode.EHR_LAUNCH
+                ? "launch-ehr" : "launch-standalone";
+        return capabilities.contains(capability);
     }
 
     /** True when a required endpoint is present and its URL is one we would send a secret to. */
@@ -375,6 +413,21 @@ public final class SmartConfiguration {
 
         public Builder codeChallengeMethodsSupported(List<String> value) {
             this.codeChallengeMethodsSupported = value == null ? List.of() : value;
+            return this;
+        }
+
+        public Builder grantTypesSupported(List<String> value) {
+            this.grantTypesSupported = value == null ? List.of() : value;
+            return this;
+        }
+
+        public Builder responseTypesSupported(List<String> value) {
+            this.responseTypesSupported = value == null ? List.of() : value;
+            return this;
+        }
+
+        public Builder tokenEndpointAuthMethodsSupported(List<String> value) {
+            this.tokenEndpointAuthMethodsSupported = value == null ? List.of() : value;
             return this;
         }
 

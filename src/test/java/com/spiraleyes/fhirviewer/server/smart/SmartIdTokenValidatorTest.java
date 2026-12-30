@@ -14,7 +14,9 @@ import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.crypto.RSASSASigner;
 import com.nimbusds.jose.jwk.JWK;
+import com.nimbusds.jose.jwk.OctetSequenceKey;
 import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.gen.OctetSequenceKeyGenerator;
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
@@ -95,6 +97,65 @@ class SmartIdTokenValidatorTest {
     }
 
     @Test
+    @DisplayName("A token issued in the future or not yet valid is rejected")
+    void timeClaimsAreChecked() throws Exception {
+        RSAKey key = new RSAKeyGenerator(2048).keyID("k1").generate();
+        List<JWK> keys = List.of((JWK) key.toPublicJWK());
+
+        String future = signedAt(key, new Date(System.currentTimeMillis() + 10 * 60_000L),
+                null, CLIENT, NONCE);
+        SmartAuthorizationException issued = assertThrows(SmartAuthorizationException.class,
+                () -> SmartIdTokenValidator.validate(future, ISSUER, CLIENT, NONCE, keys));
+        assertTrue(issued.getMessage().contains("future"), issued.getMessage());
+
+        String notYet = signedAt(key, new Date(), new Date(System.currentTimeMillis()
+                + 10 * 60_000L), CLIENT, NONCE);
+        SmartAuthorizationException nbf = assertThrows(SmartAuthorizationException.class,
+                () -> SmartIdTokenValidator.validate(notYet, ISSUER, CLIENT, NONCE, keys));
+        assertTrue(nbf.getMessage().contains("not valid yet"), nbf.getMessage());
+    }
+
+    @Test
+    @DisplayName("A token with several audiences needs a matching azp")
+    void multipleAudiencesNeedAuthorizedParty() throws Exception {
+        RSAKey key = new RSAKeyGenerator(2048).keyID("k1").generate();
+        List<JWK> keys = List.of((JWK) key.toPublicJWK());
+        JWTClaimsSet claims = new JWTClaimsSet.Builder().issuer(ISSUER)
+                .subject("patient-user").audience(List.of(CLIENT, "another-client"))
+                .expirationTime(minutesFromNow(5)).issueTime(new Date())
+                .claim("nonce", NONCE).build();
+        SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256)
+                .keyID(key.getKeyID()).build(), claims);
+        jwt.sign(new RSASSASigner(key));
+
+        assertThrows(SmartAuthorizationException.class, () -> SmartIdTokenValidator.validate(
+                jwt.serialize(), ISSUER, CLIENT, NONCE, keys));
+    }
+
+    @Test
+    @DisplayName("A symmetric JWKS key cannot verify an identity token")
+    void symmetricKeyIsIgnored() throws Exception {
+        OctetSequenceKey secret = new OctetSequenceKeyGenerator(256).keyID("k1").generate();
+        String token = signedWithHmac(secret);
+
+        SmartAuthorizationException failure = assertThrows(SmartAuthorizationException.class,
+                () -> SmartIdTokenValidator.validate(token, ISSUER, CLIENT, NONCE,
+                        List.of((JWK) secret)));
+        assertTrue(failure.getMessage().contains("signature"), failure.getMessage());
+    }
+
+    @Test
+    @DisplayName("No nonce is required when no OIDC scope requested one")
+    void nullNonceSkipsCheck() throws Exception {
+        RSAKey key = new RSAKeyGenerator(2048).keyID("k1").generate();
+        String token = signed(key, ISSUER, CLIENT, NONCE, minutesFromNow(5));
+
+        JWTClaimsSet claims = SmartIdTokenValidator.validate(token, ISSUER, CLIENT, null,
+                List.of((JWK) key.toPublicJWK()));
+        assertEquals("patient-user", claims.getSubject());
+    }
+
+    @Test
     @DisplayName("No key set means unverifiable, not valid")
     void missingJwksIsUnverifiable() throws Exception {
         RSAKey key = new RSAKeyGenerator(2048).keyID("k1").generate();
@@ -117,12 +178,36 @@ class SmartIdTokenValidatorTest {
 
     private static String signed(RSAKey key, String issuer, String audience, String nonce,
             Date expiry) throws Exception {
-        JWTClaimsSet claims = new JWTClaimsSet.Builder().issuer(issuer).subject("patient-user")
-                .audience(audience).expirationTime(expiry).issueTime(new Date())
-                .claim("nonce", nonce).build();
+        return signedAt(key, new Date(), null, issuer, audience, nonce, expiry);
+    }
+
+    private static String signedAt(RSAKey key, Date issuedAt, Date notBefore, String audience,
+            String nonce) throws Exception {
+        return signedAt(key, issuedAt, notBefore, ISSUER, audience, nonce, minutesFromNow(5));
+    }
+
+    private static String signedAt(RSAKey key, Date issuedAt, Date notBefore, String issuer,
+            String audience, String nonce, Date expiry) throws Exception {
+        JWTClaimsSet.Builder builder = new JWTClaimsSet.Builder().issuer(issuer)
+                .subject("patient-user").audience(audience).expirationTime(expiry)
+                .issueTime(issuedAt).claim("nonce", nonce);
+        if (notBefore != null) {
+            builder.notBeforeTime(notBefore);
+        }
         SignedJWT jwt = new SignedJWT(
-                new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.getKeyID()).build(), claims);
+                new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.getKeyID()).build(),
+                builder.build());
         jwt.sign(new RSASSASigner(key));
+        return jwt.serialize();
+    }
+
+    private static String signedWithHmac(OctetSequenceKey key) throws Exception {
+        JWTClaimsSet claims = new JWTClaimsSet.Builder().issuer(ISSUER).subject("patient-user")
+                .audience(CLIENT).expirationTime(minutesFromNow(5)).issueTime(new Date())
+                .claim("nonce", NONCE).build();
+        SignedJWT jwt = new SignedJWT(
+                new JWSHeader.Builder(JWSAlgorithm.HS256).keyID(key.getKeyID()).build(), claims);
+        jwt.sign(new com.nimbusds.jose.crypto.MACSigner(key));
         return jwt.serialize();
     }
 

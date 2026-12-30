@@ -185,6 +185,144 @@ public class StandardFhirRestPluginTest {
     }
 
     @Test
+    @DisplayName("The HAPI client does not follow a redirect with the session's credentials")
+    void hApiClientDoesNotFollowRedirectsWithCredentials() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger reached =
+                new java.util.concurrent.atomic.AtomicInteger();
+        HttpServer target = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        target.createContext("/", exchange -> {
+            reached.incrementAndGet();
+            byte[] bytes = PATIENT_JSON.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/fhir+json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (java.io.OutputStream out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+        target.start();
+        HttpServer source = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        source.createContext("/", exchange -> {
+            exchange.getResponseHeaders().set("Location", "http://127.0.0.1:"
+                    + target.getAddress().getPort() + "/fhir/Patient/example-1");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        source.start();
+        try {
+            String sourceUrl = "http://127.0.0.1:" + source.getAddress().getPort() + "/fhir";
+            ServerDefinition definition = ServerDefinition.named("Redirects", sourceUrl).build();
+            ServerSession authenticated = new ServerSession(definition,
+                    new BearerServerAuthentication("tok-secret"));
+            assertThrows(ServerOperationException.class,
+                    () -> plugin.read(authenticated, "Patient", "example-1"));
+            assertEquals(0, reached.get(),
+                    "a redirect must not be followed with the bearer token");
+        } finally {
+            source.stop(0);
+            target.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("The configured server timeout applies to searches and reads")
+    void serverTimeoutAppliesToSearchAndRead() throws Exception {
+        java.util.concurrent.ExecutorService pool =
+                java.util.concurrent.Executors.newCachedThreadPool();
+        HttpServer slow = startSlowServer(pool);
+        try {
+            String slowUrl = "http://127.0.0.1:" + slow.getAddress().getPort() + "/fhir";
+            ServerDefinition definition = ServerDefinition.named("Slow", slowUrl)
+                    .timeoutMillis(300).build();
+            ServerSession slowSession =
+                    new ServerSession(definition, AnonymousServerAuthentication.INSTANCE);
+            // Warm the metadata check, which is quick. Search and read must still time out.
+            assertEquals("4.0.1", plugin.capabilities(slowSession).fhirVersion());
+
+            long started = System.nanoTime();
+            assertThrows(ServerOperationException.class,
+                    () -> plugin.search(slowSession, new SearchRequest("Patient", List.of(), 20)));
+            long searchMs = (System.nanoTime() - started) / 1_000_000;
+            assertTrue(searchMs < 2_500,
+                    "the server timeout must stop a slow search; took " + searchMs + " ms");
+
+            started = System.nanoTime();
+            assertThrows(ServerOperationException.class,
+                    () -> plugin.read(slowSession, "Patient", "example-1"));
+            long readMs = (System.nanoTime() - started) / 1_000_000;
+            assertTrue(readMs < 2_500,
+                    "the server timeout must stop a slow read; took " + readMs + " ms");
+        } finally {
+            slow.stop(0);
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("Two plugin instances on one context share their timeout routes")
+    void timeoutRoutingIsSharedPerContext() throws Exception {
+        FhirContext sharedContext = FhirContext.forR4();
+        StandardFhirRestPlugin first = new StandardFhirRestPlugin(sharedContext);
+        StandardFhirRestPlugin second = new StandardFhirRestPlugin(sharedContext);
+        assertNotNull(second);
+
+        java.util.concurrent.ExecutorService pool =
+                java.util.concurrent.Executors.newCachedThreadPool();
+        HttpServer slow = startSlowServer(pool);
+        try {
+            String slowUrl = "http://127.0.0.1:" + slow.getAddress().getPort() + "/fhir";
+            ServerDefinition definition = ServerDefinition.named("SlowShared", slowUrl)
+                    .timeoutMillis(300).build();
+            ServerSession slowSession =
+                    new ServerSession(definition, AnonymousServerAuthentication.INSTANCE);
+            assertEquals("4.0.1", first.capabilities(slowSession).fhirVersion());
+
+            long started = System.nanoTime();
+            assertThrows(ServerOperationException.class,
+                    () -> first.search(slowSession, new SearchRequest("Patient", List.of(), 20)));
+            long searchMs = (System.nanoTime() - started) / 1_000_000;
+            assertTrue(searchMs < 2_500,
+                    "the second plugin must not lose the first plugin's timeout; took "
+                            + searchMs + " ms");
+        } finally {
+            slow.stop(0);
+            pool.shutdownNow();
+        }
+    }
+
+    private static HttpServer startSlowServer(java.util.concurrent.ExecutorService pool)
+            throws IOException {
+        HttpServer slow = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        slow.setExecutor(pool);
+        slow.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            try {
+                if (path.endsWith("/metadata")) {
+                    writeJson(exchange, CAPABILITY_JSON);
+                    return;
+                }
+                Thread.sleep(5_000);
+                writeJson(exchange, path.endsWith("/Patient/example-1")
+                        ? PATIENT_JSON : SEARCH_LAST_JSON);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (IOException ignored) {
+                // The client closed the connection after its timeout.
+            }
+        });
+        slow.start();
+        return slow;
+    }
+
+    private static void writeJson(HttpExchange exchange, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/fhir+json");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (java.io.OutputStream out = exchange.getResponseBody()) {
+            out.write(bytes);
+        }
+    }
+
+    @Test
     @DisplayName("A missing resource surfaces as NOT_FOUND and a dead server as UNREACHABLE")
     void mapsErrors() {
         ServerOperationException missing = org.junit.jupiter.api.Assertions.assertThrows(

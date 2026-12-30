@@ -108,6 +108,43 @@ public interface FhirServerPlugin {
             throws ServerOperationException;
 
     /**
+     * Reads one page of a resource's {@code $history} Bundle.
+     *
+     * <p>History is optional in FHIR and many servers omit it from their capability
+     * statement, so the default reports {@code UNSUPPORTED} rather than guessing.</p>
+     *
+     * @return the versions in the order the server returned them, with its next-page link
+     * @throws ServerOperationException with kind {@code UNSUPPORTED} when this plugin does
+     *         not read history, or the mapped failure when the server refuses
+     */
+    default ResourceHistoryPage history(ServerSession session, String resourceType,
+            String resourceId) throws ServerOperationException {
+        throw unsupported("resource history");
+    }
+
+    /**
+     * Fetches the next page of a resource's history from a URL the server supplied.
+     *
+     * @throws ServerOperationException with kind {@code UNSUPPORTED} when this plugin does
+     *         not read history, or the mapped failure when the page cannot be fetched
+     */
+    default ResourceHistoryPage historyNextPage(ServerSession session, String pageUrl)
+            throws ServerOperationException {
+        throw unsupported("resource history");
+    }
+
+    /**
+     * Reads one specific version of a resource ({@code vread}).
+     *
+     * @throws ServerOperationException with kind {@code NOT_FOUND} when that version does
+     *         not exist, or {@code UNSUPPORTED} when this plugin cannot read versions
+     */
+    default IBaseResource vread(ServerSession session, String resourceType, String resourceId,
+            String versionId) throws ServerOperationException {
+        throw unsupported("version read");
+    }
+
+    /**
      * Copies a resource out of a search result for display without another request.
      * Standard FHIR search Bundles carry the full resource in each entry; the UI calls
      * this rather than {@link #read} when the entry already has one.

@@ -6,13 +6,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /**
  * Builds the authorization request for both launch modes and asserts what
- * each sends: standalone sends {@code aud} and no {@code launch}; EHR launch
- * sends {@code launch} and no {@code aud}.
+ * each sends: both send {@code aud}; only EHR launch sends {@code launch}.
  */
 class SmartAuthorizationFlowTest {
 
@@ -74,8 +76,8 @@ class SmartAuthorizationFlowTest {
     }
 
     @Test
-    @DisplayName("EHR launch sends launch token and no aud")
-    void ehrLaunchSendsLaunchNotAudience() throws Exception {
+    @DisplayName("EHR launch sends the launch token and aud")
+    void ehrLaunchSendsLaunchAndAudience() throws Exception {
         SmartAuthorizationRequest request = SmartAuthorizationFlow.requestFor(
                 ehrLaunch(), discovered(), authState(), pkce(),
                 "http://127.0.0.1:54321/callback");
@@ -84,8 +86,8 @@ class SmartAuthorizationFlowTest {
         java.util.Map<String, String> params = paramsOf(uri);
         assertEquals("launch-xyz-789", params.get("launch"),
                 "EHR launch sends the EHR launch token: " + params);
-        assertFalse(params.containsKey("aud"),
-                "EHR launch sends no aud: " + params);
+        assertEquals("https://example.org/fhir", params.get("aud"),
+                "EHR launch sends the issuer as aud: " + params);
     }
 
     @Test
@@ -104,6 +106,33 @@ class SmartAuthorizationFlowTest {
                 SmartAuthorizationFlow.requestFor(
                         bad, discovered(), authState(), pkce(),
                         "http://127.0.0.1:54321/callback"));
+    }
+
+    @Test
+    @DisplayName("Authorization refuses a discovery issuer with embedded credentials")
+    void discoveryIssuerCredentialsAreRefused() {
+        AtomicBoolean browserOpened = new AtomicBoolean();
+        SmartAuthorizationFlow flow = new SmartAuthorizationFlow(
+                url -> {
+                    browserOpened.set(true);
+                    return new BrowserLauncher.LaunchResult.Opened();
+                },
+                new SmartTokenExchangeService(), new SmartJwksFetcher());
+        SmartConfiguration badIssuer = SmartConfiguration.builder()
+                .issuer("https://user:secret@example.org/fhir")
+                .authorizationEndpoint("https://example.org/fhir/authorize")
+                .tokenEndpoint("https://example.org/fhir/token")
+                .capabilities(List.of("launch-standalone"))
+                .grantTypesSupported(List.of("authorization_code"))
+                .codeChallengeMethodsSupported(List.of("S256"))
+                .build();
+
+        assertFalse(badIssuer.isUsable());
+        SmartAuthorizationException failure = assertThrows(SmartAuthorizationException.class,
+                () -> flow.authorize(standalone(), badIssuer));
+
+        assertEquals(SmartAuthorizationException.Kind.INVALID_REQUEST, failure.kind());
+        assertFalse(browserOpened.get(), "the browser must not open for an unusable document");
     }
 
     @Test

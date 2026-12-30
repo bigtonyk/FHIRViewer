@@ -49,6 +49,36 @@ class LoopbackCallbackServerTest {
     }
 
     @Test
+    @DisplayName("A callback from a different issuer is rejected")
+    void issuerMismatchIsRejected() throws Exception {
+        try (LoopbackCallbackServer server = new LoopbackCallbackServer(
+                "state-1", null, "https://auth.example.com")) {
+            server.start();
+            int status = get(server.redirectUri()
+                    + "?code=code&state=state-1&iss=https%3A%2F%2Fother.example.com");
+            assertEquals(400, status);
+            SmartAuthorizationException failure = assertThrows(SmartAuthorizationException.class,
+                    () -> server.await(5, TimeUnit.SECONDS));
+            assertEquals(SmartAuthorizationException.Kind.INVALID_CALLBACK, failure.kind());
+        }
+    }
+
+    @Test
+    @DisplayName("A callback whose iss matches the expected issuer succeeds")
+    void matchingIssuerSucceeds() throws Exception {
+        try (LoopbackCallbackServer server = new LoopbackCallbackServer(
+                "state-2", null, "https://auth.example.com")) {
+            server.start();
+            get(server.redirectUri() + "?code=code-iss&state=state-2"
+                    + "&iss=https%3A%2F%2Fauth.example.com");
+            LoopbackCallbackServer.CallbackOutcome outcome =
+                    server.await(5, TimeUnit.SECONDS);
+            assertTrue(outcome instanceof LoopbackCallbackServer.CallbackOutcome.Success success
+                    && success.code().equals("code-iss"), String.valueOf(outcome));
+        }
+    }
+
+    @Test
     @DisplayName("An OAuth error callback surfaces the server's refusal")
     void oauthErrorSurfacesRefusal() throws Exception {
         try (LoopbackCallbackServer server = new LoopbackCallbackServer("state-9")) {
@@ -120,6 +150,45 @@ class LoopbackCallbackServerTest {
             SmartAuthorizationException failure = assertThrows(SmartAuthorizationException.class,
                     () -> server.await(5, TimeUnit.SECONDS));
             assertEquals(SmartAuthorizationException.Kind.CANCELLED, failure.kind());
+        }
+    }
+
+    @Test
+    @DisplayName("A registered redirect binds its fixed port and path and is reported as entered")
+    void fixedRedirectBindsItsPortAndPath() throws Exception {
+        int port = freePort();
+        LoopbackRedirect redirect = LoopbackRedirect
+                .parse("http://localhost:" + port + "/smart/cb").orElseThrow();
+        try (LoopbackCallbackServer server = new LoopbackCallbackServer("state-7", redirect)) {
+            server.start();
+            assertEquals(port, server.port());
+            assertEquals("http://localhost:" + port + "/smart/cb", server.redirectUri());
+            assertEquals(404, get("http://127.0.0.1:" + port + "/favicon.ico"),
+                    "a request elsewhere must not use up the callback");
+            get("http://127.0.0.1:" + port + "/smart/cb?code=fixed-code&state=state-7");
+            LoopbackCallbackServer.CallbackOutcome outcome = server.await(5, TimeUnit.SECONDS);
+            assertEquals(new LoopbackCallbackServer.CallbackOutcome.Success("fixed-code"),
+                    outcome);
+        }
+    }
+
+    @Test
+    @DisplayName("A fixed port already in use fails to bind instead of picking another")
+    void fixedPortInUseFails() throws Exception {
+        try (java.net.ServerSocket taken = new java.net.ServerSocket(0, 1,
+                java.net.InetAddress.getByName("127.0.0.1"))) {
+            LoopbackRedirect redirect = LoopbackRedirect
+                    .parse("http://127.0.0.1:" + taken.getLocalPort() + "/callback")
+                    .orElseThrow();
+            assertThrows(IOException.class,
+                    () -> new LoopbackCallbackServer("state-8", redirect));
+        }
+    }
+
+    static int freePort() throws IOException {
+        try (java.net.ServerSocket probe = new java.net.ServerSocket(0, 1,
+                java.net.InetAddress.getByName("127.0.0.1"))) {
+            return probe.getLocalPort();
         }
     }
 

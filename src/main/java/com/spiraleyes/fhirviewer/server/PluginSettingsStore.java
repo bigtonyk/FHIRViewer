@@ -145,7 +145,9 @@ public final class PluginSettingsStore {
         }
         Map<String, PluginSettings> all = readAll();
         PluginSettings keyed = all.get(credentialKeyOf(server));
-        if (keyed != null) {
+        // The key survives a URL edit, so the URL must still match before a saved
+        // password is sent to the server now at that address.
+        if (describesSameServer(keyed, server)) {
             return keyed;
         }
         // Nothing under the server's own key: accept a plugin-keyed entry only when its
@@ -206,7 +208,17 @@ public final class PluginSettingsStore {
         if (stored == null || stored.isBlank()) {
             return locked.withCredentials(locked.userName(), null);
         }
-        return locked.withCredentials(locked.userName(), secretBox.decrypt(passphrase, stored));
+        return locked.withCredentials(locked.userName(),
+                secretBox.decrypt(passphrase, stored, bindingOf(locked.key())));
+    }
+
+    /**
+     * The value a stored password is bound to: the entry key it is filed under.
+     *
+     * <p>Copying a ciphertext to another entry makes it fail to decrypt there.</p>
+     */
+    private static String bindingOf(String key) {
+        return key == null ? "" : key;
     }
 
     /**
@@ -262,7 +274,7 @@ public final class PluginSettingsStore {
         if (stored == null || stored.isBlank()) {
             return locked.withCredentials(locked.userName(), null);
         }
-        String password = secretBox.decrypt(passphrase, stored);
+        String password = secretBox.decrypt(passphrase, stored, bindingOf(locked.key()));
         return locked.withCredentials(locked.userName(), password);
     }
 
@@ -281,7 +293,7 @@ public final class PluginSettingsStore {
         String password = settings.password();
         String encrypted = password == null || password.isEmpty()
                 ? null
-                : secretBox.encrypt(passphrase, password);
+                : secretBox.encrypt(passphrase, password, bindingOf(settings.key()));
         all.put(settings.key(), new PluginSettings(
                 settings.pluginId(),
                 settings.baseUrl(),

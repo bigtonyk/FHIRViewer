@@ -204,6 +204,10 @@ public final class ServerDefinition implements FhirServerConfiguration {
                     && !trimmed.regionMatches(true, 0, "https://", 0, "https://".length())) {
                 throw new IllegalArgumentException("A FHIR base URL must start with http:// or https://.");
             }
+            if (TransportSecurity.hasEmbeddedCredentials(trimmed)) {
+                throw new IllegalArgumentException(
+                        "A FHIR base URL must not contain a user name or password.");
+            }
             this.baseUrl = trimmed;
             return this;
         }
@@ -230,6 +234,10 @@ public final class ServerDefinition implements FhirServerConfiguration {
                     && !trimmed.regionMatches(true, 0, "https://", 0, "https://".length())) {
                 throw new IllegalArgumentException(
                         "An administration base URL must start with http:// or https://.");
+            }
+            if (TransportSecurity.hasEmbeddedCredentials(trimmed)) {
+                throw new IllegalArgumentException(
+                        "An administration base URL must not contain a user name or password.");
             }
             this.administrationBaseUrl = trimmed;
             return this;

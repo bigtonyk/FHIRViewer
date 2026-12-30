@@ -1,5 +1,6 @@
 package com.spiraleyes.fhirviewer.ui;
 
+import java.util.List;
 import java.util.function.Consumer;
 
 import org.hl7.fhir.instance.model.api.IBaseResource;
@@ -9,8 +10,10 @@ import com.spiraleyes.fhirviewer.model.ResourceFormat;
 import com.spiraleyes.fhirviewer.server.FhirServerConfiguration;
 import com.spiraleyes.fhirviewer.server.FhirServerManager;
 import com.spiraleyes.fhirviewer.server.FhirServerService;
+import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.server.ServerWriteResult;
+import com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome;
 
 import javafx.application.Platform;
 import javafx.scene.control.Alert;
@@ -51,6 +54,34 @@ final class ServerResourceActions {
         this.themeManager = themeManager;
         this.status = status;
         this.document = document;
+    }
+
+    /**
+     * Opens the read-only version history for the displayed resource.
+     *
+     * <p>Needs a saved server origin, because versions are addressed by type, id and the
+     * server that holds them. The dialog never replaces the editor document, so unsaved
+     * edits in the window are untouched.</p>
+     */
+    void history() {
+        ServerOrigin origin = document.origin();
+        if (origin == null || !origin.isSaved()) {
+            status.accept("Version history needs a resource that came from a server.");
+            return;
+        }
+        FhirServerConfiguration server = serverFor(origin);
+        if (server == null) {
+            status.accept("The server " + origin.baseUrl() + " that this resource came from"
+                    + " is not configured in this window.");
+            return;
+        }
+        ResourceHistoryDialog dialog =
+                new ResourceHistoryDialog(serverService, server, origin);
+        dialog.initOwner(owner);
+        DialogTheme.apply(dialog.getDialogPane(), themeManager);
+        dialog.getDialogPane().setPrefWidth(980);
+        dialog.getDialogPane().setPrefHeight(680);
+        dialog.showAndWait();
     }
 
     /** Finds the loaded server an origin came from, or {@code null} when it is gone. */
@@ -132,16 +163,31 @@ final class ServerResourceActions {
      * @param force when set, the version is dropped so the write goes through even though
      *              the server copy changed
      */
+    /**
+     * Runs a background network call on a daemon thread. The call must not run on the
+     * JavaFX thread or the window freezes for its whole duration.
+     */
+    private static void runDaemon(String name, Runnable work) {
+        Thread worker = new Thread(work, name);
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    /** Issues attached to a server refusal, or an empty list for any other failure. */
+    private static List<RestOperationOutcome> issuesOf(Throwable failure) {
+        return failure instanceof ServerOperationException mapped
+                ? mapped.issues()
+                : List.of();
+    }
+
     private void runServerWrite(FhirServerConfiguration target, boolean force) {
         IBaseResource resource = document.resource();
         ServerOrigin origin = document.origin();
         status.accept(force ? "Overwriting on " + target.name() + "..." : "Saving to " + target.name() + "...");
         document.busy(true);
-        // The write is a network call and must not run on the JavaFX thread, or the
-        // window freezes for its whole duration. The coordinator is deliberately free of
-        // JavaFX, so it can be called straight from this worker and its value handed
-        // back to the UI thread.
-        Thread worker = new Thread(() -> {
+        // The coordinator is deliberately free of JavaFX, so it can be called straight
+        // from this worker and its value handed back to the UI thread.
+        runDaemon("server-write", () -> {
             ServerResourceCoordinator.PushResult result;
             try {
                 result = force
@@ -150,13 +196,11 @@ final class ServerResourceActions {
             } catch (RuntimeException unexpected) {
                 result = new ServerResourceCoordinator.PushResult(
                         ServerResourceCoordinator.Outcome.FAILED, origin, null,
-                        ServerErrors.describe(unexpected), null);
+                        ServerErrors.describe(unexpected), null, List.of());
             }
             ServerResourceCoordinator.PushResult outcome = result;
             Platform.runLater(() -> onServerWriteFinished(target, resource, outcome));
-        }, "server-write");
-        worker.setDaemon(true);
-        worker.start();
+        });
     }
 
     /**
@@ -170,6 +214,12 @@ final class ServerResourceActions {
     private void onServerWriteFinished(FhirServerConfiguration target, IBaseResource resource,
             ServerResourceCoordinator.PushResult result) {
         document.busy(false);
+        if (document.resource() != resource) {
+            // The user opened another resource or changed it while the write ran. Applying
+            // the old result here would replace the new document or its edits.
+            status.accept("The write finished after the open resource changed; the result was not shown.");
+            return;
+        }
         if (result.isConflict()) {
             resolveConflict(target, resource, result.origin());
             return;
@@ -180,6 +230,7 @@ final class ServerResourceActions {
             document.showValidation(result.report());
         }
         if (!result.written()) {
+            document.showWriteIssues(result.issues());
             status.accept(result.message());
             return;
         }
@@ -232,7 +283,7 @@ final class ServerResourceActions {
     private void reloadFromServer(FhirServerConfiguration target, ServerOrigin origin) {
         status.accept("Reloading " + origin.resourceType() + "/" + origin.resourceId() + "...");
         document.busy(true);
-        Thread worker = new Thread(() -> {
+        runDaemon("server-reload", () -> {
             IBaseResource reloaded = null;
             Throwable failure = null;
             try {
@@ -256,9 +307,7 @@ final class ServerResourceActions {
                 status.accept("Reloaded " + refreshed.resourceType() + "/"
                         + refreshed.resourceId() + " from " + target.name() + ".");
             });
-        }, "server-reload");
-        worker.setDaemon(true);
-        worker.start();
+        });
     }
 
     /**
@@ -308,7 +357,7 @@ final class ServerResourceActions {
         status.accept("Patching " + origin.resourceType() + "/" + origin.resourceId()
                 + " on " + target.name() + " ...");
         document.busy(true);
-        Thread worker = new Thread(() -> {
+        runDaemon("server-patch", () -> {
             ServerWriteResult written = null;
             Throwable failure = null;
             try {
@@ -320,13 +369,13 @@ final class ServerResourceActions {
             }
             ServerWriteResult result = written;
             Throwable error = failure;
+            List<RestOperationOutcome> refusalIssues = issuesOf(error);
             Platform.runLater(() -> {
                 document.busy(false);
+                document.showWriteIssues(refusalIssues);
                 onPatchFinished(target, origin, result, error);
             });
-        }, "server-patch");
-        worker.setDaemon(true);
-        worker.start();
+        });
     }
 
     /**
@@ -378,7 +427,7 @@ final class ServerResourceActions {
         status.accept("Deleting " + origin.resourceType() + "/" + origin.resourceId()
                 + " from " + target.name() + " ...");
         document.busy(true);
-        Thread worker = new Thread(() -> {
+        runDaemon("server-delete", () -> {
             Throwable failure = null;
             try {
                 serverService.delete(target, origin);
@@ -386,8 +435,10 @@ final class ServerResourceActions {
                 failure = problem;
             }
             Throwable error = failure;
+            List<RestOperationOutcome> refusalIssues = issuesOf(error);
             Platform.runLater(() -> {
                 document.busy(false);
+                document.showWriteIssues(refusalIssues);
                 if (error != null) {
                     status.accept("Not deleted: " + ServerErrors.describe(error));
                     return;
@@ -396,9 +447,7 @@ final class ServerResourceActions {
                 status.accept("Deleted " + origin.resourceType() + "/" + origin.resourceId()
                         + " from " + target.name() + ".");
             });
-        }, "server-delete");
-        worker.setDaemon(true);
-        worker.start();
+        });
     }
 
 }

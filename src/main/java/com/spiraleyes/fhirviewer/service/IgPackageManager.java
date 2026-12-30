@@ -47,6 +47,12 @@ public class IgPackageManager {
     /** The FHIR major version this build validates. */
     private static final String SUPPORTED_VERSION_PREFIX = "4.0";
 
+    /** A dependency package id or version that may safely become part of a file name. */
+    private static final java.util.regex.Pattern SAFE_DEPENDENCY_PART =
+            java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9._+-]*");
+
+    private static final int MAX_DEPENDENCY_PART_LENGTH = 256;
+
     private final FhirContext context;
     /** Installed packages by key ("name#version"), in load order. */
     private final Map<String, PackageContent> packages = new LinkedHashMap<>();
@@ -263,6 +269,44 @@ public class IgPackageManager {
         return resourceIndex.describe(canonical);
     }
 
+    /** A profile found in an installed package, together with whether that package is active. */
+    public record InstalledProfile(ValidationProfile profile, boolean active) {
+    }
+
+    /**
+     * Finds the profile with the given canonical URL among all installed packages,
+     * active or inactive. Returns {@code null} when no installed package provides it.
+     */
+    public InstalledProfile findInstalledProfile(String canonical) {
+        if (canonical == null || canonical.isBlank()) {
+            return null;
+        }
+        String wanted = canonical.trim();
+        int pipe = wanted.indexOf('|');
+        if (pipe >= 0) {
+            wanted = wanted.substring(0, pipe).trim();
+        }
+        for (PackageContent content : packages.values()) {
+            for (IBaseResource resource : content.resources) {
+                if (!(resource instanceof org.hl7.fhir.r4.model.MetadataResource metadata)
+                        || !metadata.hasUrl()) {
+                    continue;
+                }
+                String url = metadata.getUrl();
+                if (!wanted.equals(url)) {
+                    continue;
+                }
+                String title = metadata.hasTitle() ? metadata.getTitle()
+                        : (metadata.hasName() ? metadata.getName() : "");
+                ValidationProfile profile = new ValidationProfile(wanted, title,
+                        content.info.name(), content.info.version());
+                return new InstalledProfile(profile,
+                        !inactivePackages.contains(content.key()));
+            }
+        }
+        return null;
+    }
+
     /** Installed profiles that constrain the given resource type (Update 12). */
     public List<PackageResourceIndex.IndexedResource> profilesFor(String resourceType) {
         return resourceIndex.profilesFor(resourceType);
@@ -406,24 +450,47 @@ public class IgPackageManager {
     }
 
     private static Path findDependencyFile(Path directory, String name, String version) {
+        if (!isSafeDependencyPart(name)) {
+            return null;
+        }
+        if (version != null && !version.isEmpty() && !isSafeDependencyPart(version)) {
+            return null;
+        }
+        Path root = directory.toAbsolutePath().normalize();
         if (version != null && !version.isEmpty()) {
-            Path exact = directory.resolve(name + "-" + version + ".tgz");
-            if (Files.isRegularFile(exact)) {
+            Path exact = resolveWithin(root, name + "-" + version + ".tgz");
+            if (exact != null && Files.isRegularFile(exact)) {
                 return exact;
             }
         }
-        Path plain = directory.resolve(name + ".tgz");
-        if (Files.isRegularFile(plain)) {
+        Path plain = resolveWithin(root, name + ".tgz");
+        if (plain != null && Files.isRegularFile(plain)) {
             return plain;
         }
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory, name + "-*.tgz")) {
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(root, name + "-*.tgz")) {
             for (Path candidate : stream) {
-                return candidate;
+                Path normalized = candidate.toAbsolutePath().normalize();
+                if (root.equals(normalized.getParent()) && Files.isRegularFile(normalized)) {
+                    return normalized;
+                }
             }
         } catch (IOException e) {
             // Fall through: the dependency cannot be located here.
         }
         return null;
+    }
+
+    /** True when a dependency name or version can be used as one file name part. */
+    private static boolean isSafeDependencyPart(String part) {
+        return part != null && part.length() <= MAX_DEPENDENCY_PART_LENGTH
+                && !part.contains("..")
+                && SAFE_DEPENDENCY_PART.matcher(part).matches();
+    }
+
+    /** Resolves a file name directly inside {@code root}, refusing any path escape. */
+    private static Path resolveWithin(Path root, String fileName) {
+        Path candidate = root.resolve(fileName).normalize();
+        return root.equals(candidate.getParent()) ? candidate : null;
     }
 
     private boolean isInstalledByName(String name) {

@@ -78,6 +78,13 @@ public final class SmartDiagnostics {
                 "code_verifier=[redacted]");
         cleaned = cleaned.replaceAll("[?&]code_challenge=[A-Za-z0-9._~+/=-]+",
                 "code_challenge=[redacted]");
+        // Other launch and grant parameters that can sit in a URL or a JSON body.
+        cleaned = cleaned.replaceAll(
+                "(?i)[?&](access_token|refresh_token|id_token|client_secret|client_id|launch|state|nonce)=[^&\\s\"']+",
+                "$1=[redacted]");
+        cleaned = cleaned.replaceAll(
+                "(?i)\"(access_token|refresh_token|id_token|client_secret|code|code_verifier)\"\\s*:\\s*\"[^\"]*\"",
+                "\"$1\":\"[redacted]\"");
         // Patient references.
         cleaned = cleaned.replaceAll("(?i)patient/[A-Za-z0-9._-]+", "patient/[redacted]");
         cleaned = cleaned.replaceAll("(?i)patient=[A-Za-z0-9._-]+", "patient=[redacted]");

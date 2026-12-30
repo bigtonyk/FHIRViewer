@@ -78,10 +78,16 @@ public final class SmartAuthorizationFlow {
         diagnostics.record(SmartDiagnosticsEvent.Phase.AUTHORIZATION,
                 SmartDiagnosticsEvent.Kind.REQUEST_INITIATED,
                 "Authorization request built for " + SmartDiscoveryService.originOf(config.issuer()),
-                "mode=" + config.mode() + ", scopes=" + config.scopes());
+                "mode=" + config.mode() + ", scopes=" + config.scopes()
+                        + ", prompt=" + (config.forceLogin() ? "login" : "not sent")
+                        + ", extra parameters: "
+                        + AuthorizationParameters.namesOf(config.authorizationParameters()));
         SmartAuthState authState = SmartAuthState.generate();
         Pkce pkce = Pkce.generate();
-        LoopbackCallbackServer callback = listen(authState.state());
+        String expectedIssuer = discovered.issuer() != null && !discovered.issuer().isBlank()
+                ? discovered.issuer() : config.issuer();
+        LoopbackCallbackServer callback = listen(authState.state(), config.redirectUri(),
+                expectedIssuer);
         try {
             callback.start();
             String redirectUri = callback.redirectUri();
@@ -114,7 +120,9 @@ public final class SmartAuthorizationFlow {
                             + ", patient context: "
                             + (tokens.patient() == null ? "absent" : "present"));
             String subject = validateIdentity(tokens, config, discovered, authState);
-            return new SmartAuthorizationSession(config.issuer(), tokens, subject);
+            return new SmartAuthorizationSession(config.issuer(), tokens, subject,
+                    discovered.tokenEndpoint(), config.clientId(),
+                    discovered.revocationEndpoint(), config.scopes());
         } finally {
             callback.close();
         }
@@ -126,7 +134,7 @@ public final class SmartAuthorizationFlow {
             throw new SmartAuthorizationException(
                     SmartAuthorizationException.Kind.INVALID_REQUEST,
                     "This server cannot be launched against: its discovery document "
-                            + "is missing a usable authorization or token endpoint.");
+                            + "is not usable for authorization.");
         }
         List<String> problems = config.problems();
         if (!problems.isEmpty()) {
@@ -139,16 +147,37 @@ public final class SmartAuthorizationFlow {
                     "This server does not advertise PKCE S256, which is the only "
                             + "method this application sends.");
         }
+        if (!discovered.grantTypesSupported().contains("authorization_code")) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.INVALID_REQUEST,
+                    "This server does not advertise the authorization_code grant, which "
+                            + "this application needs to launch.");
+        }
+        if (!discovered.supportsLaunchMode(config.mode())) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.INVALID_REQUEST,
+                    "This server does not advertise the "
+                            + (config.mode() == SmartLaunchMode.EHR_LAUNCH
+                                    ? "launch-ehr" : "launch-standalone")
+                            + " capability, so this " + config.mode().label()
+                            + " cannot complete.");
+        }
     }
 
-    private static LoopbackCallbackServer listen(String state)
-            throws SmartAuthorizationException {
+    private static LoopbackCallbackServer listen(String state, String configuredRedirect,
+            String expectedIssuer) throws SmartAuthorizationException {
+        // checkReady has already rejected an unusable redirect URI.
+        LoopbackRedirect redirect = LoopbackRedirect.parse(configuredRedirect).orElse(null);
         try {
-            return new LoopbackCallbackServer(state);
+            return new LoopbackCallbackServer(state, redirect, expectedIssuer);
         } catch (IOException e) {
+            String message = redirect == null
+                    ? "The local callback listener could not start."
+                    : "The local callback listener could not use port " + redirect.port()
+                            + " from the redirect URI; another program may be using it. "
+                            + "Close it, or register and enter a different port.";
             throw new SmartAuthorizationException(
-                    SmartAuthorizationException.Kind.NETWORK,
-                    "The local callback listener could not start.", e);
+                    SmartAuthorizationException.Kind.NETWORK, message, e);
         }
     }
 
@@ -162,20 +191,24 @@ public final class SmartAuthorizationFlow {
                     .redirectUri(redirectUri)
                     .scopes(config.scopes())
                     .authState(authState)
-                    .pkce(pkce);
+                    .pkce(pkce)
+                    .extraParameters(AuthorizationParameters.parse(
+                            config.authorizationParameters()));
+            if (config.forceLogin()) {
+                builder.prompt("login");
+            }
+            // Both launch types send aud: it names the FHIR server the token is for and
+            // stops a token reaching a counterfeit resource server. In an EHR launch it is
+            // the issuer the EHR supplied.
+            String audience = config.audience() != null ? config.audience() : config.issuer();
+            builder.audience(audience);
             if (config.mode() == SmartLaunchMode.EHR_LAUNCH) {
-                // EHR launch: send the EHR-supplied launch token, not aud.
-                // The issuer is the resource server and does not need aud.
+                // EHR launch: also send the EHR-supplied launch token.
                 if (config.launchParameter() == null || config.launchParameter().isBlank()) {
                     throw new IllegalArgumentException(
                             "An EHR launch needs a launch parameter (the EHR-supplied context token).");
                 }
                 builder.launchParameter(config.launchParameter());
-            } else {
-                // Standalone launch: send the FHIR base URL as audience,
-                // never a launch token.
-                String audience = config.audience() != null ? config.audience() : config.issuer();
-                builder.audience(audience);
             }
             return builder.build();
         } catch (IllegalArgumentException e) {
@@ -193,7 +226,7 @@ public final class SmartAuthorizationFlow {
                     unavailable.message());
             throw new SmartAuthorizationException(
                     SmartAuthorizationException.Kind.BROWSER_UNAVAILABLE,
-                    unavailable.message() + " The authorization URL is: " + authorizeUrl);
+                    unavailable.message() + " The authorization URL was not opened.");
         }
         diagnostics.record(SmartDiagnosticsEvent.Phase.AUTHORIZATION,
                 SmartDiagnosticsEvent.Kind.BROWSER_LAUNCHED,
@@ -227,9 +260,12 @@ public final class SmartAuthorizationFlow {
             return null;
         }
         List<JWK> keys = jwksFetcher.fetch(discovered.jwksUri());
+        // A nonce is only sent when OIDC scopes are requested; validate it only then.
+        String expectedNonce = SmartAuthorizationRequest.needsNonce(config.scopes())
+                ? authState.nonce() : null;
         JWTClaimsSet claims = SmartIdTokenValidator.validate(tokens.idToken(),
                 discovered.issuer() != null ? discovered.issuer() : config.issuer(),
-                config.clientId(), authState.nonce(), keys);
+                config.clientId(), expectedNonce, keys);
         return claims.getSubject();
     }
 }

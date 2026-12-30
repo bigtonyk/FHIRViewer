@@ -38,11 +38,15 @@ class PrettyViewScrollTest {
             return;
         }
         try {
-            Platform.startup(STARTED::countDown);
+            Platform.startup(() -> {
+                Platform.setImplicitExit(false);
+                STARTED.countDown();
+            });
             STARTED.await(30, TimeUnit.SECONDS);
         } catch (IllegalStateException alreadyStarted) {
             // Another UI test class started the toolkit first. That is the state this class
             // wants, not a reason to skip.
+            Platform.runLater(() -> Platform.setImplicitExit(false));
         } catch (Throwable toolkitProblem) {
             TOOLKIT_FAILURE.set(toolkitProblem);
         }

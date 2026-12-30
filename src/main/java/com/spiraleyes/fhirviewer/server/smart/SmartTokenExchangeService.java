@@ -12,7 +12,8 @@ import java.util.Objects;
 
 /**
  * Exchanges an authorization code for tokens (authorization-code grant
- * with PKCE, public client — no client secret).
+ * with PKCE, public client — no client secret), and renews them with the
+ * refresh-token grant.
  *
  * <p>A deliberate sibling of {@code server.TokenEndpointClient}: that
  * client sends {@code grant_type=client_credentials} with a secret, while
@@ -63,19 +64,85 @@ public final class SmartTokenExchangeService {
         require(code, "An authorization code is required for the exchange.");
         require(redirectUri, "The redirect URI from the authorization request is required.");
         require(verifier, "The PKCE verifier from the authorization request is required.");
-        URI endpoint = parseEndpoint(tokenEndpoint.strip());
         String form = "grant_type=authorization_code"
                 + "&code=" + encode(code)
                 + "&redirect_uri=" + encode(redirectUri.strip())
                 + "&client_id=" + encode(clientId.strip())
                 + "&code_verifier=" + encode(verifier);
-        HttpResponse<InputStream> response = post(endpoint, form);
-        int status = response.statusCode();
-        String body = readCapped(response.body());
+        return grant(tokenEndpoint, form, "exchange");
+    }
+
+    /**
+     * Trades a refresh token for a new access token (RFC 6749 §6), as a public client.
+     *
+     * <p>The body carries the refresh token and the client id and nothing else: no secret,
+     * because a public client has none, and no {@code scope}, so the server re-issues what it
+     * granted rather than a subset this client guessed at. The response may carry a new
+     * refresh token; whether to keep the old one is the session's decision.</p>
+     *
+     * @param tokenEndpoint the token URL from discovery; never blank
+     * @param clientId the public client id; never blank
+     * @param refreshToken the refresh token the last grant issued; never blank
+     * @return the grant the endpoint issued
+     * @throws SmartAuthorizationException when the endpoint refuses (an expired or revoked
+     *         refresh token is {@code invalid_grant}), answers unusably, or cannot be reached
+     */
+    public SmartTokenResponse refresh(String tokenEndpoint, String clientId, String refreshToken)
+            throws SmartAuthorizationException {
+        require(tokenEndpoint, "A token endpoint is required to renew the session.");
+        require(clientId, "An OAuth client id is required to renew the session.");
+        require(refreshToken, "A refresh token is required to renew the session.");
+        String form = "grant_type=refresh_token"
+                + "&refresh_token=" + encode(refreshToken)
+                + "&client_id=" + encode(clientId.strip());
+        return grant(tokenEndpoint, form, "refresh");
+    }
+
+    /**
+     * Revokes one token at the server's revocation endpoint (RFC 7009), as a public client.
+     *
+     * <p>Best-effort by nature: a server that refuses or cannot be reached leaves the local
+     * session cleared anyway. The body carries the token, a hint, and the client id, and no
+     * client secret.</p>
+     *
+     * @param revocationEndpoint the revocation URL from discovery; never blank
+     * @param clientId the public client id; never blank
+     * @param token the access or refresh token to revoke; never blank
+     * @param tokenTypeHint {@code access_token} or {@code refresh_token}
+     * @throws SmartAuthorizationException when the endpoint refuses, answers unusably, or
+     *         cannot be reached
+     */
+    public void revoke(String revocationEndpoint, String clientId, String token,
+            String tokenTypeHint) throws SmartAuthorizationException {
+        require(revocationEndpoint, "A revocation endpoint is required to revoke a token.");
+        require(clientId, "An OAuth client id is required to revoke a token.");
+        require(token, "A token is required to revoke it.");
+        String form = "token=" + encode(token)
+                + "&token_type_hint=" + encode(tokenTypeHint == null ? "" : tokenTypeHint)
+                + "&client_id=" + encode(clientId.strip());
+        URI endpoint = parseEndpoint(revocationEndpoint.strip());
+        HttpAnswer answer = post(endpoint, form);
+        String body = answer.body();
+        int status = answer.status();
         if (status < 200 || status >= 300) {
             throw new SmartAuthorizationException(
                     SmartAuthorizationException.Kind.TOKEN_EXCHANGE_FAILED,
-                    "The token endpoint refused the exchange (HTTP " + status + ")"
+                    "The revocation endpoint refused the request (HTTP " + status + ")"
+                            + errorDetail(body) + ".");
+        }
+    }
+
+    /** Posts one grant request and reads the grant, or the server's reason for refusing. */
+    private SmartTokenResponse grant(String tokenEndpoint, String form, String what)
+            throws SmartAuthorizationException {
+        URI endpoint = parseEndpoint(tokenEndpoint.strip());
+        HttpAnswer answer = post(endpoint, form);
+        int status = answer.status();
+        String body = answer.body();
+        if (status < 200 || status >= 300) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.TOKEN_EXCHANGE_FAILED,
+                    "The token endpoint refused the " + what + " (HTTP " + status + ")"
                             + errorDetail(body) + ".");
         }
         return SmartTokenResponse.from(body).orElseThrow(() ->
@@ -86,13 +153,11 @@ public final class SmartTokenExchangeService {
     }
 
     private URI parseEndpoint(String tokenEndpoint) throws SmartAuthorizationException {
-        URI endpoint;
-        try {
-            endpoint = URI.create(tokenEndpoint);
-        } catch (IllegalArgumentException e) {
+        URI endpoint = SmartUrls.parseOrNull(tokenEndpoint);
+        if (endpoint == null) {
             throw new SmartAuthorizationException(
                     SmartAuthorizationException.Kind.INVALID_REQUEST,
-                    "The token endpoint is not a usable URL.", e);
+                    "The token endpoint is not an http or https URL with a host.");
         }
         if ("http".equalsIgnoreCase(endpoint.getScheme())
                 && !SmartUrls.isLoopback(endpoint.getHost())) {
@@ -103,20 +168,28 @@ public final class SmartTokenExchangeService {
         return endpoint;
     }
 
-    private HttpResponse<InputStream> post(URI endpoint, String form)
+    private HttpAnswer post(URI endpoint, String form)
             throws SmartAuthorizationException {
-        HttpClient client = HttpClient.newBuilder()
+        HttpRequest request;
+        try {
+            request = HttpRequest.newBuilder(endpoint)
+                    .timeout(requestTimeout)
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
+                    .build();
+        } catch (IllegalArgumentException invalid) {
+            throw new SmartAuthorizationException(
+                    SmartAuthorizationException.Kind.INVALID_REQUEST,
+                    "The token endpoint is not a usable URL.", invalid);
+        }
+        try (HttpClient client = HttpClient.newBuilder()
                 .connectTimeout(connectTimeout)
                 .followRedirects(HttpClient.Redirect.NEVER)
-                .build();
-        HttpRequest request = HttpRequest.newBuilder(endpoint)
-                .timeout(requestTimeout)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .header("Accept", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
-                .build();
-        try {
-            return client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                .build()) {
+            HttpResponse<InputStream> response =
+                    client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            return new HttpAnswer(response.statusCode(), readCapped(response.body()));
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
@@ -126,7 +199,10 @@ public final class SmartTokenExchangeService {
         }
     }
 
-    private String readCapped(InputStream body) throws SmartAuthorizationException {
+    private record HttpAnswer(int status, String body) {
+    }
+
+    private static String readCapped(InputStream body) throws SmartAuthorizationException {
         try (InputStream in = body) {
             byte[] bytes = in.readNBytes(MAX_BODY_BYTES + 1);
             if (bytes.length > MAX_BODY_BYTES) {

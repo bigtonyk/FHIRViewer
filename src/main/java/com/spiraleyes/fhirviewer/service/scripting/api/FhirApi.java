@@ -276,7 +276,7 @@ public class FhirApi {
     private ScriptApiException failedWrite(String operation, String resourceType, String resourceId,
             String versionId, String preposition, FhirServerConfiguration server,
             ServerOperationException failure, long started, List<String> identifiers) {
-        boolean unknown = failure.kind() == ServerOperationException.Kind.TIMEOUT;
+        boolean unknown = WriteOutcomes.isUnknown(failure);
         WriteJournal.Entry attempt = record(server, operation, resourceType, resourceId, versionId,
                 unknown ? WriteJournal.Status.UNKNOWN : WriteJournal.Status.FAILED,
                 failure.kind().name(), started);

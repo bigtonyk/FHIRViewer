@@ -1,5 +1,8 @@
 package com.spiraleyes.fhirviewer.server.rest;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLEncoder;
@@ -9,8 +12,10 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +62,20 @@ public final class JdkHttpRestClient implements RestClient {
 
     /** Used when the server configuration does not ask for a specific deadline. */
     public static final int DEFAULT_TIMEOUT_MILLIS = 20_000;
+
+    /** How many redirect hops one request may follow before the last answer is returned. */
+    private static final int MAX_REDIRECTS = 5;
+
+    /**
+     * Request headers that may follow a cross-origin redirect. Every other caller
+     * header is dropped, because a vendor mechanism can put a secret in any header
+     * name and a fixed list of secret names cannot know them all.
+     */
+    private static final Set<String> CROSS_ORIGIN_SAFE_HEADERS = Set.of(
+            "accept", "accept-language", "accept-encoding", "content-type", "user-agent");
+
+    /** Largest response body this client will read, enforced while streaming. */
+    public static final long MAX_RESPONSE_BYTES = 32L * 1024 * 1024;
 
     private final String baseUrl;
     /**
@@ -285,11 +304,74 @@ public final class JdkHttpRestClient implements RestClient {
         Objects.requireNonNull(request, "request");
         String url = RestUrls.join(baseUrlFor(request), request.path());
         String fullUrl = withQuery(url, request.queryParameters());
-        HttpRequest httpRequest = toHttpRequest(request, fullUrl);
+        URI base;
+        URI current;
+        try {
+            base = toUri(baseUrl);
+            current = toUri(fullUrl);
+        } catch (IllegalArgumentException unusable) {
+            throw new ServerOperationException(ServerOperationException.Kind.BAD_REQUEST,
+                    "The request URL is not valid. Check for spaces or invalid characters.",
+                    unusable);
+        }
+        // Session credentials belong to the server's own origin only. A separate
+        // administration URL on another origin does not receive them, and a cross-host
+        // redirect cannot carry them away either.
+        boolean includeAuthentication = sameOrigin(base, current);
+        boolean crossOrigin = false;
+        RestMethod method = request.method();
+        String body = request.body();
+        HttpRequest httpRequest = toHttpRequest(request, current, method, body,
+                includeAuthentication, crossOrigin);
         long started = System.currentTimeMillis();
         try {
-            HttpResponse<String> response =
-                    httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<InputStream> response =
+                    httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofInputStream());
+            int redirects = 0;
+            while (isRedirect(response.statusCode()) && redirects < MAX_REDIRECTS) {
+                String location = response.headers().firstValue("Location").orElse(null);
+                if (location == null || location.isBlank()) {
+                    break;
+                }
+                URI next;
+                try {
+                    next = current.resolve(location.trim());
+                } catch (IllegalArgumentException unusable) {
+                    break;
+                }
+                if (!isHttp(next)) {
+                    break;
+                }
+                // Never follow an HTTPS-to-HTTP downgrade.
+                if ("https".equalsIgnoreCase(current.getScheme())
+                        && "http".equalsIgnoreCase(next.getScheme())) {
+                    break;
+                }
+                if (!sameOrigin(current, next)) {
+                    // A request with a body can carry a secret or patient data. Never resend it
+                    // to another origin: stop here and return the redirect answer instead.
+                    if (method != RestMethod.GET || body != null) {
+                        break;
+                    }
+                    // A redirect to another origin must not receive credentials.
+                    includeAuthentication = false;
+                    crossOrigin = true;
+                }
+                if (response.statusCode() == 303
+                        || ((response.statusCode() == 301 || response.statusCode() == 302)
+                                && method == RestMethod.POST)) {
+                    // 303, and 301/302 on POST, turn into a bodyless GET.
+                    method = RestMethod.GET;
+                    body = null;
+                }
+                response.body().close();
+                current = next;
+                httpRequest = toHttpRequest(request, current, method, body,
+                        includeAuthentication, crossOrigin);
+                response = httpClient.send(httpRequest,
+                        HttpResponse.BodyHandlers.ofInputStream());
+                redirects++;
+            }
             return toRestResponse(request, response, started);
         } catch (InterruptedException interrupted) {
             // Restore the flag: swallowing it would leave the caller's thread believing it
@@ -297,6 +379,12 @@ public final class JdkHttpRestClient implements RestClient {
             Thread.currentThread().interrupt();
             throw RestFailures.transportFailure(describe(request),
                     RestFailures.RestFailure.TIMEOUT, fullUrl, interrupted);
+        } catch (ResponseTooLargeException tooLarge) {
+            log.info("rest request failed {} kind=RESPONSE_TOO_LARGE elapsedMs={}", request,
+                    System.currentTimeMillis() - started);
+            throw new ServerOperationException(ServerOperationException.Kind.SERVER_ERROR,
+                    describe(request) + ": the server's answer is larger than "
+                            + (MAX_RESPONSE_BYTES / (1024 * 1024)) + " MB.");
         } catch (Exception failure) {
             RestFailures.RestFailure kind = RestFailures.failureOf(failure);
             log.info("rest request failed {} kind={} elapsedMs={}", request, kind,
@@ -341,8 +429,11 @@ public final class JdkHttpRestClient implements RestClient {
      * timeout, because there is nothing useful to wait for beyond it.
      */
     private HttpClient newHttpClient() {
+        // Redirects are followed by execute(), not by the JDK client, because each hop
+        // must be checked for a change of origin before any credential header is applied.
+        // The JDK client does not strip Authorization on a cross-host redirect.
         return HttpClient.newBuilder()
-                .followRedirects(HttpClient.Redirect.NORMAL)
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .connectTimeout(timeout)
                 .executor(executor)
                 .build();
@@ -357,13 +448,20 @@ public final class JdkHttpRestClient implements RestClient {
      * a different identity, or to send none at all against a public endpoint — must not
      * be silently overruled by the session's credentials.
      */
-    private HttpRequest toHttpRequest(RestRequest request, String url) {
+    private HttpRequest toHttpRequest(RestRequest request, URI uri, RestMethod method,
+            String body, boolean includeAuthentication, boolean crossOrigin) {
         HttpRequest.Builder builder = HttpRequest.newBuilder()
-                .uri(toUri(url))
+                .uri(uri)
                 .timeout(timeout);
-        authentication.asMap().forEach((name, values) ->
-                values.forEach(value -> builder.header(name, value)));
+        if (includeAuthentication) {
+            authentication.asMap().forEach((name, values) ->
+                    values.forEach(value -> builder.header(name, value)));
+        }
         request.headers().asMap().forEach((name, values) -> {
+            if (crossOrigin
+                    && !CROSS_ORIGIN_SAFE_HEADERS.contains(name.toLowerCase(Locale.ROOT))) {
+                return;
+            }
             // setHeader once to clear whatever the client applied under this name, then
             // add: a repeated request header such as several Link values must survive.
             for (int i = 0; i < values.size(); i++) {
@@ -374,24 +472,85 @@ public final class JdkHttpRestClient implements RestClient {
                 }
             }
         });
-        HttpRequest.BodyPublisher publisher = request.hasBody()
-                ? HttpRequest.BodyPublishers.ofString(request.body(), StandardCharsets.UTF_8)
+        HttpRequest.BodyPublisher publisher = body != null
+                ? HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8)
                 : HttpRequest.BodyPublishers.noBody();
-        return builder.method(request.method().name(), publisher).build();
+        return builder.method(method.name(), publisher).build();
+    }
+
+    /** True for the HTTP status codes this client follows. */
+    private static boolean isRedirect(int status) {
+        return status == 301 || status == 302 || status == 303
+                || status == 307 || status == 308;
+    }
+
+    /** True when the URI is an http or https URL with a host. */
+    private static boolean isHttp(URI uri) {
+        if (uri == null || uri.getHost() == null || uri.getHost().isBlank()) {
+            return false;
+        }
+        String scheme = uri.getScheme();
+        return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+    }
+
+    /**
+     * True when two URLs share a scheme, host and effective port.
+     *
+     * <p>This is the boundary across which credentials never travel: a different port is
+     * a different origin, and so is a different host or scheme.</p>
+     */
+    private static boolean sameOrigin(URI one, URI two) {
+        if (!isHttp(one) || !isHttp(two)) {
+            return false;
+        }
+        return one.getScheme().equalsIgnoreCase(two.getScheme())
+                && one.getHost().equalsIgnoreCase(two.getHost())
+                && effectivePort(one) == effectivePort(two);
+    }
+
+    /** The port, with the scheme default filled in when the URL omits one. */
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
     }
 
     /**
      * Turns the JDK response into a {@link RestResponse}, parsing the
      * {@code OperationOutcome} when there is one so the server's explanation survives.
      */
-    private RestResponse toRestResponse(RestRequest request, HttpResponse<String> response,
-            long started) {
-        String body = response.body();
+    private RestResponse toRestResponse(RestRequest request, HttpResponse<InputStream> response,
+            long started) throws IOException {
+        String body;
+        try (InputStream in = response.body()) {
+            body = readBodyCapped(in);
+        }
         List<RestOperationOutcome> issues = outcomeParser.parse(body);
         log.info("rest {} -> HTTP {} issues={} elapsedMs={}", request, response.statusCode(),
                 issues.size(), System.currentTimeMillis() - started);
         return RestResponse.of(response.statusCode(), RestHeaders.of(response.headers().map()),
                 body, issues);
+    }
+
+    /** Reads a response body up to {\@link #MAX_RESPONSE_BYTES}, stopping as soon as it exceeds it. */
+    private static String readBodyCapped(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        long total = 0;
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            total += read;
+            if (total > MAX_RESPONSE_BYTES) {
+                throw new ResponseTooLargeException();
+            }
+            out.write(buffer, 0, read);
+        }
+        return out.toString(StandardCharsets.UTF_8);
+    }
+
+    /** Signals a response that grew past the size cap while it was being read. */
+    private static final class ResponseTooLargeException extends IOException {
     }
 
     /**
@@ -442,7 +601,7 @@ public final class JdkHttpRestClient implements RestClient {
      * reaches a dialog and a log, and both must stay free of patient data and credentials.
      */
     private static String describe(RestRequest request) {
-        return request.method() + " " + request.path();
+        return request.method() + " " + RestRequest.pathWithoutQuery(request.path());
     }
 
     private static String requireBaseUrl(String baseUrl) {
@@ -452,6 +611,10 @@ public final class JdkHttpRestClient implements RestClient {
         String trimmed = baseUrl.trim();
         if (!RestUrls.isAbsolute(trimmed)) {
             throw new IllegalArgumentException("A base URL must be an http or https URL.");
+        }
+        if (com.spiraleyes.fhirviewer.server.TransportSecurity.hasEmbeddedCredentials(trimmed)) {
+            throw new IllegalArgumentException(
+                    "A base URL must not contain a user name or password.");
         }
         return trimmed;
     }

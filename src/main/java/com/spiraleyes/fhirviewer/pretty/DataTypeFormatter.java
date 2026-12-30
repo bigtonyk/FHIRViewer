@@ -1,7 +1,10 @@
 package com.spiraleyes.fhirviewer.pretty;
 
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -46,6 +49,15 @@ public final class DataTypeFormatter {
 
     private final FhirModelAdapter adapter;
 
+    /** Per-call property cache so one summary walks each element only once. */
+    private final ThreadLocal<PropertyCache> propertyCache = ThreadLocal.withInitial(PropertyCache::new);
+
+    private static final class PropertyCache {
+        private final IdentityHashMap<IBase, List<ElementProperty>> properties =
+                new IdentityHashMap<>();
+        private int depth;
+    }
+
     public DataTypeFormatter(FhirModelAdapter adapter) {
         this.adapter = adapter;
     }
@@ -81,6 +93,10 @@ public final class DataTypeFormatter {
      * <code>Heart rate (LOINC 8867-4)</code> for a Coding.
      */
     public String summarize(IBase value) {
+        return withPropertyCache(() -> summarizeValue(value));
+    }
+
+    private String summarizeValue(IBase value) {
         return switch (value.fhirType()) {
             case "HumanName" -> summarizeHumanName(value);
             case "Address" -> summarizeAddress(value);
@@ -103,6 +119,10 @@ public final class DataTypeFormatter {
 
     /** A short label for an extension, derived from its canonical URL. */
     public String extensionName(IBase extension) {
+        return withPropertyCache(() -> extensionNameValue(extension));
+    }
+
+    private String extensionNameValue(IBase extension) {
         String url = firstText(extension, "url");
         if (url == null || url.isBlank()) {
             return "Extension";
@@ -163,7 +183,7 @@ public final class DataTypeFormatter {
         if (text != null && !text.isBlank()) {
             return text;
         }
-        for (ElementProperty property : adapter.propertiesOf(concept)) {
+        for (ElementProperty property : propertiesOf(concept)) {
             if ("coding".equals(property.name())) {
                 for (IBase coding : property.values()) {
                     String summary = summarizeCoding(coding);
@@ -287,7 +307,7 @@ public final class DataTypeFormatter {
 
     private String summarizeExtension(IBase extension) {
         String name = extensionName(extension);
-        for (ElementProperty property : adapter.propertiesOf(extension)) {
+        for (ElementProperty property : propertiesOf(extension)) {
             if (property.name().startsWith("value") && !property.values().isEmpty()) {
                 return name + " = " + summarize(property.values().get(0));
             }
@@ -299,9 +319,38 @@ public final class DataTypeFormatter {
     // Text helpers
     // ------------------------------------------------------------------
 
+    /**
+     * Caches properties of every element touched by one top level call. The cache
+     * lives on the calling thread and is cleared when the outermost call returns.
+     */
+    private <T> T withPropertyCache(Supplier<T> work) {
+        PropertyCache cache = propertyCache.get();
+        cache.depth++;
+        try {
+            return work.get();
+        } finally {
+            if (--cache.depth == 0) {
+                cache.properties.clear();
+            }
+        }
+    }
+
+    private List<ElementProperty> propertiesOf(IBase element) {
+        PropertyCache cache = propertyCache.get();
+        if (cache.depth == 0) {
+            return adapter.propertiesOf(element);
+        }
+        List<ElementProperty> cached = cache.properties.get(element);
+        if (cached == null) {
+            cached = adapter.propertiesOf(element);
+            cache.properties.put(element, cached);
+        }
+        return cached;
+    }
+
     /** The text of the first populated primitive child element with the given name. */
     private String firstText(IBase element, String name) {
-        for (ElementProperty property : adapter.propertiesOf(element)) {
+        for (ElementProperty property : propertiesOf(element)) {
             if (!name.equals(property.name()) || property.values().isEmpty()) {
                 continue;
             }
@@ -321,7 +370,7 @@ public final class DataTypeFormatter {
     /** All primitive values of a repeating child element, joined with the given separator. */
     private String joinedText(IBase element, String name, String separator) {
         StringBuilder sb = new StringBuilder();
-        for (ElementProperty property : adapter.propertiesOf(element)) {
+        for (ElementProperty property : propertiesOf(element)) {
             if (!name.equals(property.name())) {
                 continue;
             }
@@ -354,7 +403,7 @@ public final class DataTypeFormatter {
 
     /** Summary of a child quantity element such as {@code Range.low}. */
     private String summarizeQuantityIfPresent(IBase parent, String name) {
-        for (ElementProperty property : adapter.propertiesOf(parent)) {
+        for (ElementProperty property : propertiesOf(parent)) {
             if (name.equals(property.name()) && !property.values().isEmpty()) {
                 return summarizeQuantity(property.values().get(0));
             }

@@ -1,5 +1,6 @@
 package com.spiraleyes.fhirviewer.ui;
 
+import java.util.List;
 import java.util.Objects;
 
 import org.hl7.fhir.instance.model.api.IBaseResource;
@@ -11,6 +12,7 @@ import com.spiraleyes.fhirviewer.server.FhirServerService;
 import com.spiraleyes.fhirviewer.server.ServerOperationException;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
 import com.spiraleyes.fhirviewer.server.ServerWriteResult;
+import com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome;
 
 /**
  * Decides what a write to a FHIR server will do, and performs it.
@@ -65,13 +67,16 @@ public final class ServerResourceCoordinator {
      * @param message one line a user can act on, never {@code null}
      * @param report  the validation that gated the push, or {@code null} when the
      *                resource never got as far as being validated
+     * @param issues  the server's structured {@code OperationOutcome} issues, never
+     *                {@code null}; possibly empty
      */
     public record PushResult(Outcome outcome, ServerOrigin origin, ServerWriteResult write,
-            String message, ValidationReport report) {
+            String message, ValidationReport report, List<RestOperationOutcome> issues) {
 
         public PushResult {
             Objects.requireNonNull(outcome, "outcome");
             Objects.requireNonNull(message, "message");
+            issues = issues == null ? List.of() : List.copyOf(issues);
         }
 
         /** True when the resource reached the server. */
@@ -219,7 +224,7 @@ public final class ServerResourceCoordinator {
             message.append(" Sent with ").append(warnings).append(" warning(s).");
         }
         return new PushResult(written.created() ? Outcome.CREATED : Outcome.UPDATED,
-                rebased, written, message.toString(), report);
+                rebased, written, message.toString(), report, List.of());
     }
 
     /**
@@ -232,12 +237,13 @@ public final class ServerResourceCoordinator {
         if (failure.kind() == ServerOperationException.Kind.CONFLICT) {
             return new PushResult(Outcome.CONFLICT, origin, null,
                     "The server copy changed since it was read. Reload it, or overwrite it "
-                            + "deliberately.", null);
+                            + "deliberately.", null, failure.issues());
         }
         Outcome outcome = failure.kind() == ServerOperationException.Kind.UNSUPPORTED
                 ? Outcome.UNSUPPORTED
                 : Outcome.FAILED;
-        return failure(outcome, origin, ServerErrors.describe(failure));
+        return new PushResult(outcome, origin, null, ServerErrors.redact(ServerErrors.describe(failure)),
+                null, failure.issues());
     }
 
     /**
@@ -257,7 +263,7 @@ public final class ServerResourceCoordinator {
             message.append(" It also has ").append(warnings)
                     .append(warnings == 1 ? " warning" : " warnings").append('.');
         }
-        return new PushResult(Outcome.BLOCKED, origin, null, message.toString(), report);
+        return new PushResult(Outcome.BLOCKED, origin, null, message.toString(), report, List.of());
     }
 
     /**
@@ -267,7 +273,7 @@ public final class ServerResourceCoordinator {
      * token.
      */
     private PushResult failure(Outcome outcome, ServerOrigin origin, String message) {
-        return new PushResult(outcome, origin, null, ServerErrors.redact(message), null);
+        return new PushResult(outcome, origin, null, ServerErrors.redact(message), null, List.of());
     }
 
     /** Never includes anything secret: this object holds a service and a validator. */

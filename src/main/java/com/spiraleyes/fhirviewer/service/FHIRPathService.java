@@ -122,7 +122,7 @@ public class FHIRPathService {
         }
         synchronized (this) {
             if (engine == null) {
-                engine = FhirContextFactory.r4FhirPath();
+                engine = context.newFhirPath();
             }
             return engine;
         }

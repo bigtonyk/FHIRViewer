@@ -4,11 +4,16 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import org.hl7.fhir.instance.model.api.IBaseReference;
 import org.hl7.fhir.instance.model.api.IBaseResource;
@@ -20,8 +25,12 @@ import com.spiraleyes.fhirviewer.model.ElementInfo;
 import com.spiraleyes.fhirviewer.model.LoadedResource;
 import com.spiraleyes.fhirviewer.model.ResourceFormat;
 import com.spiraleyes.fhirviewer.model.ResourceNode;
+import com.spiraleyes.fhirviewer.pretty.PrettyDocument;
 import com.spiraleyes.fhirviewer.server.ServerOrigin;
+import com.spiraleyes.fhirviewer.server.rest.RestOperationOutcome;
+import com.spiraleyes.fhirviewer.service.FhirIssueLocator;
 import com.spiraleyes.fhirviewer.service.FhirService;
+import com.spiraleyes.fhirviewer.service.ReferenceIntegrityChecker;
 import com.spiraleyes.fhirviewer.service.ResourceEditorService;
 import com.spiraleyes.fhirviewer.service.ResourceLoadException;
 import com.spiraleyes.fhirviewer.service.SourceEditorService;
@@ -30,6 +39,7 @@ import com.spiraleyes.fhirviewer.util.FileSupport;
 import javafx.scene.control.Alert;
 import javafx.scene.control.ButtonBar;
 import javafx.scene.control.ButtonType;
+import javafx.scene.control.Tab;
 import javafx.scene.control.TextInputDialog;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
@@ -50,7 +60,7 @@ import javafx.stage.Stage;
  * restores, the {@code markDirty} on every edit, the title asterisk and the undo cap are the
  * code that was there before, moved.</p>
  */
-final class DocumentSession implements DocumentPort {
+final class DocumentSession implements DocumentPort, ReferenceOpenActions.Document {
 
     /** The application name in the window title; the window shows this text, not its own. */
     private static final String APPLICATION_TITLE = "FHIR Resource Viewer";
@@ -72,6 +82,8 @@ final class DocumentSession implements DocumentPort {
     private final Runnable editActions;
     private final Runnable profileChoices;
     private final Consumer<Boolean> busy;
+    /** Called with the source path after a file from disk has loaded. */
+    private final Consumer<Path> recentFile;
 
     /** The resource loaded from a file or sample. */
     private LoadedResource loaded;
@@ -94,10 +106,28 @@ final class DocumentSession implements DocumentPort {
 
     private File lastDirectory;
 
+    /**
+     * Asks whether unapplied JSON/XML text may be dropped before the action runs.
+     * Returns {@code true} to discard. Replaced in tests so no dialog blocks them.
+     */
+    private Predicate<String> sourceEditConfirmation = this::askDiscardSourceEdits;
+
+    /**
+     * Answers the unsaved-changes question for the resource itself instead of showing
+     * it. {@code null} in normal use; replaced in tests so no dialog blocks them.
+     */
+    private Predicate<String> resourceChangeConfirmation;
+
+    /** Generation of the current background load; older results are ignored. */
+    private long loadGeneration;
+    /** The file or sample load in flight, if any. */
+    private BackgroundTasks.Running loadTask;
+
     DocumentSession(Stage owner, FhirService fhirService, ResourceEditorService editorService,
             SourceEditorService sourceEditorService, ThemeManager themeManager, DocumentViews views,
             Consumer<String> status, BiConsumer<String, Throwable> failure, Runnable refreshTitle,
-            Runnable editActions, Runnable profileChoices, Consumer<Boolean> busy) {
+            Runnable editActions, Runnable profileChoices, Consumer<Boolean> busy,
+            Consumer<Path> recentFile) {
         this.owner = owner;
         this.fhirService = fhirService;
         this.editorService = editorService;
@@ -110,6 +140,7 @@ final class DocumentSession implements DocumentPort {
         this.editActions = editActions;
         this.profileChoices = profileChoices;
         this.busy = busy;
+        this.recentFile = recentFile;
     }
 
     // ------------------------------------------------------------------
@@ -129,6 +160,30 @@ final class DocumentSession implements DocumentPort {
     @Override
     public String label() {
         return label;
+    }
+
+    /**
+     * A short source label for the validation run context: a file name, {@code Unsaved}
+     * for edited or untitled resources, or {@code Server Type/id} for server resources.
+     * Full paths with user names are never included.
+     */
+    String validationSourceLabel() {
+        if (origin != null) {
+            return "Server " + label;
+        }
+        if (loaded == null) {
+            return "";
+        }
+        if (loaded.isDirty()) {
+            return "Unsaved";
+        }
+        String sourceName = loaded.getSourceName();
+        if (sourceName == null || sourceName.isBlank()) {
+            return "Unsaved";
+        }
+        String name = sourceName.trim();
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        return slash >= 0 ? name.substring(slash + 1) : name;
     }
 
     @Override
@@ -160,6 +215,37 @@ final class DocumentSession implements DocumentPort {
     @Override
     public void showValidation(com.spiraleyes.fhirviewer.model.ValidationReport report) {
         views.status().showValidation(report);
+        // A new validation, and a successful write that reports warnings, replace the
+        // failing-element mark from an earlier refusal.
+        views.tree().clearHighlight();
+    }
+
+    @Override
+    public void showWriteIssues(List<RestOperationOutcome> issues) {
+        if (issues == null || issues.isEmpty()) {
+            views.status().clearWriteIssues();
+            return;
+        }
+        String resourceType = displayed == null ? null : displayed.fhirType();
+        java.util.Set<String> available = views.tree().paths();
+        List<ServerWriteIssue> items = new java.util.ArrayList<>();
+        for (RestOperationOutcome issue : issues) {
+            String matched = resourceType == null ? null
+                    : FhirIssueLocator.locate(issue, resourceType, available).orElse(null);
+            items.add(new ServerWriteIssue(issue, matched));
+        }
+        views.status().showWriteIssues(items);
+        for (ServerWriteIssue item : items) {
+            if (item.hasMatch() && locateWriteIssue(item)) {
+                break;
+            }
+        }
+    }
+
+    /** Highlights the tree element an issue points at; a miss leaves the selection alone. */
+    boolean locateWriteIssue(ServerWriteIssue item) {
+        return item != null && item.hasMatch()
+                && views.tree().highlightPath(item.matchedPath());
     }
 
     @Override
@@ -180,21 +266,59 @@ final class DocumentSession implements DocumentPort {
      * opens an unrelated file.
      */
     void display(LoadedResource resource, ServerOrigin newOrigin) {
+        showPrepared(prepare(resource, newOrigin, views.showUnpopulated()));
+    }
+
+    /** The heavy models for one resource, built off the JavaFX thread for large files. */
+    private record PreparedDocument(
+            LoadedResource resource,
+            ServerOrigin origin,
+            ResourceNode tree,
+            List<BundleEntryInfo> bundleEntries,
+            PrettyDocument pretty,
+            String json,
+            String xml,
+            int nodeCount) {
+    }
+
+    private PreparedDocument prepare(LoadedResource resource, ServerOrigin newOrigin,
+            boolean includeUnpopulated) {
+        ResourceNode tree = fhirService.buildTree(resource, includeUnpopulated);
+        List<BundleEntryInfo> entries = resource.isBundle()
+                ? fhirService.bundleEntries(resource.getResource())
+                : List.of();
+        PrettyDocument pretty = fhirService.buildPrettyView(resource);
+        String json = fhirService.toJson(resource.getResource());
+        String xml = fhirService.toXml(resource.getResource());
+        return new PreparedDocument(resource, newOrigin, tree, entries, pretty, json, xml,
+                countNodes(tree));
+    }
+
+    /** Puts a prepared resource on screen; runs on the JavaFX thread. */
+    private void showPrepared(PreparedDocument prepared) {
+        LoadedResource resource = prepared.resource();
         loaded = resource;
         displayed = resource.getResource();
         label = resource.getDisplayName();
-        origin = newOrigin;
+        origin = prepared.origin();
         selected = null;
         // A different resource starts a new editing history.
         undo.clear();
 
         entry = null;
-        ResourceNode tree = fhirService.buildTree(resource, views.showUnpopulated());
-        views.tree().show(tree);
+        views.tree().show(prepared.tree(), referenceMarks());
         views.details().showNothingSelected();
-        updateDocumentViews();
+        views.pretty().show(prepared.pretty());
+        views.json().show(prepared.json());
+        views.xml().show(prepared.xml());
+        views.fhirPath().recalculate();
         views.status().clearValidation();
-        updateBundleView();
+        views.status().clearWriteIssues();
+        if (resource.isBundle()) {
+            views.bundle().showBundle(prepared.bundleEntries(), resource.getDisplayName());
+        } else {
+            views.bundle().clear();
+        }
 
         views.documentTabs().getSelectionModel().select(views.prettyTab());
         views.structureTabs().getSelectionModel().select(views.treeTab());
@@ -202,9 +326,44 @@ final class DocumentSession implements DocumentPort {
         status.accept("Loaded " + resource.getSourceName()
                 + " - " + resource.getDisplayName()
                 + " (" + resource.getFormat().getDisplayName()
-                + ", " + countNodes(tree) + " elements shown)");
+                + ", " + prepared.nodeCount() + " elements shown)");
         profileChoices.run();
         refreshTitle.run();
+        Path source = resource.getSourcePath();
+        if (source != null) {
+            recentFile.accept(source);
+        }
+    }
+
+    /**
+     * Reference status marks for the tree of the displayed resource. The checks are the
+     * same as the Reference Integrity dialog: the displayed resource (or Bundle entry) is
+     * checked against the whole loaded data and the server it came from, so a reference
+     * that resolves in the Bundle and one that points to another server get their marks
+     * before any server read.
+     */
+    private Map<String, ResourceTreeView.ReferenceMark> referenceMarks() {
+        if (loaded == null || displayed == null) {
+            return Map.of();
+        }
+        String baseUrl = origin == null ? null : origin.baseUrl();
+        ReferenceIntegrityChecker.Report report =
+                fhirService.checkReferences(loaded.getResource(), displayed, baseUrl);
+        Map<String, ResourceTreeView.ReferenceMark> marks = new HashMap<>();
+        for (ReferenceIntegrityChecker.Entry entry : report.entries()) {
+            marks.putIfAbsent(entry.path(), markFor(entry.status()));
+        }
+        return marks;
+    }
+
+    /** The tree mark for a reference status: its dialog label and its colour kind. */
+    static ResourceTreeView.ReferenceMark markFor(ReferenceIntegrityChecker.Status status) {
+        ResourceTreeView.ReferenceMark.Kind kind = switch (status) {
+            case MISSING -> ResourceTreeView.ReferenceMark.Kind.ERROR;
+            case EXTERNAL, UNCHECKED -> ResourceTreeView.ReferenceMark.Kind.WARNING;
+            default -> ResourceTreeView.ReferenceMark.Kind.OK;
+        };
+        return new ResourceTreeView.ReferenceMark(status.label(), kind);
     }
 
     /** Rebuilds the tree for the currently displayed resource (the View menu toggle). */
@@ -213,48 +372,79 @@ final class DocumentSession implements DocumentPort {
             return;
         }
         String selectedPath = selected == null ? null : selected.getPath();
-        if (entry == null) {
-            views.tree().show(fhirService.buildTree(loaded, views.showUnpopulated()));
-        } else {
-            views.tree().show(fhirService.buildTree(entry, views.showUnpopulated()));
-        }
+        views.tree().show(entry == null
+                ? fhirService.buildTree(loaded, views.showUnpopulated())
+                : fhirService.buildTree(entry, views.showUnpopulated()), referenceMarks());
         // Keep the element the user was looking at selected.
         views.tree().selectPath(selectedPath);
     }
 
-    /** Shows the whole Bundle, or one of its entries, in every view. */
-    void displayBundleEntry(BundleEntryInfo newEntry) {
+    /** Selects and scrolls to a tree element by its path. */
+    @Override
+    public boolean selectPath(String path) {
+        return views.tree().selectPath(path);
+    }
+
+    @Override
+    public boolean showWholeBundle() {
+        if (!showingEntry()) {
+            return false;
+        }
+        return displayBundleEntry(null);
+    }
+
+    /**
+     * Shows the whole Bundle, or one of its entries, in every view.
+     *
+     * @return {@code false} when the user kept unapplied JSON/XML text or the entry had
+     *         no resource to show
+     */
+    @Override
+    public boolean displayBundleEntry(BundleEntryInfo newEntry) {
         if (loaded == null) {
-            return;
+            return false;
+        }
+        if (!confirmDiscardSourceEdits(newEntry == null
+                ? "showing the whole Bundle" : "showing a Bundle entry")) {
+            return false;
         }
         selected = null;
+        // A refusal and its mark referred to the previous display; they must not survive
+        // a switch to another resource or Bundle entry.
+        views.status().clearWriteIssues();
+        views.tree().clearHighlight();
         if (newEntry == null) {
             entry = null;
             displayed = loaded.getResource();
             label = loaded.getDisplayName();
-            views.tree().show(fhirService.buildTree(loaded, views.showUnpopulated()));
+            views.bundle().selectEntry(null);
+            views.tree().show(fhirService.buildTree(loaded, views.showUnpopulated()),
+                    referenceMarks());
             updateDocumentViews();
             views.details().showNothingSelected();
             status.accept("Showing the Bundle resource itself: " + label);
             profileChoices.run();
             refreshTitle.run();
-            return;
+            return true;
         }
         if (!newEntry.hasResource()) {
             status.accept("Bundle entry [" + newEntry.index() + "] contains no resource to display.");
-            return;
+            return false;
         }
 
         entry = newEntry;
         displayed = newEntry.resource();
         label = newEntry.displayName();
-        views.tree().show(fhirService.buildTree(newEntry, views.showUnpopulated()));
+        views.bundle().selectEntry(newEntry);
+        views.tree().show(fhirService.buildTree(newEntry, views.showUnpopulated()),
+                referenceMarks());
         updateDocumentViews();
         views.details().showNothingSelected();
         views.documentTabs().getSelectionModel().select(views.prettyTab());
         status.accept("Showing Bundle entry [" + newEntry.index() + "] " + newEntry.displayName());
         profileChoices.run();
         refreshTitle.run();
+        return true;
     }
 
     private void updateBundleView() {
@@ -306,47 +496,147 @@ final class DocumentSession implements DocumentPort {
         if (target == null) {
             return;
         }
-        for (BundleEntryInfo candidate
-                : flattenEntries(fhirService.bundleEntries(loaded.getResource()))) {
-            if (target.equalsIgnoreCase(candidate.displayName())) {
-                displayBundleEntry(candidate);
+        String type = null;
+        String id = null;
+        if (!target.startsWith("urn:")) {
+            int slash = target.indexOf('/');
+            if (slash < 0) {
                 return;
             }
+            type = target.substring(0, slash);
+            id = target.substring(slash + 1);
+        }
+        BundleEntryInfo candidate = fhirService.findBundleEntry(loaded.getResource(),
+                type, id, target);
+        if (candidate != null && candidate.hasResource()) {
+            displayBundleEntry(candidate);
+            return;
         }
         status.accept("The referenced resource " + target + " is not part of the loaded Bundle.");
     }
 
-    /** Extracts <code>Type/id</code> from a rendered reference value. */
+    /** Extracts <code>Type/id</code> or a <code>urn:</code> value from a rendered reference value. */
     private static String referenceTarget(String valueText) {
         if (valueText == null || valueText.isBlank()) {
             return null;
         }
         java.util.regex.Matcher matcher =
                 java.util.regex.Pattern.compile("([A-Za-z]+/[A-Za-z0-9\\-.]{1,64})").matcher(valueText);
-        return matcher.find() ? matcher.group(1) : null;
+        if (matcher.find()) {
+            return matcher.group(1);
+        }
+        java.util.regex.Matcher urn =
+                java.util.regex.Pattern.compile("urn:[^\\s)]+").matcher(valueText);
+        return urn.find() ? urn.group() : null;
     }
 
-    /** All entries of the Bundle, including nested Bundle-in-Bundle entries. */
-    private static List<BundleEntryInfo> flattenEntries(List<BundleEntryInfo> entries) {
-        List<BundleEntryInfo> all = new java.util.ArrayList<>();
-        for (BundleEntryInfo candidate : entries) {
-            all.add(candidate);
-            all.addAll(flattenEntries(candidate.childEntries()));
-        }
-        return all;
-    }
+    /**
+     * True while find selects a tree node. The tree selection and the Details panel follow
+     * the match, but the Pretty, JSON and XML views stay where they are, so the match
+     * highlight is not replaced by the usual tree-selection jump.
+     */
+    private boolean selectingFromFind;
 
     /** Records the element selected in the tree and renders its detail. */
     void select(ResourceNode node) {
         selected = node;
         views.details().show(node);
         editActions.run();
+        if (selectingFromFind) {
+            return;
+        }
         if (node != null && displayed != null) {
             views.pretty().show(fhirService.buildPrettyView(displayed, node));
             views.pretty().scrollToElement(node);
         }
         views.json().scrollToElement(node);
         views.xml().scrollToElement(node);
+    }
+
+    /**
+     * Selects the tree node for a find match in JSON or XML.
+     *
+     * <p>The first candidate path that exists in the tree wins. When the match is in a
+     * field the tree does not show (for example {@code resourceType}), the closest parent
+     * element is selected instead.</p>
+     */
+    boolean selectPathFromFind(java.util.List<String> candidates) {
+        if (candidates == null) {
+            return false;
+        }
+        // Try every candidate exactly first, so an indexed XML candidate that is not in
+        // the tree cannot win by falling back to a parent before the plain candidate is tried.
+        for (String candidate : candidates) {
+            if (selectPathQuietly(candidate)) {
+                return true;
+            }
+        }
+        for (String candidate : candidates) {
+            String path = parentPath(candidate);
+            while (path != null) {
+                if (selectPathQuietly(path)) {
+                    return true;
+                }
+                path = parentPath(path);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Selects the tree node for a Pretty View match: the occurrence-th node whose element
+     * name matches, in tree order. Repeating elements map to their indexed nodes.
+     */
+    boolean selectElementFromFind(String elementName, int occurrence) {
+        if (elementName == null || elementName.isBlank()) {
+            return false;
+        }
+        List<String> indexed = new ArrayList<>();
+        List<String> plain = new ArrayList<>();
+        for (String path : views.tree().paths()) {
+            String last = lastSegment(path);
+            int bracket = last.indexOf('[');
+            String base = bracket >= 0 ? last.substring(0, bracket) : last;
+            if (!base.equals(elementName)) {
+                continue;
+            }
+            if (bracket >= 0) {
+                indexed.add(path);
+            } else {
+                plain.add(path);
+            }
+        }
+        List<String> pool = indexed.isEmpty() ? plain : indexed;
+        if (pool.isEmpty()) {
+            return false;
+        }
+        int index = Math.max(0, Math.min(occurrence, pool.size() - 1));
+        return selectPathQuietly(pool.get(index));
+    }
+
+    private boolean selectPathQuietly(String path) {
+        if (path == null || path.isBlank()) {
+            return false;
+        }
+        selectingFromFind = true;
+        try {
+            return views.tree().selectPath(path);
+        } finally {
+            selectingFromFind = false;
+        }
+    }
+
+    private static String parentPath(String path) {
+        if (path == null) {
+            return null;
+        }
+        int dot = path.lastIndexOf('.');
+        return dot < 0 ? null : path.substring(0, dot);
+    }
+
+    private static String lastSegment(String path) {
+        int dot = path.lastIndexOf('.');
+        return dot < 0 ? path : path.substring(dot + 1);
     }
 
     // ------------------------------------------------------------------
@@ -394,16 +684,47 @@ final class DocumentSession implements DocumentPort {
 
     /** Replaces the document with a file; the caller has already settled unsaved changes. */
     private void openPathWithoutAsking(Path path) {
-        runWithWaitCursor("Loading " + FileSupport.fileName(path) + " ...",
-                () -> display(fhirService.openFile(path), null));
+        loadInBackground("Loading " + FileSupport.fileName(path) + " ...",
+                () -> fhirService.openFile(path));
     }
 
     void openSample(String classpathResource) {
         if (!confirmUnsavedChanges("opening a sample")) {
             return;
         }
-        runWithWaitCursor("Loading sample " + classpathResource + " ...",
-                () -> display(fhirService.openSample(classpathResource), null));
+        loadInBackground("Loading sample " + classpathResource + " ...",
+                () -> fhirService.openSample(classpathResource));
+    }
+
+    /**
+     * Reads, parses and prepares a resource on a daemon thread, then puts it on
+     * screen on the JavaFX thread. A large file therefore never blocks the window.
+     */
+    private void loadInBackground(String statusMessage, Callable<LoadedResource> load) {
+        long generation = ++loadGeneration;
+        if (loadTask != null) {
+            loadTask.cancel();
+        }
+        boolean includeUnpopulated = views.showUnpopulated();
+        status.accept(statusMessage);
+        busy.accept(true);
+        loadTask = BackgroundTasks.run("fhir-load-file", () -> {
+            LoadedResource resource = load.call();
+            return prepare(resource, null, includeUnpopulated);
+        }, attempt -> {
+            if (generation != loadGeneration) {
+                // A newer open replaced this load; its result is the one that matters.
+                return;
+            }
+            busy.accept(false);
+            if (!attempt.succeeded()) {
+                status.accept("Could not load the resource: " + attempt.failure());
+                failure.accept("Could not load the resource",
+                        new ResourceLoadException(attempt.failure(), null));
+                return;
+            }
+            showPrepared(attempt.value());
+        });
     }
 
     /** Saves the loaded resource, asking for a file when it does not have one yet. */
@@ -504,18 +825,6 @@ final class DocumentSession implements DocumentPort {
         var idElement = resource.getIdElement();
         String id = idElement != null && idElement.hasIdPart() ? idElement.getIdPart() : null;
         return (id == null ? type : type + "-" + id) + "." + format.getExtension();
-    }
-
-    private void runWithWaitCursor(String statusMessage, Runnable action) {
-        status.accept(statusMessage);
-        busy.accept(true);
-        try {
-            action.run();
-        } catch (ResourceLoadException e) {
-            failure.accept("Could not load the resource", e);
-        } finally {
-            busy.accept(false);
-        }
     }
 
     // ------------------------------------------------------------------
@@ -824,7 +1133,7 @@ final class DocumentSession implements DocumentPort {
         loaded.markDirty();
         views.tree().show(entry == null
                 ? fhirService.buildTree(loaded, views.showUnpopulated())
-                : fhirService.buildTree(entry, views.showUnpopulated()));
+                : fhirService.buildTree(entry, views.showUnpopulated()), referenceMarks());
         // The documents are rebuilt before the selection is restored, because selecting
         // a node renders the element view of that node.
         updateDocumentViews();
@@ -834,6 +1143,8 @@ final class DocumentSession implements DocumentPort {
             updateBundleView();
         }
         views.status().clearValidation();
+        views.status().clearWriteIssues();
+        views.tree().clearHighlight();
         for (String path : pathsToSelect) {
             if (views.tree().selectPath(path)) {
                 break;
@@ -912,7 +1223,7 @@ final class DocumentSession implements DocumentPort {
      */
     private void restoreDisplayedEntry(LoadedResource restored, int index, String displayName) {
         for (BundleEntryInfo candidate
-                : flattenEntries(fhirService.bundleEntries(restored.getResource()))) {
+                : fhirService.flattenBundleEntries(restored.getResource())) {
             if (candidate.index() == index
                     && candidate.displayName().equals(displayName)
                     && candidate.hasResource()) {
@@ -924,13 +1235,152 @@ final class DocumentSession implements DocumentPort {
 
     /**
      * Asks what to do about unsaved changes before an action replaces or closes the
-     * loaded resource.
+     * loaded resource, then asks about unapplied JSON/XML text.
      *
      * @return {@code true} when the action may continue
      */
     private boolean confirmUnsavedChanges(String action) {
-        if (loaded == null || !loaded.isDirty()) {
+        if (loaded == null) {
             return true;
+        }
+        if (loaded.isDirty() && !confirmResourceChanges(action)) {
+            return false;
+        }
+        return confirmDiscardSourceEdits(action);
+    }
+
+    /** Whether the JSON or XML editor holds text that differs from the resource. */
+    boolean hasUnappliedSourceEdits() {
+        return views.json().hasUnappliedEdits() || views.xml().hasUnappliedEdits();
+    }
+
+    /**
+     * A document tab switch is allowed unless the tab being left holds unapplied text
+     * and the user keeps it. A discarded text is put back to the resource text.
+     */
+    boolean confirmTabSwitch(Tab leaving) {
+        if (leaving != views.jsonTab() && leaving != views.xmlTab()) {
+            return true;
+        }
+        return confirmDiscardSourceEdits("switching tabs");
+    }
+
+    /**
+     * Asks before unapplied JSON/XML text is lost, or stops the action.
+     * Only an answer that allows the discard lets the action continue.
+     */
+    boolean confirmDiscardSourceEdits(String action) {
+        if (!hasUnappliedSourceEdits()) {
+            return true;
+        }
+        if (!sourceEditConfirmation.test(action)) {
+            return false;
+        }
+        discardSourceEdits();
+        return true;
+    }
+
+    /** Replaces the source editors with the text of the current resource. */
+    private void discardSourceEdits() {
+        if (views.json().hasUnappliedEdits()) {
+            views.json().discardEdits();
+        }
+        if (views.xml().hasUnappliedEdits()) {
+            views.xml().discardEdits();
+        }
+    }
+
+    /** Test seam: sets the answer used instead of the confirmation dialog. */
+    void setSourceEditConfirmation(Predicate<String> confirmation) {
+        this.sourceEditConfirmation = confirmation == null ? this::askDiscardSourceEdits : confirmation;
+    }
+
+    /** Test seam: answers the unsaved-changes prompt for the resource. */
+    void setResourceChangeConfirmation(Predicate<String> confirmation) {
+        this.resourceChangeConfirmation = confirmation;
+    }
+
+    /** The place the viewer is at now, for the reference trail. */
+    @Override
+    public ReferenceTrail.Place place() {
+        if (loaded == null) {
+            return null;
+        }
+        String path = selected == null ? null : selected.getPath();
+        return new ReferenceTrail.Place(loaded, origin,
+                entry == null ? -1 : entry.index(),
+                entry == null ? null : entry.displayName(),
+                path, label);
+    }
+
+    /**
+     * Shows a place from the reference trail again. A place in the same loaded resource
+     * only switches the Bundle entry, so edits are kept. A different resource is shown
+     * only after the unsaved-changes question allows it, the same rule as Open.
+     */
+    @Override
+    public boolean restore(ReferenceTrail.Place place, String action) {
+        if (place == null || place.loaded() == null) {
+            return false;
+        }
+        if (loaded == place.loaded()) {
+            if (!showTrailEntry(place)) {
+                return false;
+            }
+            selectTrailPath(place);
+            return true;
+        }
+        if (!confirmDiscard(action)) {
+            return false;
+        }
+        display(place.loaded(), place.origin());
+        showTrailEntry(place);
+        selectTrailPath(place);
+        return true;
+    }
+
+    /** Shows the Bundle entry a trail place was at; the whole resource when none. */
+    private boolean showTrailEntry(ReferenceTrail.Place place) {
+        if (place.entryIndex() < 0) {
+            return displayBundleEntry(null);
+        }
+        for (BundleEntryInfo candidate
+                : fhirService.flattenBundleEntries(place.loaded().getResource())) {
+            if (candidate.index() == place.entryIndex() && candidate.hasResource()
+                    && (place.entryName() == null
+                            || place.entryName().equals(candidate.displayName()))) {
+                return displayBundleEntry(candidate);
+            }
+        }
+        return true;
+    }
+
+    private void selectTrailPath(ReferenceTrail.Place place) {
+        if (place.path() != null) {
+            selectPath(place.path());
+        }
+    }
+
+    private boolean askDiscardSourceEdits(String action) {
+        Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
+        alert.initOwner(owner);
+        alert.setTitle("FHIR Resource Viewer");
+        alert.setHeaderText("Unapplied text changes");
+        alert.setContentText("The JSON or XML text has changes that are not applied to the resource."
+                + " Discard those changes before " + action + "?");
+        DialogTheme.apply(alert.getDialogPane(), themeManager);
+
+        ButtonType discard = new ButtonType("Discard", ButtonBar.ButtonData.NO);
+        ButtonType cancel = new ButtonType("Cancel", ButtonBar.ButtonData.CANCEL_CLOSE);
+        alert.getButtonTypes().setAll(discard, cancel);
+
+        Optional<ButtonType> choice = alert.showAndWait();
+        return choice.isPresent() && choice.get() == discard;
+    }
+
+    private boolean confirmResourceChanges(String action) {
+        if (resourceChangeConfirmation != null) {
+            return resourceChangeConfirmation.test(action);
         }
         Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
         alert.initOwner(owner);
@@ -973,6 +1423,8 @@ final class DocumentSession implements DocumentPort {
         views.fhirPath().recalculate();
         views.details().showNothingSelected();
         views.status().clearValidation();
+        views.status().clearWriteIssues();
+        views.tree().clearHighlight();
         views.bundle().clear();
         status.accept(READY_STATUS);
         refreshTitle.run();

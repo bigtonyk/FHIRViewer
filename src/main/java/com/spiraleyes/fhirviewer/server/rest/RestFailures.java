@@ -136,7 +136,8 @@ public final class RestFailures {
     public static ServerOperationException httpFailure(String action, RestResponse response) {
         String diagnostics = response.diagnostics();
         return new ServerOperationException(ServerOperationException.kindOfStatus(response.statusCode()),
-                action + ": " + diagnostics, response.statusCode(), null, diagnostics);
+                action + ": " + diagnostics, response.statusCode(), null, diagnostics,
+                response.issues());
     }
 
     /**

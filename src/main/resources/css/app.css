@@ -131,6 +131,20 @@
     -fx-background-color: transparent;
 }
 
+/* Mark in the JSON/XML toolbar when the text differs from the resource. */
+.edit-mark {
+    -fx-text-fill: -warning;
+    -fx-font-weight: bold;
+    -fx-background-color: derive(-warning, 85%);
+    -fx-background-radius: 999;
+    -fx-padding: 2 10 2 10;
+}
+
+/* Match counter of the find bar in the Pretty, JSON and XML views. */
+.find-count {
+    -fx-text-fill: -text-muted;
+}
+
 /* "Apply Changes" in a code toolbar: emphasised, but compact enough for a toolbar. */
 .code-toolbar > .button-primary {
     -fx-padding: 4 12 4 12;
@@ -174,6 +188,15 @@
 
 .status-warning {
     -fx-text-fill: -warning;
+}
+
+.scope-warnings {
+    -fx-background-color: -surface-alt;
+    -fx-background-radius: 6;
+    -fx-border-color: -border;
+    -fx-border-radius: 6;
+    -fx-border-width: 1;
+    -fx-padding: 8 10 8 10;
 }
 
 .titled-pane {
@@ -330,6 +353,25 @@
 
 .tree-view .tree-cell:selected:hover, .list-view .list-cell:selected:hover {
     -fx-background-color: -accent-soft;
+}
+
+/* The element a refused write points at (see ResourceTreeView.highlightPath). */
+.tree-view .tree-cell.tree-issue-highlight {
+    -fx-background-color: derive(-danger, 85%);
+    -fx-border-color: -danger;
+    -fx-border-width: 1;
+    -fx-border-radius: 6;
+    -fx-text-fill: -danger;
+    -fx-font-weight: bold;
+}
+
+/* Reference status marks in the tree (see ResourceTreeView.ReferenceMark). */
+.tree-view .tree-cell.reference-error {
+    -fx-text-fill: -danger;
+}
+
+.tree-view .tree-cell.reference-warning {
+    -fx-text-fill: -warning;
 }
 
 .tree-view .tree-disclosure-node {

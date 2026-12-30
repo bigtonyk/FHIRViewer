@@ -132,12 +132,53 @@ class SmartConfigurationTest {
                   "authorization_endpoint": "http://localhost:8080/auth/authorize",
                   "token_endpoint": "http://localhost:8080/auth/token",
                   "capabilities": ["launch-standalone"],
+                  "grant_types_supported": ["authorization_code"],
                   "code_challenge_methods_supported": ["S256"]
                 }
                 """);
         assertTrue(local.isUsable(),
                 "a developer's loopback server must remain usable over plain http");
         assertTrue(local.problems().isEmpty(), String.valueOf(local.problems()));
+    }
+
+    @Test
+    @DisplayName("An endpoint with embedded credentials is reported and unusable")
+    void credentialEndpointsAreRefused() throws Exception {
+        SmartConfiguration config = SmartConfiguration.parse("""
+                {
+                  "issuer": "https://ehr.example.com",
+                  "authorization_endpoint": "https://user:secret@ehr.example.com/auth/authorize",
+                  "token_endpoint": "https://ehr.example.com/auth/token",
+                  "capabilities": ["launch-standalone"],
+                  "grant_types_supported": ["authorization_code"],
+                  "code_challenge_methods_supported": ["S256"]
+                }
+                """);
+
+        assertFalse(config.isUsable());
+        assertTrue(config.problems().stream()
+                        .anyMatch(p -> p.contains("user name or password")),
+                "the problem must name the credentials: " + config.problems());
+    }
+
+    @Test
+    @DisplayName("An issuer with embedded credentials is reported and unusable")
+    void credentialIssuerIsRefused() throws Exception {
+        SmartConfiguration config = SmartConfiguration.parse("""
+                {
+                  "issuer": "https://user:secret@ehr.example.com/fhir",
+                  "authorization_endpoint": "https://ehr.example.com/auth/authorize",
+                  "token_endpoint": "https://ehr.example.com/auth/token",
+                  "capabilities": ["launch-standalone"],
+                  "grant_types_supported": ["authorization_code"],
+                  "code_challenge_methods_supported": ["S256"]
+                }
+                """);
+
+        assertFalse(config.isUsable());
+        assertTrue(config.problems().stream()
+                        .anyMatch(p -> p.contains("issuer") && p.contains("user name or password")),
+                "the problem must name the issuer credentials: " + config.problems());
     }
 
     @Test
@@ -157,6 +198,53 @@ class SmartConfigurationTest {
         assertTrue(without.problems().stream().anyMatch(p -> p.contains("plain")),
                 "plain PKCE must be flagged even when the server is otherwise usable: "
                         + without.problems());
+    }
+
+    @Test
+    @DisplayName("Missing grant types and launch capabilities are reported")
+    void grantTypesAndLaunchCapabilitiesAreChecked() throws Exception {
+        SmartConfiguration noGrant = SmartConfiguration.parse("""
+                {
+                  "issuer": "https://ehr.example.com",
+                  "authorization_endpoint": "https://ehr.example.com/auth/authorize",
+                  "token_endpoint": "https://ehr.example.com/auth/token",
+                  "capabilities": ["launch-standalone"],
+                  "code_challenge_methods_supported": ["S256"]
+                }
+                """);
+        assertTrue(noGrant.problems().stream().anyMatch(p -> p.contains("grant_types_supported")),
+                "a missing grant_types_supported must be named: " + noGrant.problems());
+
+        SmartConfiguration wrongGrant = SmartConfiguration.parse("""
+                {
+                  "issuer": "https://ehr.example.com",
+                  "authorization_endpoint": "https://ehr.example.com/auth/authorize",
+                  "token_endpoint": "https://ehr.example.com/auth/token",
+                  "capabilities": ["launch-standalone"],
+                  "grant_types_supported": ["client_credentials"],
+                  "code_challenge_methods_supported": ["S256"]
+                }
+                """);
+        assertTrue(wrongGrant.problems().stream().anyMatch(p -> p.contains("authorization_code")),
+                "a missing authorization_code grant must be named: " + wrongGrant.problems());
+
+        SmartConfiguration noLaunch = SmartConfiguration.parse("""
+                {
+                  "issuer": "https://ehr.example.com",
+                  "authorization_endpoint": "https://ehr.example.com/auth/authorize",
+                  "token_endpoint": "https://ehr.example.com/auth/token",
+                  "capabilities": ["client-public"],
+                  "grant_types_supported": ["authorization_code"],
+                  "code_challenge_methods_supported": ["S256"]
+                }
+                """);
+        assertTrue(noLaunch.problems().stream().anyMatch(p -> p.contains("launch")),
+                "a document with no launch capability must be flagged: " + noLaunch.problems());
+        assertFalse(noLaunch.supportsLaunchMode(SmartLaunchMode.STANDALONE));
+        assertFalse(noLaunch.supportsLaunchMode(SmartLaunchMode.EHR_LAUNCH));
+
+        assertTrue(SmartConfiguration.parse(SPEC_SAMPLE)
+                .supportsLaunchMode(SmartLaunchMode.EHR_LAUNCH));
     }
 
     @Test

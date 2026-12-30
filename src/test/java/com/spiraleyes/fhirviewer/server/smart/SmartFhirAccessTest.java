@@ -132,6 +132,22 @@ class SmartFhirAccessTest {
     }
 
     @Test
+    @DisplayName("A resource type or id that could escape the FHIR path is refused before sending")
+    void invalidTypeOrIdIsRefused() {
+        SmartAuthorizationSession session = session("tok-guard", "example-1");
+
+        assertThrows(IllegalArgumentException.class,
+                () -> access.read(session, "Patient", "../Observation/1"));
+        assertThrows(IllegalArgumentException.class,
+                () -> access.read(session, "Patient/../Admin", "1"));
+        assertThrows(IllegalArgumentException.class,
+                () -> access.read(session, "Patient?", "1"));
+        assertThrows(IllegalArgumentException.class,
+                () -> access.read(session, "patient", "1"));
+        assertNull(lastAuthorization.get(), "no request may be sent for an invalid type or id");
+    }
+
+    @Test
     @DisplayName("A patient the server does not serve yields empty, not a failure")
     void unknownPatientReturnsEmpty() throws Exception {
         SmartAuthorizationSession session = session("tok-bob", "does-not-exist");

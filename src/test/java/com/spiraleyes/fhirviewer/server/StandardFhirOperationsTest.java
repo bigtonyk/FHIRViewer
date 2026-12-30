@@ -241,6 +241,19 @@ public class StandardFhirOperationsTest {
     }
 
     @Test
+    @DisplayName("A paging link on another origin is refused before any request is sent")
+    void refusesCrossOriginPagingLink() {
+        lastPath.set(null);
+        ServerOperationException failure = assertThrows(ServerOperationException.class,
+                () -> plugin.pageAt(session, "http://127.0.0.1:1/Patient?_page=2"));
+
+        assertEquals(ServerOperationException.Kind.BAD_REQUEST, failure.kind());
+        assertNull(lastPath.get(), "the configured server must receive nothing");
+        assertTrue(failure.getMessage().contains("another server"),
+                "the refusal must say why: " + failure.getMessage());
+    }
+
+    @Test
     @DisplayName("nextPage and pageAt are the same call, so the old name keeps working")
     void nextPageIsPageAt() throws Exception {
         SearchResultPage page = plugin.nextPage(session, null, baseUrl + "/Patient?_page=3");

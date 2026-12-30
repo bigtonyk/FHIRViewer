@@ -121,6 +121,23 @@ public final class ServerCredentialSaver {
                 // No new secret typed. Leave the stored one exactly as it is rather than
                 // overwriting it with nothing, which would silently sign the user out.
                 PluginSettings existing = store.readForServer(server);
+                if (existing == null) {
+                    // The server id survives a URL edit, but readForServer refuses to hand
+                    // out a password for a changed URL. Move the entry to the new URL now so
+                    // an edit does not lose the credentials or the stored choice.
+                    PluginSettings byKey = store.readAll().get(key);
+                    if (byKey != null) {
+                        try {
+                            PluginSettings unlocked = store.unlock(key, secretOf());
+                            store.save(new PluginSettings(server.pluginId(), server.baseUrl(),
+                                    effectiveUser != null ? effectiveUser : unlocked.userName(),
+                                    unlocked.password(), key, kind), secretOf());
+                            return Outcome.SAVED;
+                        } catch (SecretBoxException locked) {
+                            return Outcome.FAILED;
+                        }
+                    }
+                }
                 if (existing == null || !existing.hasCredentials()) {
                     if (kind == ServerAuthKind.BASIC && effectiveUser != null) {
                         // The name and the choice are still worth keeping: without them a

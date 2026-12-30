@@ -1,5 +1,6 @@
 package com.spiraleyes.fhirviewer.workspace;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -25,6 +26,22 @@ class WorkspaceArchiveRoundTripTest {
         WorkspaceArchiveWriter.write(file, meta);
         WorkspaceMetadata read = WorkspaceArchiveReader.read(file);
         assertEquals(meta, read);
+    }
+
+    @Test
+    void archiveFileIsReadableByOwnerOnly() throws Exception {
+        Assumptions.assumeTrue(Files.getFileStore(dir).supportsFileAttributeView("posix"),
+                "POSIX permissions are not available on this file system");
+        WorkspaceMetadata meta = new WorkspaceMetadata(
+                WorkspaceMetadata.CURRENT_SCHEMA_VERSION,
+                UUID.randomUUID(), "Private");
+        Path file = dir.resolve("private.fhirworkspace");
+        WorkspaceArchiveWriter.write(file, meta);
+
+        assertEquals("rw-------",
+                java.nio.file.attribute.PosixFilePermissions.toString(
+                        Files.getPosixFilePermissions(file)),
+                "a workspace archive must not be readable by other local users");
     }
 
     @Test

@@ -41,6 +41,10 @@ public class FhirService {
     private final PrettyModelBuilder prettyBuilder;
     private final ValidationService validationService;
     private final FHIRPathService fhirPathService;
+    private final ReferenceIntegrityChecker referenceChecker;
+    private final ReferenceTargetLookup referenceTargetLookup;
+    private final ReferenceInboundFinder referenceInboundFinder;
+    private final ReferenceBundleIssueFinder referenceBundleIssueFinder;
 
     /** Creates a service for the default (R4) FHIR version. */
     public FhirService() {
@@ -59,6 +63,10 @@ public class FhirService {
         this.prettyBuilder = new PrettyModelBuilder(modelAdapter);
         this.validationService = new ValidationService(context);
         this.fhirPathService = new FHIRPathService(context);
+        this.referenceChecker = new ReferenceIntegrityChecker(modelAdapter);
+        this.referenceTargetLookup = new ReferenceTargetLookup(modelAdapter);
+        this.referenceInboundFinder = new ReferenceInboundFinder(modelAdapter);
+        this.referenceBundleIssueFinder = new ReferenceBundleIssueFinder(referenceChecker);
     }
 
     /** Opens a resource file from disk. */
@@ -184,6 +192,15 @@ public class FhirService {
     }
 
     /**
+     * Validates a resource against a selected profile and records where the resource
+     * came from in the run context.
+     */
+    public ValidationReport validate(IBaseResource resource, String profileCanonical,
+            String sourceLabel) {
+        return validationService.validate(resource, profileCanonical, sourceLabel);
+    }
+
+    /**
      * Evaluates a FHIRPath expression against a resource and reports the outcome:
      * a value, no value or a broken expression (never throws).
      */
@@ -191,9 +208,102 @@ public class FhirService {
         return fhirPathService.evaluate(resource, expression);
     }
 
+    /**
+     * Checks every reference in a resource or Bundle against the loaded data and the
+     * server base URL the resource came from, if any.
+     */
+    public ReferenceIntegrityChecker.Report checkReferences(IBaseResource resource,
+            String serverBaseUrl) {
+        return referenceChecker.check(resource, serverBaseUrl);
+    }
+
+    /**
+     * Checks the references of one resource of the loaded data, for example one entry of
+     * the displayed Bundle. Targets resolve against {@code context}; the reported paths
+     * stay relative to {@code resource}.
+     */
+    public ReferenceIntegrityChecker.Report checkReferences(IBaseResource context,
+            IBaseResource resource, String serverBaseUrl) {
+        return referenceChecker.checkInContext(context, resource, serverBaseUrl);
+    }
+
+    /** Missing and external references in every entry of the loaded Bundle. */
+    public List<ReferenceBundleIssueFinder.Issue> bundleReferenceIssues(IBaseResource bundle,
+            String serverBaseUrl) {
+        return referenceBundleIssueFinder.find(bundle,
+                referenceTargetLookup.flattenEntries(bundle), serverBaseUrl);
+    }
+
     /** Returns the entries of a Bundle, or an empty list for other resources. */
     public List<BundleEntryInfo> bundleEntries(IBaseResource resource) {
         return modelAdapter.entriesOf(resource);
+    }
+
+    /** Decides what a reference row can open in the loaded data. */
+    public ReferenceTargetLookup.OpenTarget openTarget(IBaseResource root,
+            ReferenceIntegrityChecker.Entry entry) {
+        return referenceTargetLookup.openTarget(root, entry);
+    }
+
+    /**
+     * Decides what a reference row can open when the rows belong to a resource displayed
+     * from inside the loaded data, for example one Bundle entry. Targets are looked up in
+     * {@code root}; paths are walked from {@code displayed}.
+     */
+    public ReferenceTargetLookup.OpenTarget openTarget(IBaseResource root,
+            IBaseResource displayed, ReferenceIntegrityChecker.Entry entry) {
+        return referenceTargetLookup.openTarget(root, displayed, entry);
+    }
+
+    /**
+     * Decides what a reference row can open when the rows belong to a resource displayed
+     * from inside the loaded data, with external references resolved against the
+     * configured server base URLs.
+     */
+    public ReferenceTargetLookup.OpenTarget openTarget(IBaseResource root,
+            IBaseResource displayed, ReferenceIntegrityChecker.Entry entry,
+            List<String> serverBaseUrls) {
+        return referenceTargetLookup.openTarget(root, displayed, entry, serverBaseUrls);
+    }
+
+    /**
+     * Decides what a reference row can open on a server the user picked, when no
+     * configured server base URL matches the reference.
+     */
+    public ReferenceTargetLookup.OpenTarget openTargetOnServer(
+            ReferenceIntegrityChecker.Entry entry, String serverBaseUrl) {
+        return referenceTargetLookup.openTargetOnServer(entry, serverBaseUrl);
+    }
+
+    /** The tree path of the contained resource a reference row points to, or null. */
+    public String containedTreePath(IBaseResource root, ReferenceIntegrityChecker.Entry entry) {
+        return referenceTargetLookup.containedTreePath(root, entry);
+    }
+
+    /** References in the loaded data that point to the target resource. */
+    public List<ReferenceInboundFinder.Inbound> inboundReferences(IBaseResource root,
+            IBaseResource target, String serverBaseUrl) {
+        return referenceInboundFinder.find(root, target, serverBaseUrl);
+    }
+
+    /** References inside one resource, for example a server search result, that point to the target. */
+    public List<ReferenceInboundFinder.Inbound> inboundReferencesIn(IBaseResource source,
+            IBaseResource target, String serverBaseUrl) {
+        return referenceInboundFinder.findIn(source, target, serverBaseUrl);
+    }
+
+    /**
+     * Finds a Bundle entry by fullUrl or by resource type and id, including entries of a
+     * nested Bundle. Returns {@code null} when the Bundle has no matching entry.
+     */
+    public BundleEntryInfo findBundleEntry(IBaseResource root, String targetType,
+            String targetId, String fullUrl) {
+        return referenceTargetLookup.findBundleEntry(root, targetType, targetId, fullUrl);
+    }
+
+    /** All entries of a Bundle, including entries of a nested Bundle. */
+    public List<BundleEntryInfo> flattenBundleEntries(IBaseResource resource) {
+        return referenceTargetLookup.flattenEntries(resource);
     }
 
     /** True when the resource is a Bundle. */

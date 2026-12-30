@@ -80,7 +80,9 @@ public class TokenFetchDialog extends Dialog<Boolean> {
         getDialogPane().getButtonTypes().add(ButtonType.CLOSE);
 
         endpointField.textProperty().addListener((o, was, now) -> refreshWarning());
-        setOnCloseRequest(event -> wipeSecret());
+        // The Close button closes the dialog without firing a close request, so the wipe
+        // belongs on hidden, which runs for every way out.
+        setOnHidden(event -> wipeSecret());
     }
 
 private GridPane layout() {

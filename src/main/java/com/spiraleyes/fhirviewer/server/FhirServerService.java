@@ -238,6 +238,26 @@ public class FhirServerService {
         return pluginForChecked(server).read(sessionOf(server), resourceType, resourceId);
     }
 
+    /** Reads one page of a resource's version history. */
+    public ResourceHistoryPage history(FhirServerConfiguration server, String resourceType,
+            String resourceId) throws ServerOperationException {
+        return pluginForChecked(server).history(sessionOf(server), resourceType, resourceId);
+    }
+
+    /** Fetches the next page of a resource's history from the server's own link. */
+    public ResourceHistoryPage historyNextPage(FhirServerConfiguration server, String pageUrl)
+            throws ServerOperationException {
+        return pluginForChecked(server).historyNextPage(sessionOf(server), pageUrl);
+    }
+
+    /** Reads one specific version of a resource. */
+    public org.hl7.fhir.instance.model.api.IBaseResource vread(
+            FhirServerConfiguration server, String resourceType, String resourceId,
+            String versionId) throws ServerOperationException {
+        return pluginForChecked(server).vread(sessionOf(server), resourceType, resourceId,
+                versionId);
+    }
+
     /**
      * Creates a resource on a server with whatever credentials are saved for it.
      *
