@@ -29,7 +29,10 @@ jobs:
       # should still report the Ubuntu result.
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest ]
+        # The two macOS runners are the same ones the release workflow uses:
+        # macos-15 is Apple silicon (arm64), macos-15-intel is Intel (x64).
+        # The tests run on both Mac processor types the release zips target.
+        os: [ ubuntu-latest, windows-latest, macos-15, macos-15-intel ]
 
     steps:
       - name: Check out
@@ -48,8 +51,8 @@ jobs:
 
       # ServerUiSmokeTest and SmartLaunchWorkbenchUiTest build real screens on a
       # JavaFX toolkit and skip themselves when GraphicsEnvironment reports no
-      # display. The Windows runner has a desktop session; ubuntu-latest does not, so
-      # without this the Linux leg skipped the only tests that assemble scene graphs —
+      # display. The Windows and macOS runners have a desktop session; ubuntu-latest
+      # does not, so without this the Linux leg skipped the only tests that assemble scene graphs —
       # exactly the regression class they exist to catch (a dialog whose constructor
       # throws while building its scene graph).
       - name: Install a virtual display (Linux)
@@ -64,8 +67,8 @@ jobs:
             || sudo apt-get install --yes --no-install-recommends libgtk-3-0 \
             || true
 
-      - name: Build and test (Windows)
-        if: runner.os == 'Windows'
+      - name: Build and test (Windows and macOS)
+        if: runner.os != 'Linux'
         # 'verify' compiles, runs the full test suite and builds the jar. The
         # javafx-maven-plugin is not bound to a lifecycle phase (it is only run
         # manually via `mvn javafx:run`), so nothing here opens the main window.

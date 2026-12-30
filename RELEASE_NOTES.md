@@ -6,14 +6,22 @@ faster startup with more review hardening.
 
 ## Getting it
 
-Download **FHIRViewer-2.1-windows.zip**, unzip it, and double-click
-`FHIRViewer.exe`.
+Download one zip for your computer, unzip it, and start the app:
 
-**You do not need Java, Maven or anything else installed.** The download
+| Computer | Download | Start |
+|----------|----------|-------|
+| Windows | **FHIRViewer-2.1-windows.zip** | Double-click `FHIRViewer.exe`. |
+| Mac with Apple silicon (arm64) | **FHIRViewer-2.1-macos-arm64.zip** | Open `FHIRViewer.app`. |
+| Mac with Intel (x64) | **FHIRViewer-2.1-macos-x64.zip** | Open `FHIRViewer.app`. |
+
+**You do not need Java, Maven or anything else installed.** Each download
 contains the application and its own copy of the Java runtime.
 
-This release attaches a **Windows** build. `jpackage` cannot cross-compile, so
-macOS and Linux builds have to be produced on those platforms.
+Each build is made on the platform it runs on, because `jpackage` cannot
+cross-compile. There is still no Linux build.
+
+On macOS, the app is unsigned. macOS may refuse to open it on the first try.
+Open System Settings, then Privacy & Security, and choose **Open Anyway**.
 
 ## Scripting server writes
 
@@ -97,10 +105,12 @@ macOS and Linux builds have to be produced on those platforms.
 
 ## Known gaps
 
-- **Windows-only attachment.** Packaged macOS and Linux builds have not been
-  produced for this release.
+- **Windows and macOS only.** There is no packaged Linux build for this
+  release.
 - **Unsigned.** Windows will warn about an unknown publisher, and antivirus may
-  quarantine the executable. There is no code-signing certificate.
+  quarantine the executable. macOS may refuse to open the app until you allow
+  it in Privacy & Security. There is no code-signing certificate for either
+  platform.
 - **No installer.** The zip is the deliverable; there is no `.msi`.
 - **Very large responses are held in memory.**
 

@@ -264,6 +264,21 @@ validation messages at the bottom.
   without touching the rest of the Java code.
 - **JSON view:** the JSON tab is a card with Copy and Format buttons.
 
+## Releases
+
+Each release attaches one zip per platform:
+
+| Computer | File | Start |
+|----------|------|-------|
+| Windows | `FHIRViewer-<version>-windows.zip` | Double-click `FHIRViewer.exe`. |
+| Mac with Apple silicon (arm64) | `FHIRViewer-<version>-macos-arm64.zip` | Open `FHIRViewer.app`. |
+| Mac with Intel (x64) | `FHIRViewer-<version>-macos-x64.zip` | Open `FHIRViewer.app`. |
+
+The zips are built by `.github/workflows/release.yml` when a version tag is
+pushed. Each zip holds the app and its own Java runtime, so the user needs no
+JDK. The macOS zips are made with `ditto`, which keeps the symlinks and file
+permissions inside `FHIRViewer.app`. There is no Linux zip yet.
+
 ## Packaging (Phase 7)
 
 
