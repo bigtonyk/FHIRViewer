@@ -14,6 +14,16 @@ Download one zip for your computer, unzip it, and start the app:
 | Mac with Apple silicon (arm64) | **FHIRViewer-2.2.0-macos-arm64.zip** | Open `FHIRViewer.app`. |
 | Mac with Intel (x64) | **FHIRViewer-2.2.0-macos-x64.zip** | Open `FHIRViewer.app`. |
 
+To check a download, compare its SHA-256 value with the matching value below.
+A SHA-256 value is a fingerprint of the file. If the values match, the file
+is complete and unchanged.
+
+| File | SHA-256 |
+|------|---------|
+| `FHIRViewer-2.2.0-windows.zip` | `58a6512574179e86d5c596684ec70898350a345943a489750a4df5306517e78e` |
+| `FHIRViewer-2.2.0-macos-arm64.zip` | `22ef233458d5c0e2e25cf333ec5d12e029df8e8fad15a4cfdaf294151b0a492c` |
+| `FHIRViewer-2.2.0-macos-x64.zip` | `60b644e610e06a2d0c34587c7fab6043ca580fa0f9978496caa6452f00681b50` |
+
 **You do not need Java, Maven or anything else installed.** Each download
 contains the application and its own copy of the Java runtime.
 
